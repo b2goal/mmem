@@ -148,7 +148,7 @@ class RetrievalConfig:
     explicit and reproducible instead of buried in call sites.
     """
 
-    rho: float = 0.6  # primary-view routing weight (Eq. 13)
+    rho: float = 0.3  # primary-view routing weight (Eq. 13)
     gamma: float = 0.6  # PageRank damping (Eq. 10)
     propagation_steps: int = 2  # Eq. 9 propagation iterations
     lexical_rho_relational: float = 0.55  # fusion weight of combined seed, relational route
@@ -166,7 +166,7 @@ class RetrievalConfig:
     @classmethod
     def from_env(cls) -> "RetrievalConfig":
         return cls(
-            rho=_env_float("MMEM_RHO", 0.6),
+            rho=_env_float("MMEM_RHO", 0.3),
             gamma=_env_float("MMEM_GAMMA", 0.6),
             propagation_steps=_env_int("MMEM_PROPAGATION_STEPS", 2),
             lexical_rho_relational=_env_float("MMEM_LEXICAL_RHO_RELATIONAL", 0.55),

@@ -223,7 +223,7 @@ def test_retrieval_config_from_env(monkeypatch) -> None:
     monkeypatch.delenv("MMEM_GAMMA", raising=False)
     monkeypatch.delenv("MMEM_PROPAGATION_STEPS", raising=False)
     monkeypatch.delenv("MMEM_TEMPORAL_FILTER", raising=False)
-    assert RetrievalConfig.from_env().rho == 0.6
+    assert RetrievalConfig.from_env().rho == 0.3
     assert RetrievalConfig.from_env().gamma == 0.6
     assert RetrievalConfig.from_env().temporal_filter is True
 

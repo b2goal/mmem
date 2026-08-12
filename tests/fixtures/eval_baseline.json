@@ -10,9 +10,9 @@
   },
   "metrics": {
     "phase3_dual_view": {
-      "recall_at_k": 100.0,
-      "mrr": 0.895,
-      "latency_ms_p50": 55.8
+      "recall_at_k": 92.9,
+      "mrr": 0.836,
+      "latency_ms_p50": 24.83
     }
   },
   "per_query": [
@@ -34,7 +34,7 @@
     {
       "query": "Cursor hooks MCP contract",
       "phase3_hit": true,
-      "phase3_rank": 1
+      "phase3_rank": 2
     },
     {
       "query": "replace agentmemory completely",
@@ -49,7 +49,7 @@
     {
       "query": "BM25 memory recall implementation",
       "phase3_hit": true,
-      "phase3_rank": 3
+      "phase3_rank": 5
     },
     {
       "query": "import Cursor agent transcripts",
@@ -68,8 +68,8 @@
     },
     {
       "query": "brainstorm architecture decisions one by one",
-      "phase3_hit": true,
-      "phase3_rank": 5
+      "phase3_hit": false,
+      "phase3_rank": null
     },
     {
       "query": "quyết định kiến trúc",
