@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Literal
 
-from mmem.config import project_slug
+from mmem.config import Config, project_slug
 from mmem.formatting import format_recall_hits, format_sessions, trim_to_token_budget
 from mmem.index import ProjectIndexer
 from mmem.ingest import observe
 from mmem.retrieval import DualViewRetriever, RecallHit
 from mmem.store import TraceStore
+
+logger = logging.getLogger("mmem.services")
 
 TOOL_NAMES = sorted(
     [
@@ -23,10 +26,20 @@ TOOL_NAMES = sorted(
 
 
 class MemoryService:
-    def __init__(self, store: TraceStore | None = None) -> None:
-        self.store = store or TraceStore()
-        self.retriever = DualViewRetriever(self.store)
-        self.indexer = ProjectIndexer(store=self.store, graph_store=self.retriever.graph_store)
+    def __init__(
+        self,
+        store: TraceStore | None = None,
+        *,
+        config: Config | None = None,
+    ) -> None:
+        self.config = config or Config.from_env()
+        self.store = store or TraceStore(root=self.config.root)
+        self.retriever = DualViewRetriever(self.store, dense_seed=self.config.dense_seed)
+        self.indexer = ProjectIndexer(
+            store=self.store,
+            graph_store=self.retriever.graph_store,
+            root=self.store.root,
+        )
 
     def observe_trace(
         self,
@@ -47,6 +60,11 @@ class MemoryService:
             source_type=source_type,
             metadata=metadata or {},
         )
+        if self.config.auto_index:
+            try:
+                self.indexer.rebuild(unit.project)
+            except Exception as exc:  # index maintenance must never lose a trace
+                logger.warning("index rebuild after observe failed for %r: %s", unit.project, exc)
         return unit.id
 
     def save_memory(

@@ -105,3 +105,63 @@ def test_memory_service_round_trip(store: TraceStore) -> None:
 
     recall_text = service.recall("PageRank routing", project="demo", limit=5)
     assert "PageRank" in recall_text
+
+
+def test_observe_trace_auto_maintains_index(tmp_path, monkeypatch) -> None:
+    # Item 2: observing must keep graph/hierarchy/dense fresh so dual-view
+    # retrieval never silently falls back to BM25.
+    monkeypatch.setenv("MMEM_DATA_DIR", str(tmp_path))
+    service = MemoryService(TraceStore(root=tmp_path))
+    service.observe_trace(
+        content="Zero-Mem PageRank graph in auth.py",
+        session_id="s1",
+        project="demo",
+    )
+    assert (tmp_path / "projects" / "demo" / "hierarchy.json").exists()
+    payload = json.loads(service.explain(query="PageRank", project="demo"))
+    assert payload["indexed"] is True
+    assert payload["stale"] is False
+    assert payload["indexed_units"] == payload["units"] == 1
+
+
+def test_observe_trace_auto_index_can_be_disabled(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("MMEM_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("MMEM_AUTO_INDEX", "0")
+    service = MemoryService(TraceStore(root=tmp_path))
+    service.observe_trace(content="hello world", session_id="s1", project="demo")
+    assert not (tmp_path / "projects" / "demo" / "hierarchy.json").exists()
+
+
+def test_index_lands_under_store_root_not_data_dir(tmp_path, monkeypatch) -> None:
+    # Item 2/3 (split-brain): ProjectIndexer must share the store's root, so
+    # graph.db and hierarchy.json live in the same directory even when
+    # MMEM_DATA_DIR differs from the injected store root.
+    monkeypatch.setenv("MMEM_DATA_DIR", str(tmp_path / "env-data"))
+    store = TraceStore(root=tmp_path)
+    service = MemoryService(store)
+    service.observe_trace(content="PageRank in auth.py", session_id="s1", project="demo")
+    assert (tmp_path / "projects" / "demo" / "hierarchy.json").exists()
+    assert (tmp_path / "graph.db").exists()
+    assert not (tmp_path / "env-data" / "projects" / "demo" / "hierarchy.json").exists()
+
+
+def test_mcp_create_server_injects_service() -> None:
+    from mmem.mcp.server import create_server
+
+    calls: list[str] = []
+
+    class FakeService:
+        def observe_trace(self, **kwargs: object) -> str:
+            calls.append("observe")
+            return "obs-1"
+
+        def recall(self, query: str, **kwargs: object) -> str:
+            calls.append("recall")
+            return query
+
+    server = create_server(FakeService())  # type: ignore[arg-type]
+    tool_names = [tool.name for tool in server._tool_manager.list_tools()]
+    assert "memory_observe" in tool_names
+    assert "memory_recall" in tool_names
+    assert "zeromem_explain" in tool_names
+    assert calls == []  # no module-level service was constructed at import

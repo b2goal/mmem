@@ -49,6 +49,7 @@ class DualViewRetriever:
         *,
         rho: float = 0.6,
         gamma: float = 0.6,
+        dense_seed: bool | None = None,
     ) -> None:
         self.store = store
         self.bm25 = Bm25Retriever(store)
@@ -56,6 +57,7 @@ class DualViewRetriever:
         self.indexer = indexer or ProjectIndexer(store=store, graph_store=self.graph_store)
         self.rho = rho
         self.gamma = gamma
+        self._dense_seed_enabled = dense_seed if dense_seed is not None else dense_seed_in_retrieval()
 
     def _load_context(
         self,
@@ -68,7 +70,7 @@ class DualViewRetriever:
         return units, unit_map, unit_text, unit_timestamp
 
     def _dense_seed(self, query: str, project: str) -> dict[str, float]:
-        if not dense_seed_in_retrieval():
+        if not self._dense_seed_enabled:
             return {}
         if not self.indexer.dense_store.has_index(project):
             return {}

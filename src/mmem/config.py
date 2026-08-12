@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 
 # Characters allowed in path components derived from user input. Everything else
@@ -51,9 +52,30 @@ def embed_enabled() -> bool:
     return os.environ.get("MMEM_EMBED_ENABLED", "1").strip().lower() not in {"0", "false", "no"}
 
 
+def auto_index_enabled() -> bool:
+    return os.environ.get("MMEM_AUTO_INDEX", "1").strip().lower() not in {"0", "false", "no"}
+
+
 def dense_seed_in_retrieval() -> bool:
     if os.environ.get("MMEM_DENSE_SEED", "").strip().lower() in {"1", "true", "yes"}:
         return True
     if os.environ.get("MMEM_DENSE_SEED", "").strip().lower() in {"0", "false", "no"}:
         return False
     return embed_backend() in {"sentence-transformers", "openvino"} or use_openvino()
+
+
+@dataclass(frozen=True)
+class Config:
+    """Composition root: one object carrying every runtime setting."""
+
+    root: Path = field(default_factory=data_dir)
+    embed_backend: str = field(default_factory=embed_backend)
+    embed_model: str = field(default_factory=embed_model)
+    embed_enabled: bool = field(default_factory=embed_enabled)
+    use_openvino: bool = field(default_factory=use_openvino)
+    dense_seed: bool = field(default_factory=dense_seed_in_retrieval)
+    auto_index: bool = field(default_factory=auto_index_enabled)
+
+    @classmethod
+    def from_env(cls) -> "Config":
+        return cls()

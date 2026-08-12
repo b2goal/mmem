@@ -52,10 +52,12 @@ class ProjectIndexer:
         graph_store: GraphStore | None = None,
         root: Path | None = None,
     ) -> None:
-        self.root = root or data_dir()
-        self.store = store or TraceStore(root=self.root)
-        self.graph_store = graph_store or GraphStore(root=self.root)
-        self.dense_store = DenseStore(root=self.root)
+        if root is None:
+            root = store.root if store is not None else data_dir()
+        self.root = root
+        self.store = store or TraceStore(root=root)
+        self.graph_store = graph_store or GraphStore(root=root)
+        self.dense_store = DenseStore(root=root)
 
     def _hierarchy_path(self, project: str) -> Path:
         path = self.root / "projects" / safe_component(project)
@@ -102,11 +104,18 @@ class ProjectIndexer:
         graph_stats = self.graph_store.stats(project)
         units = self.store.load_units(project=project)
         dense_meta = self.dense_store.load_meta(project)
+        indexed_units = (
+            sum(len(turn.get("unit_ids", [])) for turn in hierarchy_data.get("turns", []))
+            if hierarchy_data
+            else 0
+        )
         payload = {
             "project": project,
             "query": query,
             "indexed": hierarchy_path.exists(),
             "units": len(units),
+            "indexed_units": indexed_units,
+            "stale": hierarchy_path.exists() and indexed_units != len(units),
             "graph": {
                 "entities": graph_stats.entities,
                 "context_nodes": graph_stats.context_nodes,
