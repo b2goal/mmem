@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from mmem.config import data_dir, embed_enabled, safe_component
-from mmem.embed import cosine_similarity, get_embedder
+from mmem.embed import get_embedder
 
 
 @dataclass
@@ -119,7 +119,9 @@ class EntityVectorStore:
         """Eq. 8: align each query entity mention to its most similar graph entity.
 
         Returns {entity_id: cosine} with, per mention, the argmax entity and its
-        similarity as activation eta0.
+        similarity as activation eta0. Vectorized with numpy (matrix dot) — the
+        naive Python cosine loop over thousands of 1024-dim entities dominated
+        query latency.
         """
         if not mentions:
             return {}
@@ -129,17 +131,18 @@ class EntityVectorStore:
         if not entity_ids or not vectors:
             return {}
 
-        embedder = get_embedder()
-        mention_vectors = embedder.embed(mentions)
+        import numpy as np
+
+        mention_vectors = np.asarray(get_embedder().embed(mentions), dtype=np.float32)
+        entity_matrix = np.asarray(vectors, dtype=np.float32)
+        similarities = mention_vectors @ entity_matrix.T  # [mentions, entities]
+
         alignment: dict[str, float] = {}
-        for mention_vector in mention_vectors:
-            best_id: str | None = None
-            best_cos = 0.0
-            for entity_id, entity_vector in zip(entity_ids, vectors, strict=False):
-                similarity = cosine_similarity(mention_vector, entity_vector)
-                if similarity > best_cos:
-                    best_cos = similarity
-                    best_id = entity_id
-            if best_id is not None and best_cos > 0.0:
-                alignment[best_id] = max(alignment.get(best_id, 0.0), best_cos)
+        best_positions = similarities.argmax(axis=1)
+        best_scores = similarities.max(axis=1)
+        for position, score in zip(best_positions, best_scores, strict=False):
+            if score <= 0:
+                continue
+            entity_id = entity_ids[int(position)]
+            alignment[entity_id] = max(alignment.get(entity_id, 0.0), float(score))
         return alignment

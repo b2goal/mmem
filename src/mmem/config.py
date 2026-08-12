@@ -51,6 +51,21 @@ def use_openvino() -> bool:
     return os.environ.get("MMEM_USE_OPENVINO", "").strip().lower() in {"1", "true", "yes"}
 
 
+def ov_int8_enabled() -> bool:
+    """Compress the OpenVINO export to INT8 weights (default on)."""
+    return os.environ.get("MMEM_OV_INT8", "1").strip().lower() not in {"0", "false", "no"}
+
+
+def ov_cache_dir() -> str:
+    """Directory for the persistent OpenVINO IR export cache (on D: by default)."""
+    return os.environ.get("MMEM_OV_CACHE", ".cache/ov").strip()
+
+
+def evidence_weight_enabled() -> bool:
+    """Legacy agentmemory-compat boost (× metadata weight). Paper-faithful default: off."""
+    return os.environ.get("MMEM_EVIDENCE_WEIGHT", "0").strip().lower() in {"1", "true", "yes"}
+
+
 def embed_enabled() -> bool:
     return os.environ.get("MMEM_EMBED_ENABLED", "1").strip().lower() not in {"0", "false", "no"}
 
@@ -117,6 +132,7 @@ class RetrievalConfig:
     subject_bonus: float = 0.05  # Eq. 15 Rank: subject compatibility
     answer_bonus: float = 0.03  # Eq. 15 Rank: answer-type compatibility
     temporal_bonus: float = 0.05  # Eq. 15 Rank: temporal compatibility
+    evidence_weight: bool = False  # legacy ×metadata-weight boost (agentmemory compat; not in paper)
 
     @classmethod
     def from_env(cls) -> "RetrievalConfig":
@@ -134,6 +150,7 @@ class RetrievalConfig:
             subject_bonus=_env_float("MMEM_SUBJECT_BONUS", 0.05),
             answer_bonus=_env_float("MMEM_ANSWER_BONUS", 0.03),
             temporal_bonus=_env_float("MMEM_TEMPORAL_BONUS", 0.05),
+            evidence_weight=evidence_weight_enabled(),
         )
 
 

@@ -112,6 +112,46 @@ def test_dense_store_score_skips_stale_index(tmp_path, monkeypatch) -> None:
     assert dense.score("OpenVINO Intel", project="demo") == {}
 
 
+def test_ov_config_knobs(monkeypatch) -> None:
+    from mmem.config import ov_cache_dir, ov_int8_enabled
+
+    monkeypatch.delenv("MMEM_OV_INT8", raising=False)
+    assert ov_int8_enabled() is True
+    monkeypatch.setenv("MMEM_OV_INT8", "0")
+    assert ov_int8_enabled() is False
+
+    monkeypatch.delenv("MMEM_OV_CACHE", raising=False)
+    assert ov_cache_dir() == ".cache/ov"
+    monkeypatch.setenv("MMEM_OV_CACHE", "C:/tmp/ov")
+    assert ov_cache_dir() == "C:/tmp/ov"
+
+
+def test_ov_pooling_mode_reads_model_config(tmp_path, monkeypatch) -> None:
+    import json
+
+    import huggingface_hub
+
+    from mmem.embed.sentence_transformers_backend import _pooling_mode
+
+    (tmp_path / "1_Pooling").mkdir(parents=True)
+    (tmp_path / "1_Pooling" / "config.json").write_text(
+        json.dumps({"pooling_mode_cls_token": True, "pooling_mode_mean_tokens": False}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        huggingface_hub,
+        "snapshot_download",
+        lambda model_name, local_files_only=False: str(tmp_path),
+    )
+    assert _pooling_mode("fake-model") == "cls"
+
+    (tmp_path / "1_Pooling" / "config.json").write_text(
+        json.dumps({"pooling_mode_cls_token": False, "pooling_mode_mean_tokens": True}),
+        encoding="utf-8",
+    )
+    assert _pooling_mode("fake-model") == "mean"
+
+
 def test_merge_seed_scores_combines_lexical_and_dense() -> None:
     merged = merge_seed_scores({"a": 1.0}, {"b": 1.0}, weights=[1.0, 1.0])
     assert merged["a"] > 0
