@@ -79,7 +79,7 @@ class GraphStore:
         with self._connect() as conn:
             for index, unit in enumerate(ordered):
                 context_nodes += 1
-                entities = extract_entities(unit.content, use_spacy=False)
+                entities = extract_entities(unit.content)
                 counts: dict[str, int] = {}
                 for entity in entities:
                     normalized = normalize_entity(entity)

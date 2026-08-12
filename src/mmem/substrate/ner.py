@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 from functools import lru_cache
 
@@ -9,11 +10,18 @@ _UPPER_RE = re.compile(r"\b[A-Z]{2,}\b")
 _FILE_RE = re.compile(r"\b[\w./\\-]+\.(?:py|ts|tsx|js|json|md|mjs)\b", re.IGNORECASE)
 
 
+def ner_mode() -> str:
+    """Configured NER strategy: regex | spacy | hybrid (default: regex)."""
+    mode = os.environ.get("MMEM_NER", "regex").strip().lower()
+    return mode if mode in {"regex", "spacy", "hybrid"} else "regex"
+
+
 @lru_cache(maxsize=1)
 def _spacy_nlp():
     import spacy
 
-    return spacy.load("en_core_web_sm")
+    model = os.environ.get("MMEM_NER_MODEL", "xx_ent_wiki_sm").strip()
+    return spacy.load(model)
 
 
 def _fallback_entities(text: str) -> list[str]:
@@ -26,16 +34,46 @@ def _fallback_entities(text: str) -> list[str]:
     return [entity.strip() for entity in entities if entity and entity.strip()]
 
 
-def extract_entities(text: str, *, use_spacy: bool = True) -> list[str]:
-    if use_spacy:
-        try:
-            doc = _spacy_nlp()(text)
-            entities = [ent.text.strip() for ent in doc.ents if ent.text.strip()]
-            if entities:
-                return _dedupe_preserve_order(entities)
-        except Exception:
-            pass
-    return _dedupe_preserve_order(_fallback_entities(text))
+def _spacy_entities(text: str) -> list[str]:
+    try:
+        doc = _spacy_nlp()(text)
+        return [ent.text.strip() for ent in doc.ents if ent.text.strip()]
+    except Exception:
+        return []
+
+
+def extract_entities(
+    text: str,
+    *,
+    use_spacy: bool | None = None,
+    mode: str | None = None,
+) -> list[str]:
+    """Extract entity mentions from text.
+
+    mode:
+      regex  — lexical patterns only (camelCase, UPPER, files, quoted)
+               deterministic, identifier-friendly, language-agnostic (default)
+      spacy  — spaCy multilingual NER (xx_ent_wiki_sm by default); falls back
+               to regex when the model is unavailable
+      hybrid — union of spacy NER and regex patterns (deduped)
+
+    `use_spacy` is kept for backward compatibility and maps to mode "spacy"
+    when True, "regex" when False; it loses to an explicit `mode`.
+    """
+    resolved = mode or ner_mode()
+    if use_spacy is not None and mode is None:
+        resolved = "spacy" if use_spacy else "regex"
+
+    regex_entities = _fallback_entities(text)
+    if resolved == "regex":
+        return _dedupe_preserve_order(regex_entities)
+
+    spacy_entities = _spacy_entities(text)
+    if resolved == "spacy":
+        return _dedupe_preserve_order(spacy_entities) or regex_entities
+    if resolved == "hybrid":
+        return _dedupe_preserve_order(spacy_entities + regex_entities)
+    return _dedupe_preserve_order(regex_entities)
 
 
 def normalize_entity(name: str) -> str:

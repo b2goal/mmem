@@ -113,7 +113,7 @@ def score_graph_view(
                     similarity if similarity > 0 else 1.0
                 )
     else:
-        query_entities = extract_entities(query, use_spacy=False)
+        query_entities = extract_entities(query)
         seeds = list(dict.fromkeys(query_entities + profile.keywords + profile.quoted))
 
         for seed in seeds:

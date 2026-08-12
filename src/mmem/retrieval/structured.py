@@ -41,7 +41,7 @@ class StructuredRetriever:
         scores: dict[str, float] = {hit.unit.id: hit.score for hit in base_hits}
 
         for context_id, weight in self.graph_store.contexts_for_entities(
-            project, extract_entities(query, use_spacy=False)
+            project, extract_entities(query)
         ).items():
             scores[context_id] = scores.get(context_id, 0.0) + weight * 3.0
 

@@ -106,7 +106,7 @@ class DualViewRetriever:
         mentions = list(
             dict.fromkeys(
                 mention.strip()
-                for mention in extract_entities(query, use_spacy=False) + profile.keywords + profile.quoted
+                for mention in extract_entities(query) + profile.keywords + profile.quoted
                 if mention and mention.strip()
             )
         )

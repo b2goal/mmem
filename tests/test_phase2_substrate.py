@@ -8,6 +8,7 @@ from mmem.ingest import observe
 from mmem.models import TraceUnit
 from mmem.store import TraceStore
 from mmem.substrate import GraphStore, extract_entities
+from mmem.substrate.ner import ner_mode
 
 
 def _unit(
@@ -33,6 +34,32 @@ def test_extract_entities_fallback_finds_file_and_acronym() -> None:
     entities = extract_entities("Use JWT in auth.py for OpenVINO path", use_spacy=False)
     assert "JWT" in entities
     assert any("auth.py" in entity for entity in entities)
+
+
+def test_ner_mode_defaults_to_regex_and_validates_env(monkeypatch) -> None:
+    monkeypatch.delenv("MMEM_NER", raising=False)
+    assert ner_mode() == "regex"
+    monkeypatch.setenv("MMEM_NER", "hybrid")
+    assert ner_mode() == "hybrid"
+    monkeypatch.setenv("MMEM_NER", "bogus")
+    assert ner_mode() == "regex"
+
+
+def test_hybrid_mode_keeps_regex_entities_regardless_of_spacy() -> None:
+    # The regex half of the union is deterministic and model-independent, so
+    # hybrid must always surface identifiers even when no spaCy model exists.
+    entities = extract_entities("Use JWT in auth.py for OpenVINO path", mode="hybrid")
+    assert "JWT" in entities
+    assert any("auth.py" in entity for entity in entities)
+    assert any("OpenVINO" in entity for entity in entities)
+
+
+def test_spacy_mode_falls_back_to_regex_when_no_entities(monkeypatch) -> None:
+    import mmem.substrate.ner as ner_module
+
+    monkeypatch.setattr(ner_module, "_spacy_entities", lambda text: [])
+    entities = extract_entities("Use JWT in auth.py for OpenVINO path", mode="spacy")
+    assert "JWT" in entities
 
 
 def test_build_hierarchy_groups_turns_and_episodes(tmp_path, monkeypatch) -> None:
