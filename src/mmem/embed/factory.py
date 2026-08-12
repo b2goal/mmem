@@ -18,6 +18,21 @@ def reset_embedder() -> None:
     _embedder = None
 
 
+def _ov_cache_available() -> bool:
+    """True when a cached OpenVINO IR export exists for the configured model.
+
+    Lets the `auto` backend prefer the fast INT8 OpenVINO path (load ~12s,
+    GPU-capable) over the heavy fp32 sentence-transformers load.
+    """
+    from pathlib import Path
+
+    from mmem.config import embed_model, ov_cache_dir, ov_int8_enabled, safe_component
+
+    root = Path(ov_cache_dir()) / safe_component(embed_model())
+    root = root / ("int8" if ov_int8_enabled() else "fp32")
+    return (root / "model.xml").exists() and (root / "model.bin").exists()
+
+
 def create_embedder() -> EmbeddingBackend:
     backend = embed_backend()
     if backend == "hash":
@@ -38,6 +53,15 @@ def create_embedder() -> EmbeddingBackend:
 
     if backend == "auto":
         if use_openvino():
+            try:
+                from mmem.embed.sentence_transformers_backend import create_openvino_backend
+
+                return create_openvino_backend()
+            except Exception:
+                pass
+        # Prefer the cached INT8 OpenVINO export (fast, quantized, GPU-capable)
+        # before falling back to fp32 sentence-transformers.
+        if _ov_cache_available():
             try:
                 from mmem.embed.sentence_transformers_backend import create_openvino_backend
 

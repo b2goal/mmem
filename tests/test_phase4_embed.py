@@ -163,6 +163,54 @@ def test_ov_device_knob(monkeypatch) -> None:
     assert ov_device() == "CPU"
 
 
+def test_auto_prefers_cached_openvino_int8(monkeypatch) -> None:
+    # With a cached OpenVINO INT8 export, the default `auto` backend must pick
+    # it (fast, quantized, GPU-capable) instead of loading fp32
+    # sentence-transformers. Model-independent: both backends are mocked.
+    import mmem.embed.factory as factory
+
+    monkeypatch.setenv("MMEM_EMBED_BACKEND", "auto")
+    monkeypatch.setenv("MMEM_USE_OPENVINO", "0")
+    monkeypatch.setattr(factory, "_ov_cache_available", lambda: True)
+
+    sentinel = object()
+
+    def fake_openvino():
+        return sentinel
+
+    def fake_st():
+        raise AssertionError("auto should prefer the cached OpenVINO export")
+
+    monkeypatch.setattr(
+        "mmem.embed.sentence_transformers_backend.create_openvino_backend",
+        fake_openvino,
+    )
+    monkeypatch.setattr(
+        "mmem.embed.sentence_transformers_backend.create_sentence_transformers_backend",
+        fake_st,
+    )
+    assert factory.create_embedder() is sentinel
+
+
+def test_auto_falls_back_without_ov_cache(monkeypatch) -> None:
+    import mmem.embed.factory as factory
+
+    monkeypatch.setenv("MMEM_EMBED_BACKEND", "auto")
+    monkeypatch.setenv("MMEM_USE_OPENVINO", "0")
+    monkeypatch.setattr(factory, "_ov_cache_available", lambda: False)
+
+    sentinel = object()
+
+    def fake_st():
+        return sentinel
+
+    monkeypatch.setattr(
+        "mmem.embed.sentence_transformers_backend.create_sentence_transformers_backend",
+        fake_st,
+    )
+    assert factory.create_embedder() is sentinel
+
+
 def test_merge_seed_scores_combines_lexical_and_dense() -> None:
     merged = merge_seed_scores({"a": 1.0}, {"b": 1.0}, weights=[1.0, 1.0])
     assert merged["a"] > 0
