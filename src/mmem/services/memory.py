@@ -34,7 +34,11 @@ class MemoryService:
     ) -> None:
         self.config = config or Config.from_env()
         self.store = store or TraceStore(root=self.config.root)
-        self.retriever = DualViewRetriever(self.store, dense_seed=self.config.dense_seed)
+        self.retriever = DualViewRetriever(
+            self.store,
+            dense_seed=self.config.dense_seed,
+            settings=self.config.retrieval,
+        )
         self.indexer = ProjectIndexer(
             store=self.store,
             graph_store=self.retriever.graph_store,

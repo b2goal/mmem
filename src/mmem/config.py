@@ -71,6 +71,72 @@ def dense_seed_in_retrieval() -> bool:
     return embed_backend() in {"auto", "sentence-transformers", "openvino"} or use_openvino()
 
 
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    try:
+        return float(raw) if raw else default
+    except ValueError:
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    try:
+        return int(raw) if raw else default
+    except ValueError:
+        return default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if raw in {"1", "true", "yes"}:
+        return True
+    if raw in {"0", "false", "no"}:
+        return False
+    return default
+
+
+@dataclass(frozen=True)
+class RetrievalConfig:
+    """Retrieval hyperparameters behind env knobs (design flaw #7 fix).
+
+    Every magic number in the dual-view pipeline lives here so tuning is
+    explicit and reproducible instead of buried in call sites.
+    """
+
+    rho: float = 0.6  # primary-view routing weight (Eq. 13)
+    gamma: float = 0.6  # PageRank damping (Eq. 10)
+    propagation_steps: int = 2  # Eq. 9 propagation iterations
+    lexical_rho_relational: float = 0.55  # fusion weight of combined seed, relational route
+    lexical_rho_local: float = 0.72  # fusion weight of combined seed, local route
+    combined_lexical_weight: float = 0.55  # BM25 share in the combined seed
+    combined_dense_weight: float = 0.45  # dense share in the combined seed
+    neighbor_factor: float = 0.35  # evidence closure graph-neighbor boost
+    span_factor: float = 0.25  # evidence closure local-span boost
+    temporal_filter: bool = True  # Eq. 15 Filter: drop units outside explicit date cues
+    subject_bonus: float = 0.05  # Eq. 15 Rank: subject compatibility
+    answer_bonus: float = 0.03  # Eq. 15 Rank: answer-type compatibility
+    temporal_bonus: float = 0.05  # Eq. 15 Rank: temporal compatibility
+
+    @classmethod
+    def from_env(cls) -> "RetrievalConfig":
+        return cls(
+            rho=_env_float("MMEM_RHO", 0.6),
+            gamma=_env_float("MMEM_GAMMA", 0.6),
+            propagation_steps=_env_int("MMEM_PROPAGATION_STEPS", 2),
+            lexical_rho_relational=_env_float("MMEM_LEXICAL_RHO_RELATIONAL", 0.55),
+            lexical_rho_local=_env_float("MMEM_LEXICAL_RHO_LOCAL", 0.72),
+            combined_lexical_weight=_env_float("MMEM_COMBINED_LEXICAL_WEIGHT", 0.55),
+            combined_dense_weight=_env_float("MMEM_COMBINED_DENSE_WEIGHT", 0.45),
+            neighbor_factor=_env_float("MMEM_NEIGHBOR_FACTOR", 0.35),
+            span_factor=_env_float("MMEM_SPAN_FACTOR", 0.25),
+            temporal_filter=_env_bool("MMEM_TEMPORAL_FILTER", True),
+            subject_bonus=_env_float("MMEM_SUBJECT_BONUS", 0.05),
+            answer_bonus=_env_float("MMEM_ANSWER_BONUS", 0.03),
+            temporal_bonus=_env_float("MMEM_TEMPORAL_BONUS", 0.05),
+        )
+
+
 @dataclass(frozen=True)
 class Config:
     """Composition root: one object carrying every runtime setting."""
@@ -82,6 +148,7 @@ class Config:
     use_openvino: bool = field(default_factory=use_openvino)
     dense_seed: bool = field(default_factory=dense_seed_in_retrieval)
     auto_index: bool = field(default_factory=auto_index_enabled)
+    retrieval: RetrievalConfig = field(default_factory=RetrievalConfig.from_env)
 
     @classmethod
     def from_env(cls) -> "Config":

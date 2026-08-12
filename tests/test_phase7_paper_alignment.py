@@ -216,6 +216,49 @@ def test_filter_and_rank_boosts_subject_match() -> None:
     assert result["u2"] > result["u1"]
 
 
+def test_retrieval_config_from_env(monkeypatch) -> None:
+    from mmem.config import RetrievalConfig
+
+    monkeypatch.delenv("MMEM_RHO", raising=False)
+    monkeypatch.delenv("MMEM_GAMMA", raising=False)
+    monkeypatch.delenv("MMEM_PROPAGATION_STEPS", raising=False)
+    monkeypatch.delenv("MMEM_TEMPORAL_FILTER", raising=False)
+    assert RetrievalConfig.from_env().rho == 0.6
+    assert RetrievalConfig.from_env().gamma == 0.6
+    assert RetrievalConfig.from_env().temporal_filter is True
+
+    monkeypatch.setenv("MMEM_RHO", "0.7")
+    monkeypatch.setenv("MMEM_GAMMA", "0.5")
+    monkeypatch.setenv("MMEM_PROPAGATION_STEPS", "3")
+    monkeypatch.setenv("MMEM_LEXICAL_RHO_LOCAL", "0.8")
+    monkeypatch.setenv("MMEM_TEMPORAL_FILTER", "0")
+    monkeypatch.setenv("MMEM_SUBJECT_BONUS", "0.2")
+    config = RetrievalConfig.from_env()
+    assert config.rho == 0.7
+    assert config.gamma == 0.5
+    assert config.propagation_steps == 3
+    assert config.lexical_rho_local == 0.8
+    assert config.temporal_filter is False
+    assert config.subject_bonus == 0.2
+
+
+def test_dual_view_uses_settings_and_explicit_params_win(tmp_path, monkeypatch) -> None:
+    from mmem.config import RetrievalConfig
+    from mmem.retrieval.dual_view import DualViewRetriever
+
+    monkeypatch.setenv("MMEM_DATA_DIR", str(tmp_path))
+    store = TraceStore(root=tmp_path)
+    settings = RetrievalConfig(rho=0.7, gamma=0.5, propagation_steps=1, lexical_rho_local=0.8)
+    retriever = DualViewRetriever(store, settings=settings)
+    assert retriever.rho == 0.7
+    assert retriever.gamma == 0.5
+    assert retriever.propagation_steps == 1
+    assert retriever.settings.lexical_rho_local == 0.8
+
+    explicit = DualViewRetriever(store, gamma=0.9, settings=settings)
+    assert explicit.gamma == 0.9
+
+
 def test_dual_view_uses_entity_alignment(tmp_path, monkeypatch, fake_embedder) -> None:
     monkeypatch.setenv("MMEM_DATA_DIR", str(tmp_path))
     store = TraceStore(root=tmp_path)

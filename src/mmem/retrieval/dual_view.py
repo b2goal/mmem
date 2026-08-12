@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 
-from mmem.config import dense_seed_in_retrieval
+from mmem.config import RetrievalConfig, dense_seed_in_retrieval
 from mmem.index import ProjectIndexer
 from mmem.models import TraceUnit
 from mmem.retrieval.bm25 import Bm25Retriever, RecallHit
@@ -49,26 +49,32 @@ class DualViewRetriever:
         graph_store: GraphStore | None = None,
         indexer: ProjectIndexer | None = None,
         *,
-        rho: float = 0.6,
-        gamma: float = 0.6,
+        rho: float | None = None,
+        gamma: float | None = None,
         dense_seed: bool | None = None,
-        propagation_steps: int = 2,
-        temporal_filter: bool = True,
-        subject_bonus: float = 0.05,
-        answer_bonus: float = 0.03,
-        temporal_bonus: float = 0.05,
+        propagation_steps: int | None = None,
+        temporal_filter: bool | None = None,
+        subject_bonus: float | None = None,
+        answer_bonus: float | None = None,
+        temporal_bonus: float | None = None,
+        settings: RetrievalConfig | None = None,
     ) -> None:
         self.store = store
         self.bm25 = Bm25Retriever(store)
         self.graph_store = graph_store or GraphStore(root=store.root)
         self.indexer = indexer or ProjectIndexer(store=store, graph_store=self.graph_store)
-        self.rho = rho
-        self.gamma = gamma
-        self.propagation_steps = propagation_steps
-        self.temporal_filter = temporal_filter
-        self.subject_bonus = subject_bonus
-        self.answer_bonus = answer_bonus
-        self.temporal_bonus = temporal_bonus
+        self.settings = settings or RetrievalConfig.from_env()
+        self.rho = self.settings.rho if rho is None else rho
+        self.gamma = self.settings.gamma if gamma is None else gamma
+        self.propagation_steps = (
+            self.settings.propagation_steps if propagation_steps is None else propagation_steps
+        )
+        self.temporal_filter = (
+            self.settings.temporal_filter if temporal_filter is None else temporal_filter
+        )
+        self.subject_bonus = self.settings.subject_bonus if subject_bonus is None else subject_bonus
+        self.answer_bonus = self.settings.answer_bonus if answer_bonus is None else answer_bonus
+        self.temporal_bonus = self.settings.temporal_bonus if temporal_bonus is None else temporal_bonus
         self._dense_seed_enabled = dense_seed if dense_seed is not None else dense_seed_in_retrieval()
 
     def _load_context(
@@ -135,7 +141,14 @@ class DualViewRetriever:
         lexical_seed = {hit.unit.id: hit.score for hit in bm25_hits}
         dense_seed = self._dense_seed(query, project)
         combined_seed = (
-            merge_seed_scores(lexical_seed, dense_seed, weights=[0.55, 0.45])
+            merge_seed_scores(
+                lexical_seed,
+                dense_seed,
+                weights=[
+                    self.settings.combined_lexical_weight,
+                    self.settings.combined_dense_weight,
+                ],
+            )
             if dense_seed
             else lexical_seed
         )
@@ -165,7 +178,9 @@ class DualViewRetriever:
             hierarchy_scores = normalize_scores(combined_seed)
 
         view_fused = fuse_dual_view(graph_scores, hierarchy_scores, route=route, rho=rho)
-        lexical_rho = 0.72 if route == "local" else 0.55
+        lexical_rho = (
+            self.settings.lexical_rho_local if route == "local" else self.settings.lexical_rho_relational
+        )
         if combined_seed:
             fused = fuse_scores(normalize_scores(combined_seed), view_fused, rho=lexical_rho)
         else:
@@ -177,6 +192,8 @@ class DualViewRetriever:
             hierarchy=hierarchy,
             snapshot=snapshot,
             top_k=min(5, limit),
+            neighbor_factor=self.settings.neighbor_factor,
+            span_factor=self.settings.span_factor,
         )
         if profile.identifiers and combined_seed:
             closed = apply_bm25_floor(closed, combined_seed, limit=limit, strong=True)
@@ -212,7 +229,14 @@ class DualViewRetriever:
         lexical_seed = {hit.unit.id: hit.score for hit in bm25_hits}
         dense_seed = self._dense_seed(query, project)
         combined_seed = (
-            merge_seed_scores(lexical_seed, dense_seed, weights=[0.55, 0.45])
+            merge_seed_scores(
+                lexical_seed,
+                dense_seed,
+                weights=[
+                    self.settings.combined_lexical_weight,
+                    self.settings.combined_dense_weight,
+                ],
+            )
             if dense_seed
             else lexical_seed
         )
@@ -242,7 +266,9 @@ class DualViewRetriever:
             hierarchy_scores = normalize_scores(combined_seed)
 
         view_fused = fuse_dual_view(graph_scores, hierarchy_scores, route=route, rho=rho)
-        lexical_rho = 0.72 if route == "local" else 0.55
+        lexical_rho = (
+            self.settings.lexical_rho_local if route == "local" else self.settings.lexical_rho_relational
+        )
         if combined_seed:
             fused = fuse_scores(normalize_scores(combined_seed), view_fused, rho=lexical_rho)
         else:
