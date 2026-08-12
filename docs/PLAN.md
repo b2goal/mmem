@@ -161,7 +161,7 @@ Shipped: MCP stdio server (`create_server(service)` factory), CLI (`observe/impo
 
 ### 7.5 NER
 
-- [x] **Decision (session 3): keep regex-only as the default.** spaCy `en_core_web_sm` is English-only while the dogfood corpus is heavily Vietnamese; a multilingual NER model is out of scope. `extract_entities(use_spacy=True)` remains available but the graph build stays on the regex fallback — documented trade-off.
+- [x] **Decision (session 3, revised): hybrid is the default** — spaCy multilingual `xx_ent_wiki_sm` ∪ regex patterns (`MMEM_NER=hybrid`), with `regex` as the deterministic escape hatch and `spacy` as model-only. Measured on the dogfood corpus: hybrid adds 32 → 122 Vietnamese entities and lifts mrr 0.821 → 0.881 (hash backend) with zero recall regressions; on BGE-M3 it is neutral (100.0/0.812 vs 100.0/0.815, canary still hit@5). The earlier regex-only decision is superseded by this data.
 - [ ] Measure NER quality on the dogfood corpus *(deferred to Phase 8 loop)*
 
 ### 7.6 Extension decision (paper vs pragmatic)

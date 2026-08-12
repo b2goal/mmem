@@ -11,9 +11,16 @@ _FILE_RE = re.compile(r"\b[\w./\\-]+\.(?:py|ts|tsx|js|json|md|mjs)\b", re.IGNORE
 
 
 def ner_mode() -> str:
-    """Configured NER strategy: regex | spacy | hybrid (default: regex)."""
-    mode = os.environ.get("MMEM_NER", "regex").strip().lower()
-    return mode if mode in {"regex", "spacy", "hybrid"} else "regex"
+    """Configured NER strategy: regex | spacy | hybrid (default: hybrid).
+
+    hybrid = spaCy multilingual (xx_ent_wiki_sm) ∪ regex patterns. Measured on
+    the dogfood corpus (session 3): hybrid adds ~4x Vietnamese entities and
+    improves mrr 0.821 → 0.881 on the hash backend with zero recall regressions;
+    on BGE-M3 it is neutral (100.0/0.812 vs 100.0/0.815). regex remains an
+    escape hatch for fully deterministic identifier-only extraction.
+    """
+    mode = os.environ.get("MMEM_NER", "hybrid").strip().lower()
+    return mode if mode in {"regex", "spacy", "hybrid"} else "hybrid"
 
 
 @lru_cache(maxsize=1)

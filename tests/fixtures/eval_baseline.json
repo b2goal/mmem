@@ -4,11 +4,15 @@
   "limit": 5,
   "fixture": "D:\\source\\mmem\\tests\\fixtures\\eval_queries.json",
   "primary_phase": "phase3_dual_view",
+  "config": {
+    "backend": "hash",
+    "ner": "hybrid"
+  },
   "metrics": {
     "phase3_dual_view": {
       "recall_at_k": 92.9,
-      "mrr": 0.81,
-      "latency_ms_p50": 38.0
+      "mrr": 0.881,
+      "latency_ms_p50": 45.47
     }
   },
   "per_query": [
@@ -30,7 +34,7 @@
     {
       "query": "Cursor hooks MCP contract",
       "phase3_hit": true,
-      "phase3_rank": 2
+      "phase3_rank": 1
     },
     {
       "query": "replace agentmemory completely",
@@ -40,7 +44,7 @@
     {
       "query": "Python monolith MCP stdio server",
       "phase3_hit": true,
-      "phase3_rank": 2
+      "phase3_rank": 1
     },
     {
       "query": "BM25 memory recall implementation",

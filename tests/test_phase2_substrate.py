@@ -36,13 +36,13 @@ def test_extract_entities_fallback_finds_file_and_acronym() -> None:
     assert any("auth.py" in entity for entity in entities)
 
 
-def test_ner_mode_defaults_to_regex_and_validates_env(monkeypatch) -> None:
+def test_ner_mode_defaults_to_hybrid_and_validates_env(monkeypatch) -> None:
     monkeypatch.delenv("MMEM_NER", raising=False)
-    assert ner_mode() == "regex"
-    monkeypatch.setenv("MMEM_NER", "hybrid")
     assert ner_mode() == "hybrid"
-    monkeypatch.setenv("MMEM_NER", "bogus")
+    monkeypatch.setenv("MMEM_NER", "regex")
     assert ner_mode() == "regex"
+    monkeypatch.setenv("MMEM_NER", "bogus")
+    assert ner_mode() == "hybrid"
 
 
 def test_hybrid_mode_keeps_regex_entities_regardless_of_spacy() -> None:

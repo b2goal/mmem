@@ -42,6 +42,9 @@ def enrich_result(
     project: str,
     limit: int,
 ) -> dict[str, Any]:
+    from mmem.config import embed_backend
+    from mmem.substrate.ner import ner_mode
+
     return {
         "meta": {
             "saved_at": datetime.now(timezone.utc).isoformat(),
@@ -49,6 +52,8 @@ def enrich_result(
             "fixture": str(fixture),
             "project": project,
             "limit": limit,
+            "backend": embed_backend(),
+            "ner": ner_mode(),
         },
         **result,
     }
@@ -104,6 +109,10 @@ def baseline_from_result(result: dict[str, Any]) -> dict[str, Any]:
         "limit": result.get("limit"),
         "fixture": result.get("meta", {}).get("fixture"),
         "primary_phase": PRIMARY_PHASE,
+        "config": {
+            "backend": result.get("meta", {}).get("backend"),
+            "ner": result.get("meta", {}).get("ner"),
+        },
         "metrics": {
             PRIMARY_PHASE: dict(result.get(PRIMARY_PHASE, {})),
         },
