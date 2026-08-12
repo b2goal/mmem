@@ -1,86 +1,93 @@
 # Session Handoff — mmem
 
-**Created:** 2026-08-12 · **HEAD:** `c286199` (14 commits)
-**Purpose:** Handoff from a heavy review session. Read this first in the next session; it summarizes the full project review, verified bugs, design flaws, paper-fidelity assessment, and changes made.
+**Created:** 2026-08-12 · **Updated:** 2026-08-12 (session 2) · **HEAD:** `17e7f4d`
+**Purpose:** Handoff from a heavy review session (session 1) plus the bug-fix/hardening session (session 2). Read this first in the next session; it summarizes the full project review, verified bugs, fixes applied, and remaining work.
 
 ---
 
 ## 1. Project at a glance
 
 - **What:** `mmem` — Zero-Mem MCP server for Cursor. Python monolith, MCP stdio transport, zero-LLM-token memory operations (store traces locally, retrieve evidence with BM25 + graph + hierarchy + optional dense).
-- **Layout:** `src/mmem/{cli,config,models,formatting,store,ingest,mcp,services,retrieval,embed,hierarchy,substrate,index,eval}` (~2.9k LOC), `tests/` (~520 LOC, 31 tests), `docs/PLAN.md`, `.cursor/skills/`.
+- **Layout:** `src/mmem/{cli,config,models,formatting,store,ingest,mcp,services,retrieval,embed,hierarchy,substrate,index,eval}` (~3k LOC), `tests/` (41 tests, ~2s, offline), `docs/PLAN.md`, `.cursor/skills/`, `.github/workflows/ci.yml`.
 - **Status:** Phases 0–4 done (core → MCP+BM25 → substrate graph/hierarchy → dual-view retrieval → dense embedding). Phase 5 (Cursor hooks) and Phase 6 (polish/CI) not done.
 - **Reference paper:** arXiv 2607.29377 "Zero-Mem: Zero-Token Memory Operations for LLM Agents" — the project re-implements its memory pipeline (see §4).
 
 ## 2. How to run
 
 ```bash
-.venv/Scripts/python.exe -m pytest          # tests
+.venv/Scripts/python.exe -m pytest          # tests — fast, offline (conftest pins hash backend)
 .venv/Scripts/python.exe -m mmem.mcp        # MCP stdio server
 .venv/Scripts/python.exe -m mmem.cli eval --check-baseline tests/fixtures/eval_baseline.json
 ```
 
-- Environment quirks: `.venv` has **full extras installed** (`sentence-transformers 5.7.0`, `mcp 2.0.0`); `BAAI/bge-small-en-v1.5` is already cached in `~/.cache/huggingface` (test runs download it otherwise).
-- Env vars: `MMEM_DATA_DIR` (default `.mmem-data`), `MMEM_EMBED_BACKEND` (auto/hash/sentence-transformers/openvino), `MMEM_EMBED_ENABLED`, `MMEM_DENSE_SEED`.
+- Environment quirks: `.venv` has **full extras installed** (`sentence-transformers 5.7.0`, `mcp 2.0.0`); `BAAI/bge-small-en-v1.5` is already cached in `~/.cache/huggingface` (the test suite no longer touches it — `tests/conftest.py` pins `MMEM_EMBED_BACKEND=hash`).
+- Env vars: `MMEM_DATA_DIR` (default `.mmem-data`), `MMEM_EMBED_BACKEND` (auto/hash/sentence-transformers/openvino), `MMEM_EMBED_ENABLED`, `MMEM_DENSE_SEED`, `MMEM_AUTO_INDEX` (default 1), `MMEM_EMBED_MODEL`, `MMEM_USE_OPENVINO`.
 
-## 3. Review findings (all verified by execution/probes; code unchanged)
+## 3. Review findings (all verified by execution/probes)
 
-### 3.1 Confirmed bugs
+### 3.1 Confirmed bugs — **all four fixed in session 2**
 
-| # | Bug | Location |
-|---|-----|----------|
-| 1 | **Path traversal** — `project`/`session_id` used raw as path components; probe wrote files outside `MMEM_DATA_DIR` | `store/trace_store.py:44-50`, `config.py:15-19` |
-| 2 | **Latency regression never fails** — `compare_to_baseline` appends latency regression but leaves `passed=True` | `eval/run_log.py:173-185` |
-| 3 | **Chronology scrambled** — units sorted by `(timestamp, uuid4-hex)`; transcript imports give all units the same timestamp → random turn/episode/adjacency order | `models.py:36`, `hierarchy/builder.py:62`, `graph_store.py:78` |
-| 4 | **Numbers treated as temporal cues** — `temporal_cues` = dates + *all* numbers; substring match vs ISO timestamps gives +0.35 to nearly every unit | `retrieval/query_profile.py:38,60`, `retrieval/hierarchy_view.py:27-32,76` |
+| # | Bug | Fix |
+|---|-----|-----|
+| 1 | **Path traversal** — `project`/`session_id` used raw as path components | `config.safe_component()` applied in `project_slug`, `TraceStore`, `ProjectIndexer`, `DenseStore` |
+| 2 | **Latency regression never fails** — `compare_to_baseline` appends regression but leaves `passed=True` | `report.passed = False` added in latency branch |
+| 3 | **Chronology scrambled** — units sorted by `(timestamp, uuid4-hex)`; same-timestamp imports gave random turn/episode/adjacency order | `TraceUnit.seq` per-session ordinal assigned on append, backfilled from JSONL line order on load; `unit_order_key` used in builder/graph/dense |
+| 4 | **Numbers treated as temporal cues** — `temporal_cues` = dates + *all* numbers; substring match vs ISO timestamps inflated nearly every unit | cues now date-like only (`_DATE_RE` covers ISO datetimes + `M/D/YYYY`) |
 
-### 3.2 Design flaws (see previous review for detail)
+Commit: `59d2479`. Eval became **deterministic** (was 83.3↔100.0 randomly on the same commit).
 
-1. **Index freshness (biggest):** `observe()` only appends traces; graph/hierarchy/dense need manual `mmem index rebuild`. Stale/missing `hierarchy.json` → `DualViewRetriever` silently falls back to BM25 (`dual_view.py:87-89`). No incremental index.
-2. **Split-brain storage:** `ProjectIndexer.root = data_dir()` while `store.root`/`GraphStore.root` come from the passed root — probe showed `graph.db` and `hierarchy.json` landing in different dirs when no env var set.
-3. **Unversioned persistence:** `hierarchy.json`/`dense_vectors.json` have no schema version; `load_hierarchy` uses `TurnNode(**item)` → `TypeError` on both older and newer payloads.
-4. **Dense vectors as JSON** (`list[list[float]]`, whole file loaded per `score()`) — does not scale; should be numpy/SQLite blobs.
-5. **Module-level singleton** `_service = MemoryService()` at import in `mcp/server.py:16` — no DI, not unit-testable.
-6. **Default config contradiction:** `MMEM_EMBED_BACKEND=auto` + `MMEM_EMBED_ENABLED=1` builds dense index with the real model, but `dense_seed_in_retrieval()` returns `False` for `"auto"` → dense never used in retrieval by default.
-7. **~15 magic numbers** (γ=0.6, ρ=0.6, weights [0.55,0.45], floors 0.97/1e-6, factors 0.35/0.25/0.85…) scattered with no config layer; `route_query(override=...)` is dead API.
-8. **`append()` not transactional** (JSONL write then separate count update; no locking) — concurrent writers / mid-crash drift.
-9. **Eval process:** "hit" = substring keyword match (not relevance); `eval_baseline.json` embeds an absolute Windows path; latency in baseline is machine-dependent; no CI.
+### 3.2 Design flaws (fixed / remaining)
 
-### 3.3 Test issues
+1. **Index freshness (biggest, fixed):** `MemoryService.observe_trace` now rebuilds the project index after every observe (`MMEM_AUTO_INDEX=0` disables); `explain()` reports `indexed_units`/`stale`. **Still missing:** incremental index (full rebuild is O(n) per observe — fine for current sizes; with sentence-transformers, set `MMEM_EMBED_BACKEND=hash` for interactive use).
+2. **Split-brain storage (fixed):** `ProjectIndexer` derives its root from the injected store, so `graph.db` and `hierarchy.json` always share one root.
+3. **Unversioned persistence (open):** `hierarchy.json`/`dense_vectors.json` have no schema version; `load_hierarchy` uses `TurnNode(**item)` → `TypeError` on older/newer payloads.
+4. **Dense vectors as JSON (open):** `list[list[float]]`, whole file loaded per `score()` — should be numpy/SQLite blobs.
+5. **Module-level singleton (fixed):** MCP server built via `create_server(service)` factory; `MemoryService` takes a `Config` composition root.
+6. **Default config contradiction (open):** `MMEM_EMBED_BACKEND=auto` + `MMEM_EMBED_ENABLED=1` builds dense index with the real model, but `dense_seed_in_retrieval()` returns `False` for `"auto"` → dense never used in retrieval by default (see §7.5).
+7. **~15 magic numbers (open):** γ=0.6, ρ=0.6, weights [0.55,0.45], floors 0.97/1e-6, factors 0.35/0.25/0.85… no config layer; `route_query(override=...)` is dead API.
+8. **`append()` not transactional (open):** JSONL write then separate count update; no locking — concurrent writers / mid-crash drift.
+9. **Eval process (open):** "hit" = substring keyword match (not relevance); `eval_baseline.json` embeds a machine-specific fixture path; latency is machine-dependent; CI eval baseline deliberately excludes latency (see below).
 
-- `tests/test_phase4_embed.py::test_create_embedder_defaults_to_hash_without_ml_deps` **fails** in this env (sentence-transformers installed) — env-dependent; should `pytest.importorskip` or monkeypatch.
-- No `conftest.py`; suite hits HuggingFace (downloads model, ~50s) — pin `MMEM_EMBED_BACKEND=hash` / `MMEM_EMBED_ENABLED=0` in tests.
+### 3.3 Test issues — **fixed in session 2**
+
+- `tests/conftest.py` pins `MMEM_EMBED_BACKEND=hash` + `MMEM_EMBED_ENABLED=1` and resets the embedder — suite is offline and ~2s.
+- `test_create_embedder_defaults_to_hash_without_ml_deps` now simulates a missing `sentence-transformers` via a fake `__import__` instead of depending on the host env.
+- CI (`.github/workflows/ci.yml`): pytest on 3.11/3.13 + an `eval-regression` job that seeds a store from `tests/fixtures/transcripts` and checks `tests/fixtures/ci_baseline.json` (recall/mrr only).
 
 ## 4. Paper-fidelity assessment (arXiv 2607.29377)
 
-Verdict: **faithful skeleton, weak in the dense/sentence machinery.**
+Verdict: **faithful skeleton, weak in the dense/sentence machinery.** Unchanged from session 1 — see §7.5 for the alignment options.
 
-- **Matches exactly:** graph edge weight Eq. 4 (`count/total` per unit, `graph_store.py:88-107`); adjacency edges; hierarchy turn/window/episode/local; min-max normalization + fusion Eq. 12-13 (`scoring.py`, `fusion.py`); Personalized PageRank Eq. 10 (`scoring.py:32-67`, γ=0.6, 25 iters); γ=ρ=0.6; top-5 budget; provenance preservation; zero-LLM memory ops.
-- **Missing/divergent:**
-  - Eq. 8 entity alignment via **dense cosine** → replaced by lexical `_entity_matches` (`graph_view.py:9-17`).
-  - Eq. 9 sentence-level propagation with `sim(q,z)` → not implemented; reset built directly from entity-context weights.
-  - Eq. 15 calibration `Filter + Rank` → only weight multiply + score>0 filter (`calibration.py:44-57`).
-  - Eq. 16 answer calibration → N/A (mmem has no reader/answer stage).
-  - Dense model: paper uses **BGE-M3**; default here is `bge-small-en-v1.5`; NER: paper uses spaCy, mmem defaults to regex fallback (`use_spacy=False`).
-  - mmem adds a **3rd fusion term** (`combined_seed` BM25+dense with `lexical_rho`, `dual_view.py:129-134`) + `apply_bm25_floor`/`apply_lexical_tiebreak` — extensions not in the paper.
-  - Eval is on a self-made 12-query fixture (from this repo's own transcripts), not LoCoMo/HotpotQA — numbers not comparable.
+- **Matches exactly:** graph edge weight Eq. 4; adjacency edges; hierarchy turn/window/episode/local; min-max normalization + fusion Eq. 12-13; Personalized PageRank Eq. 10 (γ=0.6, 25 iters); γ=ρ=0.6; top-5 budget; provenance preservation; zero-LLM memory ops.
+- **Missing/divergent:** Eq. 8 entity alignment via dense cosine (lexical fallback); Eq. 9 sentence-level propagation; Eq. 15 Filter+Rank calibration (weight multiply only); BGE-M3 (defaults to `bge-small-en-v1.5`); spaCy NER (regex fallback default); a 3rd fusion term + BM25 floor/tiebreak extensions not in the paper; eval on a self-made fixture, not LoCoMo/HotpotQA.
 
-## 5. Changes made this session
+## 5. Changes made (session 2)
 
-1. **New project skill** `.reasonix/skills/temp-scripts/SKILL.md` — scratch/probe scripts must go under `<workspace>/.temp/` (gitignored), cleaned up before finishing.
-2. **`.gitignore`** — added `.temp/`.
-3. **Commit:** `c286199 chore: add temp-scripts skill and gitignore .temp`.
+1. `59d2479 fix: address confirmed review bugs 1-4` — path traversal, latency-fail, per-session ordinals, date-only temporal cues (+8 tests).
+2. `27896ab feat(index): auto-maintain index on observe via composition root` — `Config` dataclass (`config.py`), root propagation fix, auto-rebuild on observe with `MMEM_AUTO_INDEX` knob, `explain()` freshness, `DualViewRetriever(dense_seed=...)`, `create_server(service)` MCP factory (+4 tests).
+3. `17e7f4d test: pin deterministic embed backend and wire CI` — `tests/conftest.py`, deterministic embedder fallback test, transcripts fixture + `ci_baseline.json`, `.github/workflows/ci.yml`.
+4. `eval_baseline.json` **regenerated** to the deterministic values: recall_at_k **83.3**, mrr **0.833** (was 100.0/0.84 — that old number was a lucky random-ordering draw). Two queries now consistently miss (see §6).
 
-## 6. Repo hygiene notes
+## 6. Known retrieval misses (post-fix, deterministic)
 
-- `.reasonix/desktop-topic-*.json` are untracked harness state — decide whether to gitignore.
-- `docs/PLAN.md` is stale ("Phase 2 complete; Phase 3 next") — update if touched.
-- No CI (`.github/`), no lint config (`.ruff_cache` ignored but ruff not configured).
+Eval `--check-baseline` passes, but two of 12 fixture queries miss:
+
+- `BM25 memory recall implementation` — keyword `memory_recall`-bearing units rank 4–6 in BM25; dual-view lexical fusion (3rd fusion term, ρ=0.55/0.72) pushes them below top-5.
+- `brainstorm architecture decisions one by one` — the `brainstorm` unit is a long planning doc; hierarchy/graph fusion does not surface it in top-5.
+
+Both queries **hit with plain BM25 top-5**, so this is a fusion-weight/calibration quality issue (design flaws 7/9), not a bug in the fixes. Fixing it means touching the fusion weights or the eval "hit" definition — treat as part of §7.5 if paper alignment is the goal, or a separate tuning task.
 
 ## 7. Suggested next steps (priority order)
 
-1. Fix confirmed bugs 1–4: sanitize `project`/`session_id`; set `passed=False` on latency regression; add per-session ordinal ordering; restrict temporal cues to date-like patterns.
-2. Index lifecycle: auto-maintain graph/hierarchy/dense on `observe()` (or expose freshness in `explain()`).
-3. Composition root: single root/config object; inject service into MCP server (drop module singleton).
-4. Test hardening: add `conftest.py` pinning `MMEM_EMBED_BACKEND=hash`; skip env-dependent embedder test; wire CI to run `pytest` + `mmem eval --check-baseline`.
-5. Paper alignment (if that is the goal): enable dense seed by default + BGE-M3; implement Eq. 8-9 (dense entity alignment + sentence propagation); real `Filter`/`Rank` calibration; document or drop the 3rd fusion term.
+1. ~~Fix confirmed bugs 1–4~~ **done** (`59d2479`).
+2. ~~Index lifecycle: auto-maintain on observe + freshness~~ **done** (`27896ab`); incremental index still open (see §3.2.1).
+3. ~~Composition root + MCP injection~~ **done** (`27896ab`).
+4. ~~Test hardening + CI~~ **done** (`17e7f4d`).
+5. **Paper alignment (if that is the goal):** enable dense seed by default (`MMEM_DENSE_SEED` semantics for `auto`) + BGE-M3; implement Eq. 8–9 (dense entity alignment + sentence propagation); real `Filter`/`Rank` calibration; document or drop the 3rd fusion term. **Decision needed** — ask the user whether mmem is meant to mirror the paper (then do this) or to stay a pragmatic BM25+graph store (then tune eval quality directly).
+6. Phase 5 (Cursor hooks) and Phase 6 (polish: governance/export tools, `.env.example`, README migration guide) from `docs/PLAN.md`.
+
+## 8. Repo hygiene notes
+
+- `.reasonix/desktop-topic-*.json` are untracked harness state — still not gitignored.
+- `docs/PLAN.md` status updated to match reality.
+- CI present (`.github/workflows/ci.yml`); no lint config yet (`.ruff_cache` ignored but ruff not configured).

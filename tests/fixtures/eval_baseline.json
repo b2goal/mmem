@@ -2,13 +2,13 @@
   "version": 1,
   "project": "mmem",
   "limit": 5,
-  "fixture": "D:\\source\\mmem\\tests\\fixtures\\eval_queries.json",
+  "fixture": "tests/fixtures/eval_queries.json",
   "primary_phase": "phase3_dual_view",
   "metrics": {
     "phase3_dual_view": {
-      "recall_at_k": 100.0,
-      "mrr": 0.84,
-      "latency_ms_p50": 32.64
+      "recall_at_k": 83.3,
+      "mrr": 0.833,
+      "latency_ms_p50": 41.03
     }
   },
   "per_query": [
@@ -30,7 +30,7 @@
     {
       "query": "Cursor hooks MCP contract",
       "phase3_hit": true,
-      "phase3_rank": 2
+      "phase3_rank": 1
     },
     {
       "query": "replace agentmemory completely",
@@ -44,8 +44,8 @@
     },
     {
       "query": "BM25 memory recall implementation",
-      "phase3_hit": true,
-      "phase3_rank": 4
+      "phase3_hit": false,
+      "phase3_rank": null
     },
     {
       "query": "import Cursor agent transcripts",
@@ -64,8 +64,8 @@
     },
     {
       "query": "brainstorm architecture decisions one by one",
-      "phase3_hit": true,
-      "phase3_rank": 3
+      "phase3_hit": false,
+      "phase3_rank": null
     },
     {
       "query": "test token time turn statistics local data",

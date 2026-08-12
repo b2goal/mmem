@@ -2,8 +2,8 @@
 
 Zero-Mem MCP server for Cursor. Replaces agentmemory. Python monolith, MCP stdio, paper-faithful retrieval, zero LLM in memory ops.
 
-**Status:** Phase 2 complete (graph + hierarchy); Phase 3 next (dual-view retrieval)  
-**Last updated:** 2026-08-12
+**Status:** Phases 0–4 complete (core → MCP+BM25 → substrate graph/hierarchy → dual-view retrieval → dense embedding). Phase 5 (Cursor hooks) and Phase 6 (polish/CI) not done. Review bugs 1–4 fixed; index auto-maintenance, composition root, and CI wired — see `docs/HANDOFF.md`.  
+**Last updated:** 2026-08-12 (session 2)
 
 ---
 
@@ -407,6 +407,4 @@ Post-install: `python -m spacy download en_core_web_sm`
 
 ## Next action
 
-Start **Phase 0** — scaffold `pyproject.toml`, `src/mmem/mcp.py` stub, contract test, `.cursor/mcp.json`.
-
-Each phase ends with commits per `commit-on-change` skill.
+Continue from `docs/HANDOFF.md` §7. Remaining: Phase 5 (Cursor hooks), Phase 6 polish, and the conditional paper-alignment work (item 5 in the handoff: enable dense seed by default + BGE-M3, implement Eq. 8–9, real Filter/Rank calibration).
