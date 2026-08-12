@@ -6,7 +6,16 @@ import sys
 from pathlib import Path
 
 from mmem.config import project_slug
-from mmem.eval import load_fixture, run_eval
+from mmem.eval import (
+    compare_to_baseline,
+    enrich_result,
+    eval_runs_dir,
+    load_baseline,
+    load_fixture,
+    run_eval,
+    save_eval_run,
+    write_baseline,
+)
 from mmem.ingest import import_transcript_dir, observe
 from mmem.services import MemoryService
 from mmem.store import TraceStore
@@ -94,7 +103,39 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     queries = load_fixture(fixture)
     project = project_slug(args.project or None)
     result = run_eval(store, project, queries, limit=args.limit)
-    _print(json.dumps(result, ensure_ascii=False, indent=2))
+    enriched = enrich_result(
+        result,
+        fixture=fixture,
+        project=project,
+        limit=args.limit,
+    )
+
+    saved_path: Path | None = None
+    if not args.no_save:
+        output_dir = Path(args.output).expanduser().resolve() if args.output else eval_runs_dir(store.root)
+        saved_path = save_eval_run(enriched, output_dir=output_dir, label=args.label or "")
+
+    if args.update_baseline:
+        baseline_path = Path(args.update_baseline).expanduser().resolve()
+        write_baseline(enriched, baseline_path)
+
+    regression = None
+    if args.check_baseline:
+        baseline_path = Path(args.check_baseline).expanduser().resolve()
+        regression = compare_to_baseline(enriched, load_baseline(baseline_path))
+
+    payload: dict = {"result": enriched}
+    if saved_path is not None:
+        payload["saved_to"] = str(saved_path)
+    if args.update_baseline:
+        payload["baseline_updated"] = str(Path(args.update_baseline).expanduser().resolve())
+    if regression is not None:
+        payload["regression"] = regression.to_dict()
+
+    _print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+    if regression is not None and not regression.passed:
+        return 1
     return 0
 
 
@@ -138,7 +179,10 @@ def main(argv: list[str] | None = None) -> int:
     explain_parser.add_argument("--project", default="")
     explain_parser.set_defaults(func=_cmd_explain)
 
-    eval_parser = subparsers.add_parser("eval", help="Compare Phase 1 vs Phase 2 retrieval on fixture queries")
+    eval_parser = subparsers.add_parser(
+        "eval",
+        help="Compare retrieval phases on fixture queries and log runs for tuning",
+    )
     eval_parser.add_argument(
         "--fixture",
         default="tests/fixtures/eval_queries.json",
@@ -146,6 +190,23 @@ def main(argv: list[str] | None = None) -> int:
     )
     eval_parser.add_argument("--project", default="mmem")
     eval_parser.add_argument("--limit", type=int, default=5)
+    eval_parser.add_argument(
+        "--output",
+        default="",
+        help="Directory for eval run logs (default: MMEM_DATA_DIR/dev/eval-runs)",
+    )
+    eval_parser.add_argument("--label", default="", help="Optional label suffix for run filename")
+    eval_parser.add_argument("--no-save", action="store_true", help="Skip writing eval run history")
+    eval_parser.add_argument(
+        "--check-baseline",
+        default="",
+        help="Compare against baseline JSON; exit 1 on regression",
+    )
+    eval_parser.add_argument(
+        "--update-baseline",
+        default="",
+        help="Write baseline JSON from this run",
+    )
     eval_parser.set_defaults(func=_cmd_eval)
 
     args = parser.parse_args(argv)

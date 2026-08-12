@@ -1,0 +1,76 @@
+{
+  "version": 1,
+  "project": "mmem",
+  "limit": 5,
+  "fixture": "tests/fixtures/eval_queries.json",
+  "primary_phase": "phase3_dual_view",
+  "metrics": {
+    "phase3_dual_view": {
+      "recall_at_k": 91.7,
+      "mrr": 0.808,
+      "latency_ms_p50": 25.7
+    }
+  },
+  "per_query": [
+    {
+      "query": "Zero-Mem zero-token memory paper arxiv",
+      "phase3_hit": true,
+      "phase3_rank": 1
+    },
+    {
+      "query": "OpenVINO Intel laptop embedding",
+      "phase3_hit": true,
+      "phase3_rank": 1
+    },
+    {
+      "query": "commit-on-change git skill",
+      "phase3_hit": true,
+      "phase3_rank": 1
+    },
+    {
+      "query": "Cursor hooks MCP contract",
+      "phase3_hit": true,
+      "phase3_rank": 2
+    },
+    {
+      "query": "replace agentmemory completely",
+      "phase3_hit": true,
+      "phase3_rank": 1
+    },
+    {
+      "query": "Python monolith MCP stdio server",
+      "phase3_hit": true,
+      "phase3_rank": 1
+    },
+    {
+      "query": "BM25 memory recall implementation",
+      "phase3_hit": false,
+      "phase3_rank": null
+    },
+    {
+      "query": "import Cursor agent transcripts",
+      "phase3_hit": true,
+      "phase3_rank": 1
+    },
+    {
+      "query": "dual-view PageRank hierarchy retrieval",
+      "phase3_hit": true,
+      "phase3_rank": 1
+    },
+    {
+      "query": "entity context graph spaCy NER",
+      "phase3_hit": true,
+      "phase3_rank": 1
+    },
+    {
+      "query": "brainstorm architecture decisions one by one",
+      "phase3_hit": true,
+      "phase3_rank": 5
+    },
+    {
+      "query": "test token time turn statistics local data",
+      "phase3_hit": true,
+      "phase3_rank": 1
+    }
+  ]
+}
