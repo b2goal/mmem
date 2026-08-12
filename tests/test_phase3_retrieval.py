@@ -158,6 +158,6 @@ def test_memory_service_explain_includes_dual_view(tmp_path, monkeypatch) -> Non
     import json
 
     data = json.loads(payload)
-    assert data["routing"] == "dual_view"
+    assert data["routing"] == "dual_view_dense"
     assert "dual_view" in data
     assert data["dual_view"]["route"] in {"relational", "local"}

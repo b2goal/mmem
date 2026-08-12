@@ -1,0 +1,91 @@
+from __future__ import annotations
+
+import pytest
+
+from mmem.embed import HashEmbeddingBackend, cosine_similarity, reset_embedder
+from mmem.embed.factory import create_embedder
+from mmem.index import DenseStore, ProjectIndexer
+from mmem.ingest import observe
+from mmem.retrieval.dense import merge_seed_scores
+from mmem.retrieval.dual_view import DualViewRetriever
+from mmem.store import TraceStore
+from mmem.substrate import GraphStore
+
+
+@pytest.fixture(autouse=True)
+def _reset_embedder() -> None:
+    reset_embedder()
+
+
+def test_hash_embedder_is_deterministic() -> None:
+    backend = HashEmbeddingBackend()
+    first = backend.embed(["OpenVINO Intel laptop embedding"])
+    second = backend.embed(["OpenVINO Intel laptop embedding"])
+    assert first == second
+    assert len(first[0]) == backend.dimension
+
+
+def test_cosine_similarity_prefers_related_text() -> None:
+    backend = HashEmbeddingBackend()
+    query, related, unrelated = backend.embed(
+        [
+            "OpenVINO Intel laptop embedding",
+            "OpenVINO path on Intel CPU laptop",
+            "git commit skill documentation",
+        ]
+    )
+    assert cosine_similarity(query, related) > cosine_similarity(query, unrelated)
+
+
+def test_dense_store_build_and_score(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("MMEM_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("MMEM_EMBED_BACKEND", "hash")
+    store = TraceStore(root=tmp_path)
+    observe(store, content="OpenVINO Intel laptop embedding path", session_id="s1", project="demo")
+    observe(store, content="git commit skill documentation", session_id="s1", project="demo")
+
+    dense = DenseStore(root=tmp_path)
+    units = store.load_units(project="demo")
+    meta = dense.build("demo", units)
+    assert meta.vectors == 2
+    assert meta.backend == "hash"
+    assert dense.has_index("demo")
+
+    scores = dense.score("OpenVINO Intel", project="demo")
+    assert scores
+    top_id = max(scores.items(), key=lambda item: item[1])[0]
+    unit = next(unit for unit in units if unit.id == top_id)
+    assert "OpenVINO" in unit.content
+
+
+def test_merge_seed_scores_combines_lexical_and_dense() -> None:
+    merged = merge_seed_scores({"a": 1.0}, {"b": 1.0}, weights=[1.0, 1.0])
+    assert merged["a"] > 0
+    assert merged["b"] > 0
+
+
+def test_dual_view_uses_dense_index(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("MMEM_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("MMEM_EMBED_BACKEND", "hash")
+    monkeypatch.setenv("MMEM_DENSE_SEED", "1")
+    store = TraceStore(root=tmp_path)
+    observe(store, content="PageRank dual-view hierarchy retrieval blueprint", session_id="s1", project="demo")
+    observe(store, content="Unrelated README formatting only", session_id="s1", project="demo")
+
+    graph_store = GraphStore(root=tmp_path)
+    indexer = ProjectIndexer(store=store, graph_store=graph_store)
+    indexer.rebuild("demo")
+
+    retriever = DualViewRetriever(store, graph_store=graph_store, indexer=indexer)
+    hits = retriever.recall("PageRank hierarchy retrieval", project="demo", limit=3)
+    assert hits
+    assert any("PageRank" in hit.unit.content for hit in hits)
+
+    explanation = retriever.explain("PageRank hierarchy retrieval", project="demo")
+    assert explanation.dense_top
+
+
+def test_create_embedder_defaults_to_hash_without_ml_deps(monkeypatch) -> None:
+    monkeypatch.setenv("MMEM_EMBED_BACKEND", "auto")
+    embedder = create_embedder()
+    assert embedder.name == "hash"

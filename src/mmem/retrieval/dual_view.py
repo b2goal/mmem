@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 
+from mmem.config import dense_seed_in_retrieval
 from mmem.index import ProjectIndexer
 from mmem.models import TraceUnit
 from mmem.retrieval.bm25 import Bm25Retriever, RecallHit
@@ -12,6 +13,7 @@ from mmem.retrieval.calibration import (
     calibrate_scores,
     rank_hits,
 )
+from mmem.retrieval.dense import merge_seed_scores
 from mmem.retrieval.fusion import fuse_dual_view, top_score_preview
 from mmem.retrieval.graph_view import score_graph_view
 from mmem.retrieval.hierarchy_view import score_hierarchy_view
@@ -27,6 +29,7 @@ class DualViewExplanation:
     route: str
     rho: float
     profile: dict
+    dense_top: list[dict]
     graph_top: list[dict]
     hierarchy_top: list[dict]
     fused_top: list[dict]
@@ -36,7 +39,7 @@ class DualViewExplanation:
 
 
 class DualViewRetriever:
-    """Phase 3: query profile, routing, graph PageRank, hierarchy view, fusion, closure."""
+    """Phase 3+4: dual-view retrieval with optional dense embedding seeds."""
 
     def __init__(
         self,
@@ -64,6 +67,13 @@ class DualViewRetriever:
         unit_timestamp = {unit.id: unit.timestamp for unit in units}
         return units, unit_map, unit_text, unit_timestamp
 
+    def _dense_seed(self, query: str, project: str) -> dict[str, float]:
+        if not dense_seed_in_retrieval():
+            return {}
+        if not self.indexer.dense_store.has_index(project):
+            return {}
+        return self.indexer.dense_store.score(query, project)
+
     def recall(
         self,
         query: str,
@@ -88,6 +98,12 @@ class DualViewRetriever:
 
         bm25_hits = self.bm25.recall(query, project=project, limit=max(limit * 2, 10))
         lexical_seed = {hit.unit.id: hit.score for hit in bm25_hits}
+        dense_seed = self._dense_seed(query, project)
+        combined_seed = (
+            merge_seed_scores(lexical_seed, dense_seed, weights=[0.55, 0.45])
+            if dense_seed
+            else lexical_seed
+        )
 
         graph_scores = score_graph_view(
             query,
@@ -95,37 +111,38 @@ class DualViewRetriever:
             snapshot,
             unit_text,
             gamma=self.gamma,
+            dense_seed=dense_seed,
         )
         hierarchy_scores = score_hierarchy_view(
             profile,
             hierarchy,
             unit_text,
             unit_timestamp,
-            lexical_seed=lexical_seed,
+            lexical_seed=combined_seed,
         )
 
-        if not graph_scores and lexical_seed:
-            graph_scores = normalize_scores(lexical_seed)
-        if not hierarchy_scores and lexical_seed:
-            hierarchy_scores = normalize_scores(lexical_seed)
+        if not graph_scores and combined_seed:
+            graph_scores = normalize_scores(combined_seed)
+        if not hierarchy_scores and combined_seed:
+            hierarchy_scores = normalize_scores(combined_seed)
 
         view_fused = fuse_dual_view(graph_scores, hierarchy_scores, route=route, rho=rho)
         lexical_rho = 0.72 if route == "local" else 0.55
-        if lexical_seed:
-            fused = fuse_scores(normalize_scores(lexical_seed), view_fused, rho=lexical_rho)
+        if combined_seed:
+            fused = fuse_scores(normalize_scores(combined_seed), view_fused, rho=lexical_rho)
         else:
             fused = view_fused
-        if profile.identifiers and lexical_seed:
-            fused = apply_bm25_floor(fused, lexical_seed, limit=limit, strong=True)
+        if profile.identifiers and combined_seed:
+            fused = apply_bm25_floor(fused, combined_seed, limit=limit, strong=True)
         closed = apply_evidence_closure(
             fused,
             hierarchy=hierarchy,
             snapshot=snapshot,
             top_k=min(5, limit),
         )
-        if profile.identifiers and lexical_seed:
-            closed = apply_bm25_floor(closed, lexical_seed, limit=limit, strong=True)
-        closed = apply_lexical_tiebreak(closed, lexical_seed)
+        if profile.identifiers and combined_seed:
+            closed = apply_bm25_floor(closed, combined_seed, limit=limit, strong=True)
+        closed = apply_lexical_tiebreak(closed, combined_seed)
         calibrated = calibrate_scores(closed, unit_map)
         return rank_hits(calibrated, unit_map, limit=limit)
 
@@ -143,25 +160,33 @@ class DualViewRetriever:
 
         bm25_hits = self.bm25.recall(query, project=project, limit=10)
         lexical_seed = {hit.unit.id: hit.score for hit in bm25_hits}
+        dense_seed = self._dense_seed(query, project)
+        combined_seed = (
+            merge_seed_scores(lexical_seed, dense_seed, weights=[0.55, 0.45])
+            if dense_seed
+            else lexical_seed
+        )
 
-        graph_scores = score_graph_view(query, profile, snapshot, unit_text, gamma=self.gamma)
+        graph_scores = score_graph_view(
+            query, profile, snapshot, unit_text, gamma=self.gamma, dense_seed=dense_seed
+        )
         hierarchy_scores = score_hierarchy_view(
             profile,
             hierarchy,
             unit_text,
             unit_timestamp,
-            lexical_seed=lexical_seed,
+            lexical_seed=combined_seed,
         ) if hierarchy else {}
 
-        if not graph_scores and lexical_seed:
-            graph_scores = normalize_scores(lexical_seed)
-        if not hierarchy_scores and lexical_seed:
-            hierarchy_scores = normalize_scores(lexical_seed)
+        if not graph_scores and combined_seed:
+            graph_scores = normalize_scores(combined_seed)
+        if not hierarchy_scores and combined_seed:
+            hierarchy_scores = normalize_scores(combined_seed)
 
         view_fused = fuse_dual_view(graph_scores, hierarchy_scores, route=route, rho=rho)
         lexical_rho = 0.72 if route == "local" else 0.55
-        if lexical_seed:
-            fused = fuse_scores(normalize_scores(lexical_seed), view_fused, rho=lexical_rho)
+        if combined_seed:
+            fused = fuse_scores(normalize_scores(combined_seed), view_fused, rho=lexical_rho)
         else:
             fused = view_fused
         return DualViewExplanation(
@@ -173,7 +198,9 @@ class DualViewRetriever:
                 "answer_type": profile.answer_type,
                 "temporal_cues": profile.temporal_cues,
                 "quoted": profile.quoted,
+                "identifiers": profile.identifiers,
             },
+            dense_top=top_score_preview(dense_seed, unit_text),
             graph_top=top_score_preview(graph_scores, unit_text),
             hierarchy_top=top_score_preview(hierarchy_scores, unit_text),
             fused_top=top_score_preview(fused, unit_text),

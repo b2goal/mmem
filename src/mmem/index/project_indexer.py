@@ -6,6 +6,7 @@ from pathlib import Path
 
 from mmem.config import data_dir
 from mmem.hierarchy import EpisodeNode, Hierarchy, TurnNode, WindowNode, build_hierarchy
+from mmem.index.dense_store import DenseIndexMeta, DenseStore
 from mmem.models import TraceUnit
 from mmem.store import TraceStore
 from mmem.substrate import GraphStore, GraphStats
@@ -20,9 +21,10 @@ class IndexStats:
     windows: int
     episodes: int
     local_spans: int
+    dense: DenseIndexMeta | None = None
 
     def to_dict(self) -> dict:
-        return {
+        payload = {
             "project": self.project,
             "units": self.units,
             "graph": {
@@ -38,6 +40,9 @@ class IndexStats:
                 "local_spans": self.local_spans,
             },
         }
+        if self.dense is not None:
+            payload["dense"] = self.dense.to_dict()
+        return payload
 
 
 class ProjectIndexer:
@@ -50,6 +55,7 @@ class ProjectIndexer:
         self.root = root or data_dir()
         self.store = store or TraceStore(root=self.root)
         self.graph_store = graph_store or GraphStore(root=self.root)
+        self.dense_store = DenseStore(root=self.root)
 
     def _hierarchy_path(self, project: str) -> Path:
         path = self.root / "projects" / project
@@ -60,6 +66,7 @@ class ProjectIndexer:
         units = self.store.load_units(project=project)
         graph_stats = self.graph_store.build_from_units(project, units)
         hierarchy = build_hierarchy(units)
+        dense_meta = self.dense_store.build(project, units)
         self._hierarchy_path(project).write_text(
             json.dumps(hierarchy.to_dict(), ensure_ascii=False, indent=2),
             encoding="utf-8",
@@ -72,6 +79,7 @@ class ProjectIndexer:
             windows=len(hierarchy.windows),
             episodes=len(hierarchy.episodes),
             local_spans=len(hierarchy.local_spans),
+            dense=dense_meta,
         )
 
     def load_hierarchy(self, project: str) -> Hierarchy | None:
@@ -93,7 +101,8 @@ class ProjectIndexer:
             hierarchy_data = json.loads(hierarchy_path.read_text(encoding="utf-8"))
         graph_stats = self.graph_store.stats(project)
         units = self.store.load_units(project=project)
-        return {
+        dense_meta = self.dense_store.load_meta(project)
+        payload = {
             "project": project,
             "query": query,
             "indexed": hierarchy_path.exists(),
@@ -110,5 +119,7 @@ class ProjectIndexer:
                 "episodes": len(hierarchy_data["episodes"]) if hierarchy_data else 0,
                 "local_spans": len(hierarchy_data.get("local_spans", {})) if hierarchy_data else 0,
             },
-            "routing": "not_indexed" if not hierarchy_path.exists() else "dual_view",
+            "dense": dense_meta.to_dict() if dense_meta else None,
+            "routing": "not_indexed" if not hierarchy_path.exists() else "dual_view_dense",
         }
+        return payload

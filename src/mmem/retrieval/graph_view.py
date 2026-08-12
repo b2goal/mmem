@@ -31,6 +31,7 @@ def score_graph_view(
     unit_text: dict[str, str],
     *,
     gamma: float = 0.6,
+    dense_seed: dict[str, float] | None = None,
 ) -> dict[str, float]:
     query_entities = extract_entities(query, use_spacy=False)
     seeds = list(dict.fromkeys(query_entities + profile.keywords + profile.quoted))
@@ -44,6 +45,11 @@ def score_graph_view(
                 entity_weight = snapshot.entity_context.get(context_id, {}).get(entity_id, 0.0)
                 if entity_weight > 0:
                     reset[context_id] = reset.get(context_id, 0.0) + entity_weight
+
+    if not reset and dense_seed:
+        for context_id, score in dense_seed.items():
+            if score > 0:
+                reset[context_id] = reset.get(context_id, 0.0) + score
 
     if not reset:
         for context_id, entity_weights in snapshot.entity_context.items():
