@@ -59,3 +59,7 @@ Tell the user which commit to revert and what it contained before reverting.
 ## Scope
 
 This skill applies to the **mmem** repository only.
+
+## Related skills
+
+Before changing Cursor-facing APIs, read `mmem-cursor-target` skill and its contract files.
