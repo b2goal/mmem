@@ -115,7 +115,7 @@ class TraceStore:
             traces_dir = project_path / "traces"
             if not traces_dir.exists():
                 continue
-            for trace_file in traces_dir.glob("*.jsonl"):
+            for trace_file in sorted(traces_dir.glob("*.jsonl")):
                 with trace_file.open(encoding="utf-8") as fh:
                     for line in fh:
                         line = line.strip()

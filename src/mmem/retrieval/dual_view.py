@@ -5,7 +5,13 @@ from dataclasses import asdict, dataclass
 from mmem.index import ProjectIndexer
 from mmem.models import TraceUnit
 from mmem.retrieval.bm25 import Bm25Retriever, RecallHit
-from mmem.retrieval.calibration import apply_evidence_closure, calibrate_scores, rank_hits
+from mmem.retrieval.calibration import (
+    apply_bm25_floor,
+    apply_evidence_closure,
+    apply_lexical_tiebreak,
+    calibrate_scores,
+    rank_hits,
+)
 from mmem.retrieval.fusion import fuse_dual_view, top_score_preview
 from mmem.retrieval.graph_view import score_graph_view
 from mmem.retrieval.hierarchy_view import score_hierarchy_view
@@ -104,16 +110,22 @@ class DualViewRetriever:
             hierarchy_scores = normalize_scores(lexical_seed)
 
         view_fused = fuse_dual_view(graph_scores, hierarchy_scores, route=route, rho=rho)
+        lexical_rho = 0.72 if route == "local" else 0.55
         if lexical_seed:
-            fused = fuse_scores(normalize_scores(lexical_seed), view_fused, rho=0.55)
+            fused = fuse_scores(normalize_scores(lexical_seed), view_fused, rho=lexical_rho)
         else:
             fused = view_fused
+        if profile.identifiers and lexical_seed:
+            fused = apply_bm25_floor(fused, lexical_seed, limit=limit, strong=True)
         closed = apply_evidence_closure(
             fused,
             hierarchy=hierarchy,
             snapshot=snapshot,
             top_k=min(5, limit),
         )
+        if profile.identifiers and lexical_seed:
+            closed = apply_bm25_floor(closed, lexical_seed, limit=limit, strong=True)
+        closed = apply_lexical_tiebreak(closed, lexical_seed)
         calibrated = calibrate_scores(closed, unit_map)
         return rank_hits(calibrated, unit_map, limit=limit)
 
@@ -147,8 +159,9 @@ class DualViewRetriever:
             hierarchy_scores = normalize_scores(lexical_seed)
 
         view_fused = fuse_dual_view(graph_scores, hierarchy_scores, route=route, rho=rho)
+        lexical_rho = 0.72 if route == "local" else 0.55
         if lexical_seed:
-            fused = fuse_scores(normalize_scores(lexical_seed), view_fused, rho=0.55)
+            fused = fuse_scores(normalize_scores(lexical_seed), view_fused, rho=lexical_rho)
         else:
             fused = view_fused
         return DualViewExplanation(

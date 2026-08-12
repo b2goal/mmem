@@ -8,6 +8,12 @@ _NUMBER_RE = re.compile(r"\b\d+(?:\.\d+)?\b")
 _QUOTED_RE = re.compile(r'"([^"]{2,80})"|\'([^\']{2,80})\'')
 _WH_RE = re.compile(r"\b(?:what|when|where|who|why|how)\b", re.IGNORECASE)
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+")
+_IDENTIFIER_RE = re.compile(
+    r"\b[A-Z][A-Za-z0-9]*(?:[A-Z][a-z0-9]+)+\b"
+    r"|\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b"
+    r"|\b[A-Z][A-Z0-9]{1,}\b"
+    r"|\b[\w.-]+\.(?:py|ts|tsx|js|json|md)\b"
+)
 
 
 @dataclass
@@ -18,6 +24,7 @@ class QueryProfile:
     temporal_cues: list[str] = field(default_factory=list)
     boundary: str = ""
     quoted: list[str] = field(default_factory=list)
+    identifiers: list[str] = field(default_factory=list)
 
 
 def tokenize(text: str) -> list[str]:
@@ -44,6 +51,8 @@ def build_query_profile(query: str) -> QueryProfile:
     if _WH_RE.search(query) and len(keywords) > 1:
         subject = " ".join(keywords[:3])
 
+    identifiers = list(dict.fromkeys(match.group(0) for match in _IDENTIFIER_RE.finditer(query)))
+
     return QueryProfile(
         subject=subject,
         keywords=keywords,
@@ -51,4 +60,5 @@ def build_query_profile(query: str) -> QueryProfile:
         temporal_cues=temporal + numbers,
         boundary="",
         quoted=quoted,
+        identifiers=identifiers,
     )

@@ -61,7 +61,7 @@ class StructuredRetriever:
             for unit_id in hierarchy.local_spans.get(turn_id, []):
                 scores[unit_id] = scores.get(unit_id, 0.0) + hit.score * 0.25
 
-        ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
+        ranked = sorted(scores.items(), key=lambda item: (-item[1], item[0]))
         hits: list[RecallHit] = []
         for unit_id, score in ranked:
             if score <= 0:

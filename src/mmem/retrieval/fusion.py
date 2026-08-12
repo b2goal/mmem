@@ -16,7 +16,7 @@ def fuse_dual_view(
 
 
 def top_score_preview(scores: dict[str, float], unit_text: dict[str, str], *, limit: int = 5) -> list[dict]:
-    ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)[:limit]
+    ranked = sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:limit]
     preview: list[dict] = []
     for unit_id, score in ranked:
         text = unit_text.get(unit_id, "").replace("\n", " ")[:120]

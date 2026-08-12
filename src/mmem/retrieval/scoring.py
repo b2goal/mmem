@@ -24,7 +24,7 @@ def fuse_scores(
     if primary is secondary:  # pragma: no cover - defensive
         keys = set(primary_norm)
     fused: dict[str, float] = {}
-    for key in keys:
+    for key in sorted(keys):
         fused[key] = rho * primary_norm.get(key, 0.0) + (1.0 - rho) * secondary_norm.get(key, 0.0)
     return fused
 
@@ -36,14 +36,15 @@ def personalized_pagerank(
     gamma: float = 0.6,
     iterations: int = 25,
 ) -> dict[str, float]:
-    nodes: set[str] = set(reset)
+    node_set: set[str] = set(reset)
     for node, neighbors in adjacency.items():
-        nodes.add(node)
-        nodes.update(neighbors)
+        node_set.add(node)
+        node_set.update(neighbors)
 
-    if not nodes:
+    if not node_set:
         return {}
 
+    nodes = sorted(node_set)
     reset_total = sum(reset.values()) or 1.0
     reset = {node: reset.get(node, 0.0) / reset_total for node in nodes}
 
@@ -52,7 +53,8 @@ def personalized_pagerank(
 
     for _ in range(iterations):
         incoming: dict[str, float] = {node: 0.0 for node in nodes}
-        for source, neighbors in adjacency.items():
+        for source in sorted(adjacency):
+            neighbors = adjacency[source]
             if source not in pi:
                 continue
             share = pi[source] / out_degree[source]

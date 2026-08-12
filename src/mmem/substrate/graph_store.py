@@ -192,17 +192,23 @@ class GraphStore:
         snapshot = GraphSnapshot()
         with self._connect() as conn:
             for entity_id, normalized in conn.execute(
-                "SELECT id, normalized FROM entities WHERE project = ?",
+                "SELECT id, normalized FROM entities WHERE project = ? ORDER BY id",
                 (project,),
             ):
                 snapshot.entities[entity_id] = normalized
             for context_id, entity_id, weight in conn.execute(
-                "SELECT context_id, entity_id, weight FROM entity_context_edges WHERE project = ?",
+                """
+                SELECT context_id, entity_id, weight FROM entity_context_edges
+                WHERE project = ? ORDER BY context_id, entity_id
+                """,
                 (project,),
             ):
                 snapshot.entity_context.setdefault(context_id, {})[entity_id] = float(weight)
             for from_id, to_id in conn.execute(
-                "SELECT from_context_id, to_context_id FROM context_adjacency WHERE project = ?",
+                """
+                SELECT from_context_id, to_context_id FROM context_adjacency
+                WHERE project = ? ORDER BY from_context_id, to_context_id
+                """,
                 (project,),
             ):
                 snapshot.adjacency.setdefault(from_id, []).append(to_id)

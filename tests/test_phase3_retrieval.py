@@ -20,8 +20,22 @@ def test_query_profile_extracts_keywords_and_temporal_cues() -> None:
     assert "2026-08-12" in profile.temporal_cues
 
 
+def test_query_profile_extracts_code_identifiers() -> None:
+    profile = build_query_profile("BM25 memory recall Bm25Retriever auth.py")
+    assert "BM25" in profile.identifiers
+    assert "Bm25Retriever" in profile.identifiers
+    assert "auth.py" in profile.identifiers
+
+
 def test_route_query_prefers_local_for_temporal_questions() -> None:
     profile = build_query_profile("when was the last session updated?")
+    route, rho = route_query(profile)
+    assert route == "local"
+    assert rho == 0.6
+
+
+def test_route_query_prefers_local_for_brainstorm_decisions() -> None:
+    profile = build_query_profile("brainstorm architecture decisions one by one")
     route, rho = route_query(profile)
     assert route == "local"
     assert rho == 0.6
@@ -47,6 +61,47 @@ def test_fuse_scores_prefers_primary_view() -> None:
 
 def test_normalize_scores_handles_flat_values() -> None:
     assert normalize_scores({"a": 2.0, "b": 2.0}) == {"a": 1.0, "b": 1.0}
+
+
+def test_apply_bm25_floor_keeps_lexical_hits_in_top_k() -> None:
+    from mmem.retrieval.calibration import apply_bm25_floor
+
+    scores = {"graph": 1.0, "noise1": 0.9, "noise2": 0.8, "noise3": 0.7, "noise4": 0.6}
+    lexical = {"lexical": 5.0}
+    boosted = apply_bm25_floor(scores, lexical, limit=3, strong=True)
+    ranked = sorted(boosted.items(), key=lambda item: (-item[1], item[0]))[:3]
+    assert any(unit_id == "lexical" for unit_id, _ in ranked)
+
+
+def test_apply_lexical_tiebreak_prefers_stronger_bm25_match() -> None:
+    from mmem.retrieval.calibration import apply_lexical_tiebreak
+
+    scores = {"a": 1.0, "b": 1.0}
+    lexical = {"a": 2.0, "b": 8.0}
+    boosted = apply_lexical_tiebreak(scores, lexical)
+    assert boosted["b"] > boosted["a"]
+
+
+def test_fuse_scores_is_order_independent() -> None:
+    primary = {"a": 10.0, "b": 1.0, "c": 5.0}
+    secondary = {"b": 10.0, "d": 1.0, "c": 5.0}
+    first = fuse_scores(primary, secondary, rho=0.5)
+    second = fuse_scores(dict(reversed(list(primary.items()))), secondary, rho=0.5)
+    assert first == second
+
+
+def test_rank_hits_breaks_score_ties_by_unit_id(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("MMEM_DATA_DIR", str(tmp_path))
+    from mmem.models import TraceUnit
+    from mmem.retrieval.calibration import rank_hits
+
+    units = {
+        "b": TraceUnit(id="b", session_id="s", project="d", timestamp="t", content="b", hook_type="x"),
+        "a": TraceUnit(id="a", session_id="s", project="d", timestamp="t", content="a", hook_type="x"),
+    }
+    hits = rank_hits({"a": 1.0, "b": 1.0}, units, limit=2)
+    assert [hit.unit.id for hit in hits] == ["a", "b"]
+
 
 
 def test_dual_view_recall_uses_graph_and_hierarchy(tmp_path, monkeypatch) -> None:

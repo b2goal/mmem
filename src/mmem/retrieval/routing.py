@@ -38,6 +38,10 @@ def route_query(profile: QueryProfile, *, override: str | None = None) -> tuple[
     local = len(keywords & LOCAL_HINTS) + (1 if profile.temporal_cues else 0)
     if profile.answer_type in {"temporal", "number"}:
         local += 1
+    if {"brainstorm", "architecture", "decisions"} & keywords:
+        local += 2
+    if {"one", "by"}.issubset(keywords):
+        local += 1
 
     if relational > local:
         return "relational", 0.6
