@@ -11,6 +11,7 @@ from mmem.retrieval.calibration import (
     apply_evidence_closure,
     apply_lexical_tiebreak,
     calibrate_scores,
+    filter_and_rank,
     rank_hits,
 )
 from mmem.retrieval.dense import merge_seed_scores
@@ -52,6 +53,10 @@ class DualViewRetriever:
         gamma: float = 0.6,
         dense_seed: bool | None = None,
         propagation_steps: int = 2,
+        temporal_filter: bool = True,
+        subject_bonus: float = 0.05,
+        answer_bonus: float = 0.03,
+        temporal_bonus: float = 0.05,
     ) -> None:
         self.store = store
         self.bm25 = Bm25Retriever(store)
@@ -60,6 +65,10 @@ class DualViewRetriever:
         self.rho = rho
         self.gamma = gamma
         self.propagation_steps = propagation_steps
+        self.temporal_filter = temporal_filter
+        self.subject_bonus = subject_bonus
+        self.answer_bonus = answer_bonus
+        self.temporal_bonus = temporal_bonus
         self._dense_seed_enabled = dense_seed if dense_seed is not None else dense_seed_in_retrieval()
 
     def _load_context(
@@ -172,7 +181,19 @@ class DualViewRetriever:
         if profile.identifiers and combined_seed:
             closed = apply_bm25_floor(closed, combined_seed, limit=limit, strong=True)
         closed = apply_lexical_tiebreak(closed, combined_seed)
-        calibrated = calibrate_scores(closed, unit_map)
+        calibrated = calibrate_scores(
+            filter_and_rank(
+                closed,
+                profile,
+                unit_map,
+                unit_timestamp,
+                temporal_filter=self.temporal_filter,
+                subject_bonus=self.subject_bonus,
+                answer_bonus=self.answer_bonus,
+                temporal_bonus=self.temporal_bonus,
+            ),
+            unit_map,
+        )
         return rank_hits(calibrated, unit_map, limit=limit)
 
     def explain(

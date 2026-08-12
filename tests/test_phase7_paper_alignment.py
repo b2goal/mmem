@@ -153,6 +153,69 @@ def test_score_graph_view_dense_path_ranks_relevant_sentences() -> None:
     assert dense != lexical
 
 
+def test_filter_and_rank_drops_out_of_date_units_when_cue_present() -> None:
+    from mmem.models import TraceUnit
+    from mmem.retrieval.calibration import filter_and_rank
+    from mmem.retrieval.query_profile import build_query_profile
+
+    units = {
+        "u1": TraceUnit(id="u1", session_id="s1", project="p", timestamp="2026-08-12T08:00:00+00:00", content="alpha"),
+        "u2": TraceUnit(id="u2", session_id="s1", project="p", timestamp="2026-08-10T08:00:00+00:00", content="alpha"),
+    }
+    unit_map = {unit_id: unit for unit_id, unit in units.items()}
+    unit_timestamp = {unit_id: unit.timestamp for unit_id, unit in units.items()}
+    profile = build_query_profile("when did the change happen on 2026-08-12")
+    assert profile.answer_type == "temporal"
+    assert profile.temporal_cues == ["2026-08-12"]
+
+    result = filter_and_rank(
+        {"u1": 1.0, "u2": 0.9},
+        profile,
+        unit_map,
+        unit_timestamp,
+    )
+    assert set(result) == {"u1"}
+
+
+def test_filter_and_rank_keeps_all_without_date_cue() -> None:
+    from mmem.models import TraceUnit
+    from mmem.retrieval.calibration import filter_and_rank
+    from mmem.retrieval.query_profile import build_query_profile
+
+    units = {
+        "u1": TraceUnit(id="u1", session_id="s1", project="p", timestamp="2026-08-12T08:00:00+00:00", content="alpha"),
+        "u2": TraceUnit(id="u2", session_id="s1", project="p", timestamp="2026-08-10T08:00:00+00:00", content="alpha"),
+    }
+    unit_map = {unit_id: unit for unit_id, unit in units.items()}
+    unit_timestamp = {unit_id: unit.timestamp for unit_id, unit in units.items()}
+    profile = build_query_profile("alpha recent session")
+    result = filter_and_rank({"u1": 1.0, "u2": 0.9}, profile, unit_map, unit_timestamp)
+    assert set(result) == {"u1", "u2"}
+
+
+def test_filter_and_rank_boosts_subject_match() -> None:
+    from mmem.models import TraceUnit
+    from mmem.retrieval.calibration import filter_and_rank
+    from mmem.retrieval.query_profile import build_query_profile
+
+    units = {
+        "u1": TraceUnit(id="u1", session_id="s1", project="p", timestamp="2026-08-12T08:00:00+00:00", content="PageRank"),
+        "u2": TraceUnit(id="u2", session_id="s1", project="p", timestamp="2026-08-12T09:00:00+00:00", content="PageRank hierarchy blueprint"),
+    }
+    unit_map = {unit_id: unit for unit_id, unit in units.items()}
+    unit_timestamp = {unit_id: unit.timestamp for unit_id, unit in units.items()}
+    profile = build_query_profile('PageRank "hierarchy blueprint"')
+    result = filter_and_rank(
+        {"u1": 1.0, "u2": 1.0},
+        profile,
+        unit_map,
+        unit_timestamp,
+        subject_bonus=0.1,
+    )
+    # u2 matches the subject ("hierarchy blueprint") and is ranked above u1.
+    assert result["u2"] > result["u1"]
+
+
 def test_dual_view_uses_entity_alignment(tmp_path, monkeypatch, fake_embedder) -> None:
     monkeypatch.setenv("MMEM_DATA_DIR", str(tmp_path))
     store = TraceStore(root=tmp_path)

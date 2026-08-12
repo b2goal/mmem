@@ -1,9 +1,17 @@
 from __future__ import annotations
 
+import re
+from datetime import datetime
+
 from mmem.hierarchy import Hierarchy
 from mmem.models import TraceUnit
 from mmem.retrieval.bm25 import RecallHit
+from mmem.retrieval.query_profile import QueryProfile
 from mmem.substrate.graph_store import GraphSnapshot
+
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_NUMBER_RE = re.compile(r"\d")
+_PATH_RE = re.compile(r"[\\/][\w.\-]+(?:\.[\w]+)?")
 
 
 def apply_evidence_closure(
@@ -55,6 +63,70 @@ def calibrate_scores(
         weight = float(unit.metadata.get("weight", 1.0)) if unit.metadata else 1.0
         calibrated[unit_id] = score * weight
     return calibrated
+
+
+def filter_and_rank(
+    scores: dict[str, float],
+    profile: QueryProfile,
+    unit_map: dict[str, TraceUnit],
+    unit_timestamp: dict[str, str],
+    *,
+    temporal_filter: bool = True,
+    subject_bonus: float = 0.05,
+    answer_bonus: float = 0.03,
+    temporal_bonus: float = 0.05,
+) -> dict[str, float]:
+    """Eq. 15: deterministic Filter then Rank over the closed evidence set.
+
+    Filter enforces hard constraints: zero-score candidates are dropped and,
+    when the query carries an explicit full-date cue, units with a parseable
+    timestamp outside that date are removed (boundary/temporal validity).
+
+    Rank re-orders admissible evidence by query-profile compatibility without
+    altering content: small deterministic bonuses for subject, answer-type and
+    temporal-cue matches. Bonuses stay small so fused evidence scores dominate.
+    """
+    date_cues = [cue for cue in profile.temporal_cues if _DATE_ONLY_RE.match(cue)]
+
+    filtered: dict[str, float] = {}
+    for unit_id, score in scores.items():
+        if score <= 0:
+            continue
+        unit = unit_map.get(unit_id)
+        if unit is None:
+            continue
+        if temporal_filter and date_cues:
+            timestamp = unit_timestamp.get(unit_id, "")
+            if timestamp:
+                try:
+                    unit_date = datetime.fromisoformat(timestamp.replace("Z", "+00:00")).date().isoformat()
+                    if not any(unit_date == cue for cue in date_cues):
+                        continue
+                except ValueError:
+                    pass  # unparseable timestamp → keep (can't prove violation)
+        filtered[unit_id] = score
+
+    if not filtered:
+        return {}
+
+    subject = profile.subject.lower() if profile.subject else ""
+    answer_type = profile.answer_type
+    temporal = " ".join(profile.temporal_cues).lower()
+
+    ranked: dict[str, float] = {}
+    for unit_id, score in filtered.items():
+        content = unit_map[unit_id].content.lower()
+        bonus = 0.0
+        if subject and subject in content:
+            bonus += subject_bonus
+        if answer_type == "number" and _NUMBER_RE.search(content):
+            bonus += answer_bonus
+        elif answer_type == "path" and _PATH_RE.search(content):
+            bonus += answer_bonus
+        elif answer_type == "temporal" and temporal and temporal in unit_timestamp.get(unit_id, "").lower():
+            bonus += temporal_bonus
+        ranked[unit_id] = score + bonus
+    return ranked
 
 
 def apply_bm25_floor(
