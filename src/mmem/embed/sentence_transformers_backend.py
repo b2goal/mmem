@@ -66,8 +66,19 @@ class OpenVINOEmbeddingBackend:
         core = ov.Core()
         xml_path = self._export_root / "model.xml"
         if xml_path.exists():
-            return core.compile_model(xml_path, "CPU")
+            return self._compile(core, xml_path)
         return self._export_and_cache(core)
+
+    def _compile(self, core: "ov.Core", xml_path: Path) -> "ov.CompiledModel":
+        from mmem.config import ov_device
+
+        device = ov_device()
+        try:
+            return core.compile_model(xml_path, device)
+        except Exception:
+            # Fall back to CPU when the requested device is unavailable or the
+            # model can't run there (e.g. INT8 on an unsupported GPU).
+            return core.compile_model(xml_path, "CPU")
 
     def _export_and_cache(self, core: "ov.Core"):
         import numpy as np
@@ -95,7 +106,7 @@ class OpenVINOEmbeddingBackend:
         shutil.rmtree(self._export_root, ignore_errors=True)
         shutil.move(str(tmp_dir), str(self._export_root))
         del hf_model, st
-        return core.compile_model(self._export_root / "model.xml", "CPU")
+        return self._compile(core, self._export_root / "model.xml")
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         import numpy as np

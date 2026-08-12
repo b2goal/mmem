@@ -152,6 +152,17 @@ def test_ov_pooling_mode_reads_model_config(tmp_path, monkeypatch) -> None:
     assert _pooling_mode("fake-model") == "mean"
 
 
+def test_ov_device_knob(monkeypatch) -> None:
+    from mmem.config import ov_device
+
+    monkeypatch.delenv("MMEM_OV_DEVICE", raising=False)
+    assert ov_device() == "CPU"
+    monkeypatch.setenv("MMEM_OV_DEVICE", "GPU")
+    assert ov_device() == "GPU"
+    monkeypatch.setenv("MMEM_OV_DEVICE", "AUTO")
+    assert ov_device() == "AUTO"
+
+
 def test_merge_seed_scores_combines_lexical_and_dense() -> None:
     merged = merge_seed_scores({"a": 1.0}, {"b": 1.0}, weights=[1.0, 1.0])
     assert merged["a"] > 0

@@ -61,6 +61,16 @@ def ov_cache_dir() -> str:
     return os.environ.get("MMEM_OV_CACHE", ".cache/ov").strip()
 
 
+def ov_device() -> str:
+    """OpenVINO inference device: CPU (default) | GPU | AUTO | CPU,GPU.
+
+    Measured on i7-1360P (Iris Xe iGPU): GPU is ~1.75x faster than CPU for
+    batched embedding (rebuilds) but at parity for single queries. Falls back
+    to CPU automatically when the requested device is unavailable.
+    """
+    return os.environ.get("MMEM_OV_DEVICE", "CPU").strip() or "CPU"
+
+
 def evidence_weight_enabled() -> bool:
     """Legacy agentmemory-compat boost (× metadata weight). Paper-faithful default: off."""
     return os.environ.get("MMEM_EVIDENCE_WEIGHT", "0").strip().lower() in {"1", "true", "yes"}
