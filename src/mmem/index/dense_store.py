@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from mmem.config import data_dir, embed_enabled, safe_component
-from mmem.embed import cosine_similarity, get_embedder
+from mmem.embed import get_embedder
 from mmem.models import TraceUnit, unit_order_key
 
 
@@ -30,6 +30,17 @@ class DenseIndexMeta:
 class DenseStore:
     def __init__(self, root: Path | None = None) -> None:
         self.root = root or data_dir()
+        # Cache of parsed vectors per index signature, so a 14K+ unit index
+        # doesn't re-parse megabytes of JSON + rebuild the numpy matrix per query.
+        self._cache: dict[tuple, tuple[list[str], object]] = {}
+
+    def _cache_key(self, project: str, meta: DenseIndexMeta) -> tuple:
+        path = self._vectors_path(project)
+        try:
+            mtime = path.stat().st_mtime_ns
+        except OSError:
+            mtime = 0
+        return (project, meta.model, meta.backend, meta.vectors, mtime)
 
     def _project_dir(self, project: str) -> Path:
         path = self.root / "projects" / safe_component(project)
@@ -109,14 +120,23 @@ class DenseStore:
         if meta.backend != embedder.name or meta.model != embedder.model:
             return {}
 
-        unit_ids, vectors = self.load_vectors(project)
-        if not unit_ids or not vectors:
-            return {}
+        import numpy as np
 
-        query_vector = embedder.embed([query])[0]
-        scores: dict[str, float] = {}
-        for unit_id, vector in zip(unit_ids, vectors, strict=False):
-            similarity = cosine_similarity(query_vector, vector)
-            if similarity > 0:
-                scores[unit_id] = similarity
-        return scores
+        key = self._cache_key(project, meta)
+        cached = self._cache.get(key)
+        if cached is None:
+            unit_ids, vectors = self.load_vectors(project)
+            if not unit_ids or not vectors:
+                return {}
+            matrix = np.asarray(vectors, dtype=np.float32)
+            self._cache[key] = (unit_ids, matrix)
+            cached = (unit_ids, matrix)
+        unit_ids, matrix = cached
+
+        query_vector = np.asarray(embedder.embed([query])[0], dtype=np.float32)
+        similarities = matrix @ query_vector
+        return {
+            unit_id: float(similarity)
+            for unit_id, similarity in zip(unit_ids, similarities, strict=False)
+            if similarity > 0
+        }

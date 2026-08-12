@@ -36,6 +36,17 @@ class EntityVectorStore:
 
     def __init__(self, root: Path | None = None) -> None:
         self.root = root or data_dir()
+        # Cache parsed entity vectors per index signature (avoid re-parsing
+        # the JSON + rebuilding the numpy matrix on every query).
+        self._cache: dict[tuple, tuple[list[str], object]] = {}
+
+    def _cache_key(self, project: str, meta: EntityVectorMeta) -> tuple:
+        path = self._vectors_path(project)
+        try:
+            mtime = path.stat().st_mtime_ns
+        except OSError:
+            mtime = 0
+        return (project, meta.model, meta.backend, meta.vectors, mtime)
 
     def _project_dir(self, project: str) -> Path:
         path = self.root / "projects" / safe_component(project)
@@ -127,14 +138,24 @@ class EntityVectorStore:
             return {}
         if not self.is_current(project):
             return {}
-        entity_ids, vectors = self.load(project)
-        if not entity_ids or not vectors:
+        meta = self.load_meta(project)
+        if meta is None:
             return {}
 
         import numpy as np
 
+        key = self._cache_key(project, meta)
+        cached = self._cache.get(key)
+        if cached is None:
+            entity_ids, vectors = self.load(project)
+            if not entity_ids or not vectors:
+                return {}
+            matrix = np.asarray(vectors, dtype=np.float32)
+            self._cache[key] = (entity_ids, matrix)
+            cached = (entity_ids, matrix)
+        entity_ids, entity_matrix = cached
+
         mention_vectors = np.asarray(get_embedder().embed(mentions), dtype=np.float32)
-        entity_matrix = np.asarray(vectors, dtype=np.float32)
         similarities = mention_vectors @ entity_matrix.T  # [mentions, entities]
 
         alignment: dict[str, float] = {}
