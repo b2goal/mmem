@@ -30,6 +30,14 @@ def _overlap_score(query_tokens: list[str], doc_tokens: list[str]) -> float:
 class Bm25Retriever:
     def __init__(self, store: TraceStore) -> None:
         self.store = store
+        # BM25Okapi(corpus) construction is O(corpus) and was rebuilt on every
+        # recall call. Cache per (project, units-signature): the corpus only
+        # changes when a trace file changes, so the index is reusable across
+        # queries within the same corpus state.
+        self._index_cache: dict[
+            tuple[str | None, tuple[tuple[str, int, int], ...]],
+            tuple[list[TraceUnit], BM25Okapi],
+        ] = {}
 
     def recall(
         self,
@@ -38,7 +46,16 @@ class Bm25Retriever:
         project: str | None = None,
         limit: int = 10,
     ) -> list[RecallHit]:
-        units = self.store.load_units(project=project)
+        sig = self.store.units_signature(project)
+        cached = self._index_cache.get((project, sig))
+        if cached is None:
+            units = self.store.load_units(project=project)
+            if not units:
+                return []
+            corpus = [_tokenize(unit.content) for unit in units]
+            cached = (units, BM25Okapi(corpus))
+            self._index_cache[(project, sig)] = cached
+        units, bm25 = cached
         if not units:
             return []
 
@@ -46,11 +63,10 @@ class Bm25Retriever:
         if not query_tokens:
             return []
 
-        corpus = [_tokenize(unit.content) for unit in units]
-        bm25 = BM25Okapi(corpus)
         scores = list(bm25.get_scores(query_tokens))
         if max(scores, default=0.0) <= 0.0:
-            scores = [_overlap_score(query_tokens, doc_tokens) for doc_tokens in corpus]
+            corpus_tokens = [_tokenize(unit.content) for unit in units]
+            scores = [_overlap_score(query_tokens, doc_tokens) for doc_tokens in corpus_tokens]
 
         ranked = sorted(
             zip(units, scores, strict=False),

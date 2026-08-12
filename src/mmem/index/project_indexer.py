@@ -67,6 +67,9 @@ class ProjectIndexer:
         self.graph_store = graph_store or GraphStore(root=root)
         self.dense_store = DenseStore(root=root)
         self.entity_vectors = EntityVectorStore(root=root)
+        # hierarchy.json is re-read on every recall (dual-view + structured
+        # paths); cache per (project, mtime) since it only changes on rebuild.
+        self._hierarchy_cache: dict[tuple[str, int], Hierarchy] = {}
 
     def _hierarchy_path(self, project: str) -> Path:
         path = self.root / "projects" / safe_component(project)
@@ -129,13 +132,22 @@ class ProjectIndexer:
         path = self._hierarchy_path(project)
         if not path.exists():
             return None
+        try:
+            mtime = path.stat().st_mtime_ns
+        except OSError:
+            mtime = 0
+        cached = self._hierarchy_cache.get((project, mtime))
+        if cached is not None:
+            return cached
         data = json.loads(path.read_text(encoding="utf-8"))
-        return Hierarchy(
+        hierarchy = Hierarchy(
             turns=[TurnNode(**item) for item in data.get("turns", [])],
             windows=[WindowNode(**item) for item in data.get("windows", [])],
             episodes=[EpisodeNode(**item) for item in data.get("episodes", [])],
             local_spans=data.get("local_spans", {}),
         )
+        self._hierarchy_cache[(project, mtime)] = hierarchy
+        return hierarchy
 
     def explain(self, project: str, query: str = "") -> dict:
         hierarchy_path = self._hierarchy_path(project)

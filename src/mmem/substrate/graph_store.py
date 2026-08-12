@@ -30,6 +30,10 @@ class GraphStore:
         self.root.mkdir(parents=True, exist_ok=True)
         self._db_path = self.root / "graph.db"
         self._init_db()
+        # Snapshot is read from sqlite on every recall (dual-view + structured
+        # paths); cache per (project, db mtime) since graph.db only changes on
+        # rebuild/import.
+        self._snapshot_cache: dict[tuple[str, int], GraphSnapshot] = {}
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self._db_path)
@@ -189,6 +193,14 @@ class GraphStore:
         return scores
 
     def load_snapshot(self, project: str) -> GraphSnapshot:
+        try:
+            db_mtime = self._db_path.stat().st_mtime_ns
+        except OSError:
+            db_mtime = 0
+        cached = self._snapshot_cache.get((project, db_mtime))
+        if cached is not None:
+            return cached
+
         snapshot = GraphSnapshot()
         with self._connect() as conn:
             for entity_id, normalized in conn.execute(
@@ -212,4 +224,5 @@ class GraphStore:
                 (project,),
             ):
                 snapshot.adjacency.setdefault(from_id, []).append(to_id)
+        self._snapshot_cache[(project, db_mtime)] = snapshot
         return snapshot

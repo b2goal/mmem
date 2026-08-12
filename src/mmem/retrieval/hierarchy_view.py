@@ -42,6 +42,19 @@ def score_hierarchy_view(
     lexical_seed = lexical_seed or {}
     scores: dict[str, float] = {}
 
+    # Parent maps: each turn belongs to exactly one window and one episode
+    # (windows are contiguous turn chunks, episodes are gap-separated runs), so
+    # the O(episodes x windows) / O(turns x windows) scans below collapse to
+    # O(1) lookups with identical results.
+    turn_to_episode: dict[str, str] = {}
+    for episode in hierarchy.episodes:
+        for turn_id in episode.turn_ids:
+            turn_to_episode[turn_id] = episode.id
+    turn_to_window: dict[str, str] = {}
+    for window in hierarchy.windows:
+        for turn_id in window.turn_ids:
+            turn_to_window[turn_id] = window.id
+
     episode_scores: dict[str, float] = {}
     for episode in hierarchy.episodes:
         blob = _text_blob(episode.unit_ids, unit_text)
@@ -53,9 +66,9 @@ def score_hierarchy_view(
         blob = _text_blob(window.unit_ids, unit_text)
         parent = max(
             (
-                episode_scores.get(episode.id, 0.0)
-                for episode in hierarchy.episodes
-                if any(turn_id in episode.turn_ids for turn_id in window.turn_ids)
+                episode_scores.get(turn_to_episode[turn_id], 0.0)
+                for turn_id in window.turn_ids
+                if turn_id in turn_to_episode
             ),
             default=0.0,
         )
@@ -63,10 +76,7 @@ def score_hierarchy_view(
 
     for turn in hierarchy.turns:
         blob = _text_blob(turn.unit_ids, unit_text)
-        parent_window = max(
-            (window_scores.get(window.id, 0.0) for window in hierarchy.windows if turn.id in window.turn_ids),
-            default=0.0,
-        )
+        parent_window = window_scores.get(turn_to_window.get(turn.id, ""), 0.0)
         turn_score = 0.5 * parent_window + 0.5 * _keyword_coverage(profile.keywords, blob)
         if profile.answer_type == "temporal":
             turn_score += _temporal_bonus(profile, turn.timestamp)

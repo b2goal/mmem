@@ -24,6 +24,33 @@ class TraceStore:
         self.root.mkdir(parents=True, exist_ok=True)
         self._db_path = self.root / "mmem.db"
         self._init_db()
+        # Cache of parsed units per project key: (project | None) -> (sig, units).
+        # load_units() is on the recall hot path (BM25 + dual-view each parse the
+        # whole JSONL per query); re-parsing megabytes per query was pure waste.
+        # Invalidated when the trace-file signature changes (any append/import).
+        self._units_cache: dict[str | None, tuple[tuple[tuple[str, int, int], ...], list[TraceUnit]]] = {}
+
+    def units_signature(self, project: str | None) -> tuple[tuple[str, int, int], ...]:
+        projects_root = self.root / "projects"
+        if not projects_root.exists():
+            return ()
+        if project:
+            dirs = [projects_root / safe_component(project)]
+        else:
+            dirs = sorted(d for d in projects_root.iterdir() if d.is_dir())
+        sig: list[tuple[str, int, int]] = []
+        for project_path in dirs:
+            traces_dir = project_path / "traces"
+            if not traces_dir.exists():
+                continue
+            for trace_file in sorted(traces_dir.glob("*.jsonl")):
+                try:
+                    st = trace_file.stat()
+                except OSError:
+                    continue
+                sig.append((str(trace_file), st.st_mtime_ns, st.st_size))
+        return tuple(sig)
+
 
     def _init_db(self) -> None:
         with sqlite3.connect(self._db_path) as conn:
@@ -115,6 +142,11 @@ class TraceStore:
         ]
 
     def load_units(self, project: str | None = None) -> list[TraceUnit]:
+        sig = self.units_signature(project)
+        cached = self._units_cache.get(project)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+
         projects_root = self.root / "projects"
         if not projects_root.exists():
             return []
@@ -142,4 +174,5 @@ class TraceStore:
                             unit.seq = seq_counter.get(key, 0)
                         seq_counter[key] = seq_counter.get(key, 0) + 1
                         units.append(unit)
+        self._units_cache[project] = (sig, units)
         return units
