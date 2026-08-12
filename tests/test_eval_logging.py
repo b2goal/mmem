@@ -109,6 +109,61 @@ def test_write_baseline_round_trip(tmp_path) -> None:
     assert payload["per_query"][0]["query"] == "q1"
 
 
+def test_relevance_judge_match_all_rule_beats_loose_keyword_any() -> None:
+    from mmem.eval.benchmark import _first_relevant_rank, _relevant
+    from mmem.models import TraceUnit
+    from mmem.retrieval.bm25 import RecallHit
+
+    item = {
+        "query": "brainstorm architecture decisions one by one",
+        "keywords": ["AskQuestion", "quyết định", "kiến trúc"],
+        "relevance": [{"match_all": ["quyết định", "kiến trúc"]}],
+    }
+    golden = RecallHit(
+        unit=TraceUnit(
+            id="a",
+            session_id="s",
+            project="p",
+            timestamp="2026-08-12T00:00:00+00:00",
+            content='{"tool_name": "AskQuestion", "tool_input": {"title": "Quyết định kiến trúc #1"}}',
+        ),
+        score=1.0,
+    )
+    loose = RecallHit(
+        unit=TraceUnit(
+            id="b",
+            session_id="s",
+            project="p",
+            timestamp="2026-08-12T00:00:00+00:00",
+            content="some AskQuestion call without the decision title",
+        ),
+        score=0.9,
+    )
+    assert _relevant(golden, item) is True
+    # Keyword-ANY would have matched "AskQuestion"; the golden rule must not.
+    assert _relevant(loose, item) is False
+    assert _first_relevant_rank([loose, golden], item) == 2
+
+
+def test_relevance_judge_falls_back_to_keywords() -> None:
+    from mmem.eval.benchmark import _relevant
+    from mmem.models import TraceUnit
+    from mmem.retrieval.bm25 import RecallHit
+
+    item = {"query": "OpenVINO Intel laptop embedding", "keywords": ["OpenVINO", "Intel", "bge"]}
+    hit = RecallHit(
+        unit=TraceUnit(
+            id="a",
+            session_id="s",
+            project="p",
+            timestamp="2026-08-12T00:00:00+00:00",
+            content="OpenVINO path on Intel CPU laptop",
+        ),
+        score=1.0,
+    )
+    assert _relevant(hit, item) is True
+
+
 def test_run_eval_integration_with_tiny_fixture(tmp_path, monkeypatch) -> None:
     from mmem.eval import run_eval
 

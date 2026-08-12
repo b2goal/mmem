@@ -17,7 +17,8 @@
   },
   {
     "query": "replace agentmemory completely",
-    "keywords": ["agentmemory", "replace", "thay thế"]
+    "keywords": ["agentmemory", "replace", "thay thế"],
+    "relevance": [{ "match_all": ["agentmemory", "thay thế"] }]
   },
   {
     "query": "Python monolith MCP stdio server",
@@ -41,7 +42,18 @@
   },
   {
     "query": "brainstorm architecture decisions one by one",
-    "keywords": ["AskQuestion", "quyết định", "kiến trúc"]
+    "keywords": ["AskQuestion", "quyết định", "kiến trúc"],
+    "relevance": [{ "match_all": ["quyết định", "kiến trúc"] }]
+  },
+  {
+    "query": "quyết định kiến trúc",
+    "keywords": ["quyết định", "kiến trúc"],
+    "relevance": [{ "match_all": ["quyết định", "kiến trúc"] }]
+  },
+  {
+    "query": "thay thế agentmemory hoàn toàn",
+    "keywords": ["agentmemory", "thay thế"],
+    "relevance": [{ "match_all": ["agentmemory", "thay thế"] }]
   },
   {
     "query": "test token time turn statistics local data",

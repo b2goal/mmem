@@ -32,14 +32,31 @@ class QueryEval:
     phase3_top: str
 
 
-def _keyword_hit(hit: RecallHit, keywords: list[str]) -> bool:
+def _relevant(hit: RecallHit, item: dict) -> bool:
+    """Relevance judgment (design flaw #9 fix).
+
+    When the fixture item declares explicit `relevance` rules, a unit is
+    relevant iff it satisfies one (all substrings of a `match_all` rule
+    present in content) — the precise golden rule. Legacy `keywords`
+    (keyword-ANY) is used only for items without rules; it is too loose on its
+    own (e.g. "AskQuestion" appears in dozens of units). Golden rules pin the
+    exact relevant evidence and work cross-lingually (English query →
+    Vietnamese evidence).
+    """
     content = hit.unit.content.lower()
-    return any(keyword.lower() in content for keyword in keywords)
+    rules = item.get("relevance", [])
+    if rules:
+        return any(
+            all(fragment.lower() in content for fragment in rule.get("match_all", []))
+            for rule in rules
+            if rule.get("match_all")
+        )
+    return any(keyword.lower() in content for keyword in item.get("keywords", []))
 
 
-def _first_keyword_rank(hits: list[RecallHit], keywords: list[str]) -> int | None:
+def _first_relevant_rank(hits: list[RecallHit], item: dict) -> int | None:
     for index, hit in enumerate(hits, start=1):
-        if _keyword_hit(hit, keywords):
+        if _relevant(hit, item):
             return index
     return None
 
@@ -81,9 +98,9 @@ def run_eval(
         hits1, ms1 = _timed_recall(phase1, query, project=project, limit=limit)
         hits2, ms2 = _timed_recall(phase2, query, project=project, limit=limit)
         hits3, ms3 = _timed_recall(phase3, query, project=project, limit=limit)
-        rank1 = _first_keyword_rank(hits1, keywords)
-        rank2 = _first_keyword_rank(hits2, keywords)
-        rank3 = _first_keyword_rank(hits3, keywords)
+        rank1 = _first_relevant_rank(hits1, item)
+        rank2 = _first_relevant_rank(hits2, item)
+        rank3 = _first_relevant_rank(hits3, item)
         rows.append(
             QueryEval(
                 query=query,
