@@ -4,7 +4,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from mmem.config import data_dir
+from mmem.config import data_dir, safe_component
 from mmem.hierarchy import EpisodeNode, Hierarchy, TurnNode, WindowNode, build_hierarchy
 from mmem.index.dense_store import DenseIndexMeta, DenseStore
 from mmem.models import TraceUnit
@@ -58,7 +58,7 @@ class ProjectIndexer:
         self.dense_store = DenseStore(root=self.root)
 
     def _hierarchy_path(self, project: str) -> Path:
-        path = self.root / "projects" / project
+        path = self.root / "projects" / safe_component(project)
         path.mkdir(parents=True, exist_ok=True)
         return path / "hierarchy.json"
 

@@ -1,7 +1,23 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
+
+# Characters allowed in path components derived from user input. Everything else
+# (path separators, "..", drive letters, quotes, control chars) is replaced so a
+# project/session value can never escape the data root.
+_SAFE_COMPONENT_RE = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def safe_component(value: str, *, fallback: str = "default") -> str:
+    """Sanitize a user-supplied value for use as a single path component."""
+    cleaned = _SAFE_COMPONENT_RE.sub("_", value.strip())
+    cleaned = re.sub(r"\.{2,}", "_", cleaned)
+    cleaned = cleaned.strip("._")
+    if not cleaned:
+        return fallback
+    return cleaned
 
 
 def data_dir() -> Path:
@@ -14,9 +30,9 @@ def data_dir() -> Path:
 
 def project_slug(explicit: str | None = None, cwd: Path | None = None) -> str:
     if explicit and explicit.strip():
-        return explicit.strip()
+        return safe_component(explicit)
     base = (cwd or Path.cwd()).name
-    return base or "default"
+    return safe_component(base or "default")
 
 
 def embed_model() -> str:

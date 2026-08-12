@@ -4,9 +4,9 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from mmem.config import data_dir, embed_enabled
+from mmem.config import data_dir, embed_enabled, safe_component
 from mmem.embed import cosine_similarity, get_embedder
-from mmem.models import TraceUnit
+from mmem.models import TraceUnit, unit_order_key
 
 
 @dataclass
@@ -32,7 +32,7 @@ class DenseStore:
         self.root = root or data_dir()
 
     def _project_dir(self, project: str) -> Path:
-        path = self.root / "projects" / project
+        path = self.root / "projects" / safe_component(project)
         path.mkdir(parents=True, exist_ok=True)
         return path
 
@@ -49,7 +49,7 @@ class DenseStore:
         if not embed_enabled():
             return DenseIndexMeta(project=project, model="disabled", backend="none", dimension=0, vectors=0)
 
-        ordered = sorted(units, key=lambda unit: (unit.timestamp, unit.id))
+        ordered = sorted(units, key=unit_order_key)
         texts = [unit.content for unit in ordered]
         if not texts:
             meta = DenseIndexMeta(project=project, model="empty", backend="none", dimension=0, vectors=0)

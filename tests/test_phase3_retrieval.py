@@ -20,6 +20,15 @@ def test_query_profile_extracts_keywords_and_temporal_cues() -> None:
     assert "2026-08-12" in profile.temporal_cues
 
 
+def test_query_profile_temporal_cues_ignore_plain_numbers() -> None:
+    # Bug 4: numbers are not temporal cues — they matched ISO timestamps and
+    # gave a +0.35 bonus to nearly every unit.
+    profile = build_query_profile("version 3 of auth.py in 2026")
+    assert profile.temporal_cues == []
+    dated = build_query_profile("on 2026-08-12T14:30:00 what changed")
+    assert "2026-08-12T14:30:00" in dated.temporal_cues
+
+
 def test_query_profile_extracts_code_identifiers() -> None:
     profile = build_query_profile("BM25 memory recall Bm25Retriever auth.py")
     assert "BM25" in profile.identifiers

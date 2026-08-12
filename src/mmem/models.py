@@ -20,6 +20,11 @@ class TraceUnit:
     hook_type: str = "observation"
     source_type: str = "observation"
     metadata: dict[str, Any] = field(default_factory=dict)
+    # Ordinal position of this unit within its (project, session). Assigned by
+    # TraceStore.append; backfilled from trace-file line order on load for
+    # legacy records. Used to keep chronology stable when timestamps collide
+    # (e.g. transcript imports that stamp every unit with the same time).
+    seq: int | None = None
 
     @classmethod
     def create(
@@ -57,4 +62,10 @@ class TraceUnit:
             hook_type=data.get("hook_type", "observation"),
             source_type=data.get("source_type", "observation"),
             metadata=data.get("metadata") or {},
+            seq=data.get("seq"),
         )
+
+
+def unit_order_key(unit: TraceUnit) -> tuple[str, int, str, str]:
+    """Stable within-session chronology: ordinal, then timestamp, then id."""
+    return (unit.session_id, unit.seq if unit.seq is not None else 0, unit.timestamp, unit.id)

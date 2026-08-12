@@ -1,4 +1,6 @@
+import json
 from datetime import datetime, timedelta, timezone
+from uuid import uuid4
 
 from mmem.hierarchy import build_hierarchy
 from mmem.index import ProjectIndexer
@@ -86,3 +88,65 @@ def test_project_indexer_builds_graph_and_hierarchy_file(tmp_path, monkeypatch) 
     assert explain["indexed"] is True
     assert explain["graph"]["entities"] >= 1
     assert explain["hierarchy"]["turns"] >= 1
+
+
+def test_same_timestamp_units_keep_insertion_order_not_uuid_order(tmp_path, monkeypatch) -> None:
+    # Bug 3: units with identical timestamps (transcript imports) were sorted by
+    # uuid4 hex, scrambling turn/episode/adjacency order. The per-session
+    # ordinal must win.
+    monkeypatch.setenv("MMEM_DATA_DIR", str(tmp_path))
+    store = TraceStore(root=tmp_path)
+    stamp = "2026-08-12T10:00:00+00:00"
+    ids = ["zzz", "aaa", "mmm"]  # ids deliberately sort opposite to insertion
+    for unit_id, content in zip(ids, ["first prompt", "second prompt", "third prompt"], strict=False):
+        store.append(
+            _unit(
+                unit_id=unit_id,
+                session_id="s1",
+                project="demo",
+                timestamp=stamp,
+                content=content,
+                hook_type="user_prompt",
+            )
+        )
+
+    loaded = store.load_units(project="demo")
+    assert [unit.seq for unit in loaded] == [0, 1, 2]
+
+    hierarchy = build_hierarchy(loaded)
+    assert [turn.unit_ids for turn in hierarchy.turns] == [["zzz"], ["aaa"], ["mmm"]]
+
+    graph = GraphStore(root=tmp_path)
+    graph.build_from_units("demo", loaded)
+    snapshot = graph.load_snapshot("demo")
+    assert snapshot.adjacency["zzz"] == ["aaa"]
+    assert snapshot.adjacency["aaa"] == ["mmm"]
+
+
+def test_load_units_backfills_seq_from_line_order_for_legacy_records(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("MMEM_DATA_DIR", str(tmp_path))
+    store = TraceStore(root=tmp_path)
+    stamp = "2026-08-12T10:00:00+00:00"
+    lines = [
+        {
+            "id": uuid4().hex,
+            "session_id": "s1",
+            "project": "demo",
+            "timestamp": stamp,
+            "content": f"msg {index}",
+            "hook_type": "observation",
+            "source_type": "observation",
+            "metadata": {},
+        }
+        for index in range(3)
+    ]
+    trace_dir = tmp_path / "projects" / "demo" / "traces"
+    trace_dir.mkdir(parents=True)
+    (trace_dir / "s1.jsonl").write_text(
+        "\n".join(json.dumps(line) for line in lines) + "\n",
+        encoding="utf-8",
+    )
+
+    loaded = store.load_units(project="demo")
+    assert [unit.seq for unit in loaded] == [0, 1, 2]
+    assert [unit.content for unit in loaded] == ["msg 0", "msg 1", "msg 2"]

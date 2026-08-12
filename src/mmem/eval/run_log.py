@@ -174,6 +174,7 @@ def compare_to_baseline(result: dict[str, Any], baseline: dict[str, Any]) -> Reg
     current_latency = current_metrics.get("latency_ms_p50")
     if baseline_latency is not None and current_latency is not None:
         if current_latency > baseline_latency * 1.5:
+            report.passed = False
             report.regressions.append(
                 RegressionItem(
                     kind="latency",

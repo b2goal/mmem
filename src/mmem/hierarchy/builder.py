@@ -4,7 +4,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-from mmem.models import TraceUnit
+from mmem.models import TraceUnit, unit_order_key
 
 WINDOW_TURNS = 3
 EPISODE_GAP_MINUTES = 30
@@ -59,7 +59,7 @@ def build_hierarchy(units: list[TraceUnit]) -> Hierarchy:
     if not units:
         return hierarchy
 
-    ordered = sorted(units, key=lambda unit: (unit.session_id, unit.timestamp, unit.id))
+    ordered = sorted(units, key=unit_order_key)
     turns_by_session: dict[str, list[TurnNode]] = {}
 
     for unit in ordered:

@@ -5,7 +5,7 @@ import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
-from mmem.config import data_dir
+from mmem.config import data_dir, safe_component
 from mmem.models import TraceUnit, utc_now_iso
 
 
@@ -42,12 +42,12 @@ class TraceStore:
             conn.commit()
 
     def _project_dir(self, project: str) -> Path:
-        path = self.root / "projects" / project / "traces"
+        path = self.root / "projects" / safe_component(project) / "traces"
         path.mkdir(parents=True, exist_ok=True)
         return path
 
     def _trace_path(self, project: str, session_id: str) -> Path:
-        return self._project_dir(project) / f"{session_id}.jsonl"
+        return self._project_dir(project) / f"{safe_component(session_id)}.jsonl"
 
     def ensure_session(self, session_id: str, project: str) -> None:
         with sqlite3.connect(self._db_path) as conn:
@@ -68,6 +68,12 @@ class TraceStore:
 
     def append(self, unit: TraceUnit) -> TraceUnit:
         self.ensure_session(unit.session_id, unit.project)
+        with sqlite3.connect(self._db_path) as conn:
+            row = conn.execute(
+                "SELECT observation_count FROM sessions WHERE session_id = ? AND project = ?",
+                (unit.session_id, unit.project),
+            ).fetchone()
+            unit.seq = int(row[0]) if row is not None else 0
         trace_path = self._trace_path(unit.project, unit.session_id)
         with trace_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(unit.to_dict(), ensure_ascii=False) + "\n")
@@ -108,7 +114,11 @@ class TraceStore:
         if not projects_root.exists():
             return []
         units: list[TraceUnit] = []
-        project_dirs = [projects_root / project] if project else projects_root.iterdir()
+        project_dirs = [projects_root / safe_component(project)] if project else projects_root.iterdir()
+        # Backfill ordinals from trace-file line order for legacy records whose
+        # JSON lacks a seq field (same-timestamp imports would otherwise sort
+        # randomly by uuid hex).
+        seq_counter: dict[tuple[str, str], int] = {}
         for project_path in project_dirs:
             if not project_path.is_dir():
                 continue
@@ -121,5 +131,10 @@ class TraceStore:
                         line = line.strip()
                         if not line:
                             continue
-                        units.append(TraceUnit.from_dict(json.loads(line)))
+                        unit = TraceUnit.from_dict(json.loads(line))
+                        key = (unit.project, unit.session_id)
+                        if unit.seq is None:
+                            unit.seq = seq_counter.get(key, 0)
+                        seq_counter[key] = seq_counter.get(key, 0) + 1
+                        units.append(unit)
         return units

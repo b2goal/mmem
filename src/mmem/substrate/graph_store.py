@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from mmem.config import data_dir
-from mmem.models import TraceUnit
+from mmem.models import TraceUnit, unit_order_key
 from mmem.substrate.ner import extract_entities, normalize_entity
 
 
@@ -75,7 +75,7 @@ class GraphStore:
         entity_edges = 0
         adjacency_edges = 0
 
-        ordered = sorted(units, key=lambda unit: (unit.session_id, unit.timestamp, unit.id))
+        ordered = sorted(units, key=unit_order_key)
         with self._connect() as conn:
             for index, unit in enumerate(ordered):
                 context_nodes += 1

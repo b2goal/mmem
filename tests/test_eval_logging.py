@@ -60,6 +60,22 @@ def test_compare_to_baseline_detects_metric_and_query_regression() -> None:
     assert any(item.kind == "query" for item in report.regressions)
 
 
+def test_compare_to_baseline_flags_latency_regression_as_failed() -> None:
+    baseline = {
+        "primary_phase": "phase3_dual_view",
+        "metrics": {"phase3_dual_view": {"recall_at_k": 100.0, "mrr": 1.0, "latency_ms_p50": 10.0}},
+        "per_query": [],
+    }
+    current = {
+        "phase3_dual_view": {"recall_at_k": 100.0, "mrr": 1.0, "latency_ms_p50": 30.0},
+        "details": [],
+    }
+    report = compare_to_baseline(current, baseline)
+    # Bug 2: latency regression was appended but passed stayed True.
+    assert report.passed is False
+    assert any(item.kind == "latency" for item in report.regressions)
+
+
 def test_compare_to_baseline_allows_known_miss_to_improve() -> None:
     baseline = {
         "primary_phase": "phase3_dual_view",

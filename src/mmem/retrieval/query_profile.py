@@ -3,8 +3,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}/\d{1,2}/\d{4}\b")
-_NUMBER_RE = re.compile(r"\b\d+(?:\.\d+)?\b")
+_DATE_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?\b"
+    r"|\b\d{1,2}/\d{1,2}/\d{4}\b"
+)
 _QUOTED_RE = re.compile(r'"([^"]{2,80})"|\'([^\']{2,80})\'')
 _WH_RE = re.compile(r"\b(?:what|when|where|who|why|how)\b", re.IGNORECASE)
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+")
@@ -36,7 +38,6 @@ def build_query_profile(query: str) -> QueryProfile:
     quoted = [match.group(1) or match.group(2) or "" for match in _QUOTED_RE.finditer(query)]
     quoted = [item.strip() for item in quoted if item.strip()]
     temporal = _DATE_RE.findall(query)
-    numbers = _NUMBER_RE.findall(query)
 
     answer_type = "text"
     lowered = query.lower()
@@ -57,7 +58,7 @@ def build_query_profile(query: str) -> QueryProfile:
         subject=subject,
         keywords=keywords,
         answer_type=answer_type,
-        temporal_cues=temporal + numbers,
+        temporal_cues=temporal,
         boundary="",
         quoted=quoted,
         identifiers=identifiers,
