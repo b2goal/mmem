@@ -21,3 +21,7 @@ models/
 # Reasonix project-local config (user/machine settings; MCP servers are
 # re-installable from .mcp.json via install_source)
 reasonix.toml
+
+# Reasonix harness state (session topics, task bookkeeping) — never commit
+.reasonix/desktop-topic-*.json
+.reasonix/tasks/

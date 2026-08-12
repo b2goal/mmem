@@ -101,11 +101,18 @@ class DenseStore:
         if meta is None or meta.vectors <= 0:
             return {}
 
+        # Stale-index guard: if the index was built by a different embedder
+        # (e.g. hash vectors, or another model/dimension), comparing against
+        # it would silently return ~zero similarities. Skip it instead; the
+        # caller should rebuild with `mmem index rebuild`.
+        embedder = get_embedder()
+        if meta.backend != embedder.name or meta.model != embedder.model:
+            return {}
+
         unit_ids, vectors = self.load_vectors(project)
         if not unit_ids or not vectors:
             return {}
 
-        embedder = get_embedder()
         query_vector = embedder.embed([query])[0]
         scores: dict[str, float] = {}
         for unit_id, vector in zip(unit_ids, vectors, strict=False):

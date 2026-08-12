@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
+from mmem.config import dense_seed_in_retrieval, embed_model
 from mmem.embed import HashEmbeddingBackend, cosine_similarity, reset_embedder
 from mmem.embed.factory import create_embedder
 from mmem.index import DenseStore, ProjectIndexer
@@ -15,6 +18,35 @@ from mmem.substrate import GraphStore
 @pytest.fixture(autouse=True)
 def _reset_embedder() -> None:
     reset_embedder()
+
+
+def test_embed_model_default_is_paper_faithful_bge_m3(monkeypatch) -> None:
+    monkeypatch.delenv("MMEM_EMBED_MODEL", raising=False)
+    assert embed_model() == "BAAI/bge-m3"
+
+
+def test_embed_model_override_wins(monkeypatch) -> None:
+    monkeypatch.setenv("MMEM_EMBED_MODEL", "intfloat/multilingual-e5-small")
+    assert embed_model() == "intfloat/multilingual-e5-small"
+
+
+def test_dense_seed_on_for_auto_backend(monkeypatch) -> None:
+    # Design flaw #6: "auto" resolves to a real embedder when available, so the
+    # dense seed must be enabled by default instead of silently off.
+    monkeypatch.delenv("MMEM_DENSE_SEED", raising=False)
+    monkeypatch.setenv("MMEM_EMBED_BACKEND", "auto")
+    assert dense_seed_in_retrieval() is True
+    monkeypatch.setenv("MMEM_EMBED_BACKEND", "sentence-transformers")
+    assert dense_seed_in_retrieval() is True
+
+
+def test_dense_seed_off_for_hash_and_explicit_override(monkeypatch) -> None:
+    monkeypatch.delenv("MMEM_DENSE_SEED", raising=False)
+    monkeypatch.setenv("MMEM_EMBED_BACKEND", "hash")
+    assert dense_seed_in_retrieval() is False
+    monkeypatch.setenv("MMEM_DENSE_SEED", "0")
+    monkeypatch.setenv("MMEM_EMBED_BACKEND", "auto")
+    assert dense_seed_in_retrieval() is False
 
 
 def test_hash_embedder_is_deterministic() -> None:
@@ -56,6 +88,28 @@ def test_dense_store_build_and_score(tmp_path, monkeypatch) -> None:
     top_id = max(scores.items(), key=lambda item: item[1])[0]
     unit = next(unit for unit in units if unit.id == top_id)
     assert "OpenVINO" in unit.content
+
+
+def test_dense_store_score_skips_stale_index(tmp_path, monkeypatch) -> None:
+    # A model switch leaves the stored vectors incompatible with the current
+    # embedder; scoring must return {} instead of silent ~zero similarities.
+    monkeypatch.setenv("MMEM_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("MMEM_EMBED_BACKEND", "hash")
+    store = TraceStore(root=tmp_path)
+    observe(store, content="OpenVINO Intel laptop embedding path", session_id="s1", project="demo")
+
+    dense = DenseStore(root=tmp_path)
+    dense.build("demo", store.load_units(project="demo"))
+    assert dense.score("OpenVINO Intel", project="demo")
+
+    meta = dense.load_meta("demo")
+    assert meta is not None
+    meta.model = "other-v1"
+    dense._meta_path("demo").write_text(
+        json.dumps(meta.to_dict(), ensure_ascii=False),
+        encoding="utf-8",
+    )
+    assert dense.score("OpenVINO Intel", project="demo") == {}
 
 
 def test_merge_seed_scores_combines_lexical_and_dense() -> None:

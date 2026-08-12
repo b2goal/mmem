@@ -37,7 +37,10 @@ def project_slug(explicit: str | None = None, cwd: Path | None = None) -> str:
 
 
 def embed_model() -> str:
-    return os.environ.get("MMEM_EMBED_MODEL", "BAAI/bge-small-en-v1.5").strip()
+    # Default is the paper-faithful multilingual model (BAAI/bge-m3, 1024-dim).
+    # intfloat/multilingual-e5-small is the documented light alternative;
+    # MMEM_EMBED_MODEL overrides both.
+    return os.environ.get("MMEM_EMBED_MODEL", "BAAI/bge-m3").strip()
 
 
 def embed_backend() -> str:
@@ -61,7 +64,11 @@ def dense_seed_in_retrieval() -> bool:
         return True
     if os.environ.get("MMEM_DENSE_SEED", "").strip().lower() in {"0", "false", "no"}:
         return False
-    return embed_backend() in {"sentence-transformers", "openvino"} or use_openvino()
+    # Design flaw #6 fix: "auto" resolves to a real embedder when
+    # sentence-transformers is installed (hash only as fallback), so the dense
+    # seed must be on for it too — otherwise the paper's dense channel silently
+    # turns off for default users.
+    return embed_backend() in {"auto", "sentence-transformers", "openvino"} or use_openvino()
 
 
 @dataclass(frozen=True)
