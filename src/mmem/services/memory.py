@@ -69,7 +69,9 @@ class MemoryService:
                 # keep_dense_backend: an observe must never silently flip the
                 # dense index between embedders (MCP=hash vs CLI=openvino would
                 # otherwise invalidate each other's dense seed).
-                self.indexer.rebuild(unit.project, keep_dense_backend=True)
+                # update() is incremental (embeds only new units/entities) —
+                # full rebuild() is reserved for `mmem index rebuild`.
+                self.indexer.update(unit.project, keep_dense_backend=True)
             except Exception as exc:  # index maintenance must never lose a trace
                 logger.warning("index rebuild after observe failed for %r: %s", unit.project, exc)
         return unit.id

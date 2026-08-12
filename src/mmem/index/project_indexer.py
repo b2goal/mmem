@@ -128,6 +128,71 @@ class ProjectIndexer:
             entity_vectors=entity_meta,
         )
 
+    def update(
+        self,
+        project: str,
+        *,
+        keep_dense_backend: bool = True,
+    ) -> IndexStats:
+        """Incremental index maintenance for the observe path.
+
+        Full rebuild() embeds the whole corpus + entity graph on every
+        observe — tens of seconds of bge-m3 inference at 14K units and the
+        cause of the long, RAM-heavy memory_save. update() rebuilds the
+        CPU-only parts (graph + hierarchy, no model inference) and embeds
+        ONLY the units/entities not yet in the dense indexes, appending to
+        the existing vectors.
+
+        Falls back to a full rebuild when no dense index exists yet or the
+        existing backend differs (split-brain guard).
+        """
+        units = self.store.load_units(project=project)
+        graph_stats = self.graph_store.build_from_units(project, units)
+        hierarchy = build_hierarchy(units)
+        snapshot = self.graph_store.load_snapshot(project)
+
+        existing_dense = self.dense_store.load_meta(project)
+        embedder_name = get_embedder().name
+        dense_meta: DenseIndexMeta | None = None
+        entity_meta: EntityVectorMeta | None = None
+        if keep_dense_backend and existing_dense and existing_dense.backend != embedder_name:
+            # Split-brain guard: never flip the dense backend from the observe
+            # path — keep existing vectors; new units join on explicit rebuild.
+            dense_meta = existing_dense
+            entity_meta = self.entity_vectors.load_meta(project)
+            logger.warning(
+                "keeping dense index backend %s (observer backend %s); "
+                "new units join at the next explicit `mmem index rebuild`",
+                existing_dense.backend,
+                embedder_name,
+            )
+        elif existing_dense is None or not self.dense_store.has_index(project):
+            dense_meta = self.dense_store.build(project, units)
+            entity_meta = self.entity_vectors.build(project, snapshot.entities)
+        else:
+            dense_meta = self.dense_store.update(project, units)
+            entity_meta = self.entity_vectors.update(project, snapshot.entities)
+            if dense_meta is None or entity_meta is None:
+                # update() bailed (backend mismatch / no index) — full rebuild.
+                dense_meta = self.dense_store.build(project, units)
+                entity_meta = self.entity_vectors.build(project, snapshot.entities)
+
+        self._hierarchy_path(project).write_text(
+            json.dumps(hierarchy.to_dict(), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return IndexStats(
+            project=project,
+            units=len(units),
+            graph=graph_stats,
+            turns=len(hierarchy.turns),
+            windows=len(hierarchy.windows),
+            episodes=len(hierarchy.episodes),
+            local_spans=len(hierarchy.local_spans),
+            dense=dense_meta,
+            entity_vectors=entity_meta,
+        )
+
     def load_hierarchy(self, project: str) -> Hierarchy | None:
         path = self._hierarchy_path(project)
         if not path.exists():

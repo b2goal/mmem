@@ -85,6 +85,46 @@ class DenseStore:
         self._meta_path(project).write_text(json.dumps(meta.to_dict(), indent=2), encoding="utf-8")
         return meta
 
+    def update(self, project: str, units: list[TraceUnit]) -> DenseIndexMeta | None:
+        """Incremental dense index: embed only units not yet in the index.
+
+        Rebuild embeds the whole corpus on every observe — at 14K+ units that
+        is tens of seconds of bge-m3 inference. On the observe path only the
+        new units differ, so embed those and append to the existing payload.
+
+        Returns the updated meta, or None when the index is absent (caller
+        should fall back to a full build).
+        """
+        if not embed_enabled():
+            return None
+        embedder = get_embedder()
+        if embedder.name == "hash":
+            return None
+        existing = self.load_meta(project)
+        if existing is None or existing.backend != embedder.name:
+            return None
+        existing_ids, existing_vectors = self.load_vectors(project)
+        known = set(existing_ids)
+        ordered = sorted(units, key=unit_order_key)
+        new_units = [unit for unit in ordered if unit.id not in known]
+        if not new_units:
+            return existing
+
+        new_vectors = embedder.embed([unit.content for unit in new_units])
+        all_ids = existing_ids + [unit.id for unit in new_units]
+        all_vectors = existing_vectors + new_vectors
+        payload = {"unit_ids": all_ids, "vectors": all_vectors}
+        self._vectors_path(project).write_text(json.dumps(payload), encoding="utf-8")
+        meta = DenseIndexMeta(
+            project=project,
+            model=embedder.model,
+            backend=embedder.name,
+            dimension=embedder.dimension,
+            vectors=len(all_ids),
+        )
+        self._meta_path(project).write_text(json.dumps(meta.to_dict(), indent=2), encoding="utf-8")
+        return meta
+
     def load_meta(self, project: str) -> DenseIndexMeta | None:
         path = self._meta_path(project)
         if not path.exists():

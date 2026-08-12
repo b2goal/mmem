@@ -92,6 +92,43 @@ class EntityVectorStore:
         self._meta_path(project).write_text(json.dumps(meta.to_dict(), indent=2), encoding="utf-8")
         return meta
 
+    def update(self, project: str, entity_texts: dict[str, str]) -> EntityVectorMeta | None:
+        """Incremental entity vectors: embed only entities not yet indexed.
+
+        Mirror of DenseStore.update — the observe path appends a handful of
+        new entities instead of re-embedding the whole entity graph.
+        Returns None when the index is absent or backend differs (full build).
+        """
+        if not embed_enabled():
+            return None
+        embedder = get_embedder()
+        if embedder.name == "hash":
+            return None
+        existing = self.load_meta(project)
+        if existing is None or existing.backend != embedder.name:
+            return None
+        existing_ids, existing_vectors = self.load(project)
+        known = set(existing_ids)
+        ids = sorted(entity_texts)
+        new_ids = [entity_id for entity_id in ids if entity_id not in known]
+        if not new_ids:
+            return existing
+
+        new_vectors = embedder.embed([entity_texts[entity_id] for entity_id in new_ids])
+        all_ids = existing_ids + new_ids
+        all_vectors = existing_vectors + new_vectors
+        payload = {"entity_ids": all_ids, "vectors": all_vectors}
+        self._vectors_path(project).write_text(json.dumps(payload), encoding="utf-8")
+        meta = EntityVectorMeta(
+            project=project,
+            model=embedder.model,
+            backend=embedder.name,
+            dimension=embedder.dimension,
+            vectors=len(all_ids),
+        )
+        self._meta_path(project).write_text(json.dumps(meta.to_dict(), indent=2), encoding="utf-8")
+        return meta
+
     def load_meta(self, project: str) -> EntityVectorMeta | None:
         path = self._meta_path(project)
         if not path.exists():
