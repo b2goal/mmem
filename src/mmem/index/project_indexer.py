@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 
 from mmem.config import data_dir, safe_component
+from mmem.embed import get_embedder
 from mmem.hierarchy import EpisodeNode, Hierarchy, TurnNode, WindowNode, build_hierarchy
 from mmem.index.dense_store import DenseIndexMeta, DenseStore
 from mmem.index.entity_vectors import EntityVectorMeta, EntityVectorStore
 from mmem.models import TraceUnit
 from mmem.store import TraceStore
 from mmem.substrate import GraphStore, GraphStats
+
+logger = logging.getLogger("mmem.index")
 
 
 @dataclass
@@ -69,13 +73,42 @@ class ProjectIndexer:
         path.mkdir(parents=True, exist_ok=True)
         return path / "hierarchy.json"
 
-    def rebuild(self, project: str) -> IndexStats:
+    def rebuild(
+        self,
+        project: str,
+        *,
+        keep_dense_backend: bool = False,
+    ) -> IndexStats:
         units = self.store.load_units(project=project)
         graph_stats = self.graph_store.build_from_units(project, units)
         hierarchy = build_hierarchy(units)
-        dense_meta = self.dense_store.build(project, units)
         snapshot = self.graph_store.load_snapshot(project)
-        entity_meta = self.entity_vectors.build(project, snapshot.entities)
+
+        # Split-brain guard: the auto-index path must not silently flip the
+        # dense index between embedders. The MCP server runs with
+        # MMEM_EMBED_BACKEND=hash while the CLI uses openvino — if whichever
+        # process observes last rebuilt the dense index, the other path's
+        # recall hits the stale-index guard and loses its dense seed entirely.
+        # keep_dense_backend keeps the existing backend's vectors (new units
+        # join at the next explicit `mmem index rebuild`); only explicit
+        # rebuilds may switch backends.
+        dense_meta: DenseIndexMeta | None = None
+        entity_meta: EntityVectorMeta | None = None
+        existing_dense = self.dense_store.load_meta(project)
+        embedder_name = get_embedder().name
+        if keep_dense_backend and existing_dense and existing_dense.backend != embedder_name:
+            dense_meta = existing_dense
+            entity_meta = self.entity_vectors.load_meta(project)
+            logger.warning(
+                "keeping dense index backend %s (observer backend %s); "
+                "new units join at the next explicit `mmem index rebuild`",
+                existing_dense.backend,
+                embedder_name,
+            )
+        else:
+            dense_meta = self.dense_store.build(project, units)
+            entity_meta = self.entity_vectors.build(project, snapshot.entities)
+
         self._hierarchy_path(project).write_text(
             json.dumps(hierarchy.to_dict(), ensure_ascii=False, indent=2),
             encoding="utf-8",
