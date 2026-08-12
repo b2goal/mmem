@@ -134,7 +134,7 @@ Shipped: MCP stdio server (`create_server(service)` factory), CLI (`observe/impo
 
 ## Phase 7 — Paper alignment (arXiv 2607.29377)
 
-**Goal:** implement the paper's dense/calibration machinery that mmem currently diverges from; keep what aligns (Eq. 4 graph weights, Eq. 10 PageRank, hierarchy, γ=ρ=0.6, fusion Eq. 12–13).
+**Goal:** implement the paper's dense/calibration machinery that mmem currently diverges from; keep what aligns (Eq. 4 graph weights, Eq. 10 PageRank, hierarchy, γ=ρ=0.6, fusion Eq. 12–13). Reference copy of the paper: `docs/paper/arxiv-2607.29377.md`.
 
 ### 7.1 Dense channel on by default
 
