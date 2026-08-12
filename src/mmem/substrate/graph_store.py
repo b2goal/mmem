@@ -1,0 +1,160 @@
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
+
+from mmem.config import data_dir
+from mmem.models import TraceUnit
+from mmem.substrate.ner import extract_entities, normalize_entity
+
+
+@dataclass
+class GraphStats:
+    entities: int
+    context_nodes: int
+    entity_context_edges: int
+    adjacency_edges: int
+
+
+class GraphStore:
+    def __init__(self, root: Path | None = None) -> None:
+        self.root = root or data_dir()
+        self.root.mkdir(parents=True, exist_ok=True)
+        self._db_path = self.root / "graph.db"
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        return sqlite3.connect(self._db_path)
+
+    def _init_db(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS entities (
+                    id TEXT PRIMARY KEY,
+                    project TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    normalized TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS entity_context_edges (
+                    project TEXT NOT NULL,
+                    entity_id TEXT NOT NULL,
+                    context_id TEXT NOT NULL,
+                    weight REAL NOT NULL,
+                    PRIMARY KEY (project, entity_id, context_id)
+                );
+                CREATE TABLE IF NOT EXISTS context_adjacency (
+                    project TEXT NOT NULL,
+                    from_context_id TEXT NOT NULL,
+                    to_context_id TEXT NOT NULL,
+                    PRIMARY KEY (project, from_context_id, to_context_id)
+                );
+                """
+            )
+            conn.commit()
+
+    def clear_project(self, project: str) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM entities WHERE project = ?", (project,))
+            conn.execute("DELETE FROM entity_context_edges WHERE project = ?", (project,))
+            conn.execute("DELETE FROM context_adjacency WHERE project = ?", (project,))
+            conn.commit()
+
+    def build_from_units(self, project: str, units: list[TraceUnit]) -> GraphStats:
+        self.clear_project(project)
+        entity_ids: dict[str, str] = {}
+        context_nodes = 0
+        entity_edges = 0
+        adjacency_edges = 0
+
+        ordered = sorted(units, key=lambda unit: (unit.session_id, unit.timestamp, unit.id))
+        with self._connect() as conn:
+            for index, unit in enumerate(ordered):
+                context_nodes += 1
+                entities = extract_entities(unit.content, use_spacy=False)
+                counts: dict[str, int] = {}
+                for entity in entities:
+                    normalized = normalize_entity(entity)
+                    counts[normalized] = counts.get(normalized, 0) + 1
+
+                total = sum(counts.values()) or 1
+                for normalized, count in counts.items():
+                    entity_id = entity_ids.get(normalized)
+                    if not entity_id:
+                        entity_id = f"ent:{normalized}"
+                        entity_ids[normalized] = entity_id
+                        conn.execute(
+                            "INSERT INTO entities (id, project, name, normalized) VALUES (?, ?, ?, ?)",
+                            (entity_id, project, normalized, normalized),
+                        )
+                    weight = count / total
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO entity_context_edges
+                        (project, entity_id, context_id, weight)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (project, entity_id, unit.id, weight),
+                    )
+                    entity_edges += 1
+
+                if index > 0:
+                    prev = ordered[index - 1]
+                    if prev.session_id == unit.session_id:
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO context_adjacency
+                            (project, from_context_id, to_context_id)
+                            VALUES (?, ?, ?)
+                            """,
+                            (project, prev.id, unit.id),
+                        )
+                        adjacency_edges += 1
+            conn.commit()
+
+        return GraphStats(
+            entities=len(entity_ids),
+            context_nodes=context_nodes,
+            entity_context_edges=entity_edges,
+            adjacency_edges=adjacency_edges,
+        )
+
+    def stats(self, project: str) -> GraphStats:
+        with self._connect() as conn:
+            entities = conn.execute(
+                "SELECT COUNT(*) FROM entities WHERE project = ?",
+                (project,),
+            ).fetchone()[0]
+            context_nodes = conn.execute(
+                "SELECT COUNT(DISTINCT context_id) FROM entity_context_edges WHERE project = ?",
+                (project,),
+            ).fetchone()[0]
+            entity_edges = conn.execute(
+                "SELECT COUNT(*) FROM entity_context_edges WHERE project = ?",
+                (project,),
+            ).fetchone()[0]
+            adjacency = conn.execute(
+                "SELECT COUNT(*) FROM context_adjacency WHERE project = ?",
+                (project,),
+            ).fetchone()[0]
+        return GraphStats(
+            entities=entities,
+            context_nodes=context_nodes,
+            entity_context_edges=entity_edges,
+            adjacency_edges=adjacency,
+        )
+
+    def neighbors(self, project: str, context_id: str) -> list[str]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT to_context_id FROM context_adjacency
+                WHERE project = ? AND from_context_id = ?
+                UNION
+                SELECT from_context_id FROM context_adjacency
+                WHERE project = ? AND to_context_id = ?
+                """,
+                (project, context_id, project, context_id),
+            ).fetchall()
+        return [row[0] for row in rows]
