@@ -158,3 +158,25 @@ class GraphStore:
                 (project, context_id, project, context_id),
             ).fetchall()
         return [row[0] for row in rows]
+
+    def contexts_for_entities(self, project: str, entities: list[str]) -> dict[str, float]:
+        if not entities:
+            return {}
+        scores: dict[str, float] = {}
+        with self._connect() as conn:
+            for entity in entities:
+                normalized = normalize_entity(entity)
+                rows = conn.execute(
+                    """
+                    SELECT ece.context_id, ece.weight
+                    FROM entity_context_edges ece
+                    JOIN entities e ON e.id = ece.entity_id
+                    WHERE ece.project = ? AND (
+                        e.normalized = ? OR e.normalized LIKE ? OR ? LIKE '%' || e.normalized || '%'
+                    )
+                    """,
+                    (project, normalized, f"%{normalized}%", normalized),
+                ).fetchall()
+                for context_id, weight in rows:
+                    scores[context_id] = scores.get(context_id, 0.0) + float(weight)
+        return scores

@@ -1,0 +1,50 @@
+[
+  {
+    "query": "Zero-Mem zero-token memory paper arxiv",
+    "keywords": ["zero-token", "Zero-Mem", "2607.29377"]
+  },
+  {
+    "query": "OpenVINO Intel laptop embedding",
+    "keywords": ["OpenVINO", "Intel", "bge"]
+  },
+  {
+    "query": "commit-on-change git skill",
+    "keywords": ["commit-on-change", "git commit"]
+  },
+  {
+    "query": "Cursor hooks MCP contract",
+    "keywords": ["hooks-contract", "beforeSubmitPrompt", "mcp-contract"]
+  },
+  {
+    "query": "replace agentmemory completely",
+    "keywords": ["agentmemory", "replace", "thay thế"]
+  },
+  {
+    "query": "Python monolith MCP stdio server",
+    "keywords": ["mmem.mcp", "stdio", "MCPServer"]
+  },
+  {
+    "query": "BM25 memory recall implementation",
+    "keywords": ["Bm25Retriever", "rank_bm25", "memory_recall"]
+  },
+  {
+    "query": "import Cursor agent transcripts",
+    "keywords": ["import-transcripts", "agent-transcripts"]
+  },
+  {
+    "query": "dual-view PageRank hierarchy retrieval",
+    "keywords": ["PageRank", "dual-view", "hierarchy"]
+  },
+  {
+    "query": "entity context graph spaCy NER",
+    "keywords": ["entity-context", "spaCy", "graph_store"]
+  },
+  {
+    "query": "brainstorm architecture decisions one by one",
+    "keywords": ["AskQuestion", "quyết định", "kiến trúc"]
+  },
+  {
+    "query": "test token time turn statistics local data",
+    "keywords": ["turn_ended", "context_tokens", "sessionEnd"]
+  }
+]

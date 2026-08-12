@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 from mmem.config import project_slug
+from mmem.eval import load_fixture, run_eval
 from mmem.ingest import import_transcript_dir, observe
 from mmem.services import MemoryService
 from mmem.store import TraceStore
@@ -87,6 +88,16 @@ def _cmd_explain(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_eval(args: argparse.Namespace) -> int:
+    store = TraceStore()
+    fixture = Path(args.fixture).expanduser().resolve()
+    queries = load_fixture(fixture)
+    project = project_slug(args.project or None)
+    result = run_eval(store, project, queries, limit=args.limit)
+    _print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="mmem")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -126,6 +137,16 @@ def main(argv: list[str] | None = None) -> int:
     explain_parser.add_argument("query", nargs="?", default="")
     explain_parser.add_argument("--project", default="")
     explain_parser.set_defaults(func=_cmd_explain)
+
+    eval_parser = subparsers.add_parser("eval", help="Compare Phase 1 vs Phase 2 retrieval on fixture queries")
+    eval_parser.add_argument(
+        "--fixture",
+        default="tests/fixtures/eval_queries.json",
+        help="Path to eval query fixture",
+    )
+    eval_parser.add_argument("--project", default="mmem")
+    eval_parser.add_argument("--limit", type=int, default=5)
+    eval_parser.set_defaults(func=_cmd_eval)
 
     args = parser.parse_args(argv)
     return args.func(args)
