@@ -17,3 +17,7 @@ build/
 
 models/
 .cache/
+
+# Reasonix project-local config (user/machine settings; MCP servers are
+# re-installable from .mcp.json via install_source)
+reasonix.toml

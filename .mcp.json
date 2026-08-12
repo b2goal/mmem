@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "mmem": {
+      "command": ".venv/Scripts/python.exe",
+      "args": ["-m", "mmem.mcp"],
+      "env": {
+        "MMEM_DATA_DIR": ".mmem-data",
+        "MMEM_EMBED_BACKEND": "hash"
+      }
+    }
+  }
+}

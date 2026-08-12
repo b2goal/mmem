@@ -1,44 +1,43 @@
 # Dogfooding + MCP Configuration Guide
 
-mmem self-hosts: this repo's own development sessions feed the memory store, the eval runs on the real corpus, and failed real queries become canaries that drive upgrades (see `docs/PLAN.md` Phase 8).
+mmem self-hosts: this repo's own development sessions feed the memory store, the eval runs on the real corpus, and failed real queries become canaries that drive upgrades (see `docs/PLAN.md` Phase 8). The dev environment is **Reasonix** (this chat), not Cursor — but both are configured.
 
-## 1. MCP config — what's already in place
+## 1. MCP config — what's in place
 
-`.cursor/mcp.json` (workspace-scoped, auto-loaded by Cursor):
+### Reasonix (primary, used by this chat)
+
+`.mcp.json` (project-scoped, portable — relative paths):
 
 ```json
 {
   "mcpServers": {
     "mmem": {
-      "command": "${workspaceFolder}/.venv/Scripts/python.exe",
+      "command": ".venv/Scripts/python.exe",
       "args": ["-m", "mmem.mcp"],
       "env": {
-        "MMEM_DATA_DIR": "${workspaceFolder}/.mmem-data"
+        "MMEM_DATA_DIR": ".mmem-data",
+        "MMEM_EMBED_BACKEND": "hash"
       }
     }
   }
 }
 ```
 
-- `command` → the repo venv's Python (Windows). Verified: `.venv/Scripts/python.exe` exists and `python -m mmem.mcp` starts and registers 6 tools.
-- `MMEM_DATA_DIR` → `.mmem-data` inside the workspace (gitignored). The CLI (`mmem ...`) and the MCP server share this same store — no separate data paths.
-- No cache in memory: every `memory_recall` reads traces/index from disk, so CLI ingests (hooks, `import-transcripts`) are visible to the MCP server immediately.
+Registered into `reasonix.toml` via `install_source` (op=install, replace) and verified: the server starts and `tools/list` returns 6 tools. **After a Reasonix restart** the tools are callable from chat as `mcp-tool:mmem/memory_observe`, `mcp-tool:mmem/memory_recall`, … (the current session snapshot predates the registration).
 
-## 2. Steps to activate in Cursor
+### Cursor (alternative, not the primary environment)
 
-1. **Open this workspace** in Cursor: `D:\source\mmem` (so `${workspaceFolder}` resolves).
-2. **Restart Cursor** (or Command Palette → *Developer: Reload Window*). MCP servers are spawned when the window loads; a reload re-reads `.cursor/mcp.json`.
-3. **Verify**: Cursor Settings → **MCP** (older versions: the ⚡/plug icon in the chat panel; newer: Settings → Features/Integrations → MCP). The `mmem` server should show **Enabled** with 6 tools: `memory_observe`, `memory_save`, `memory_recall`, `memory_sessions`, `memory_smart_search`, `zeromem_explain`.
-4. **If it shows an error**: run `.venv/Scripts/python.exe -m mmem.mcp` in a terminal — if it starts and logs the tool list, the config is fine and the issue is Cursor-side (wrong workspace folder, or it needs a full quit/reopen rather than a reload).
-5. **Self-test** — in the chat, ask the agent:
-   - "Call `memory_observe` with content `dogfood smoke test`, session `smoke`, project `mmem`"
-   - then "Call `memory_recall` for `dogfood smoke test`"
-   - then "Call `memory_sessions`"
-   You should get the observation id, the evidence back, and the session list. Data lands in `.mmem-data/projects/mmem/traces/`.
+`.cursor/mcp.json` exists with the same server (`${workspaceFolder}`-expanded paths). Steps to activate there: open this workspace → restart Cursor (or *Developer: Reload Window*) → Settings → MCP → verify `mmem` enabled with 6 tools → self-test with `memory_observe`/`memory_recall`/`memory_sessions`.
+
+### Shared store
+
+Both configs point at the same `MMEM_DATA_DIR` (`.mmem-data`, gitignored). The CLI (`mmem ...`) and the MCP server read/write the same SQLite + JSONL store — no separate data paths. No in-memory cache: every `memory_recall` reads traces/index from disk, so CLI ingests are visible to the MCP server immediately.
+
+`MMEM_EMBED_BACKEND=hash` keeps the server responsive (no model load on first observe, deterministic embeddings, matches the eval/CI profile).
 
 ## 3. Env knobs for dev (optional)
 
-Edit the `env` block in `.cursor/mcp.json` and reload:
+Edit the `env` block in `.mcp.json` (Reasonix) or `.cursor/mcp.json` (Cursor) and restart the client:
 
 | Env | Dev default | Notes |
 |---|---|---|
