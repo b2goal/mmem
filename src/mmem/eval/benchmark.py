@@ -8,6 +8,7 @@ from pathlib import Path
 
 from mmem.index import ProjectIndexer
 from mmem.retrieval.bm25 import Bm25Retriever, RecallHit
+from mmem.retrieval.dual_view import DualViewRetriever
 from mmem.retrieval.structured import StructuredRetriever
 from mmem.store import TraceStore
 from mmem.substrate import GraphStore
@@ -19,12 +20,16 @@ class QueryEval:
     keywords: list[str]
     phase1_hit: bool
     phase2_hit: bool
+    phase3_hit: bool
     phase1_rank: int | None
     phase2_rank: int | None
+    phase3_rank: int | None
     phase1_ms: float
     phase2_ms: float
+    phase3_ms: float
     phase1_top: str
     phase2_top: str
+    phase3_top: str
 
 
 def _keyword_hit(hit: RecallHit, keywords: list[str]) -> bool:
@@ -67,6 +72,7 @@ def run_eval(
 
     phase1 = Bm25Retriever(store)
     phase2 = StructuredRetriever(store, graph_store=graph_store, indexer=indexer)
+    phase3 = DualViewRetriever(store, graph_store=graph_store, indexer=indexer)
 
     rows: list[QueryEval] = []
     for item in queries:
@@ -74,20 +80,26 @@ def run_eval(
         keywords = item["keywords"]
         hits1, ms1 = _timed_recall(phase1, query, project=project, limit=limit)
         hits2, ms2 = _timed_recall(phase2, query, project=project, limit=limit)
+        hits3, ms3 = _timed_recall(phase3, query, project=project, limit=limit)
         rank1 = _first_keyword_rank(hits1, keywords)
         rank2 = _first_keyword_rank(hits2, keywords)
+        rank3 = _first_keyword_rank(hits3, keywords)
         rows.append(
             QueryEval(
                 query=query,
                 keywords=keywords,
                 phase1_hit=rank1 is not None and rank1 <= limit,
                 phase2_hit=rank2 is not None and rank2 <= limit,
+                phase3_hit=rank3 is not None and rank3 <= limit,
                 phase1_rank=rank1,
                 phase2_rank=rank2,
+                phase3_rank=rank3,
                 phase1_ms=ms1,
                 phase2_ms=ms2,
+                phase3_ms=ms3,
                 phase1_top=_preview(hits1[0] if hits1 else None),
                 phase2_top=_preview(hits2[0] if hits2 else None),
+                phase3_top=_preview(hits3[0] if hits3 else None),
             )
         )
 
@@ -98,8 +110,8 @@ def run_eval(
         scores = [1.0 / rank for rank in ranks if rank is not None]
         return sum(scores) / len(ranks) if ranks else 0.0
 
-    improved = sum(1 for row in rows if row.phase2_hit and not row.phase1_hit)
-    regressed = sum(1 for row in rows if row.phase1_hit and not row.phase2_hit)
+    improved = sum(1 for row in rows if row.phase3_hit and not row.phase1_hit)
+    regressed = sum(1 for row in rows if row.phase1_hit and not row.phase3_hit)
 
     return {
         "project": project,
@@ -115,9 +127,14 @@ def run_eval(
             "mrr": round(mrr([row.phase2_rank for row in rows]), 3),
             "latency_ms_p50": round(statistics.median([row.phase2_ms for row in rows]), 2),
         },
+        "phase3_dual_view": {
+            "recall_at_k": round(recall_at_k([row.phase3_hit for row in rows]), 1),
+            "mrr": round(mrr([row.phase3_rank for row in rows]), 3),
+            "latency_ms_p50": round(statistics.median([row.phase3_ms for row in rows]), 2),
+        },
         "delta": {
-            "improved_queries": improved,
-            "regressed_queries": regressed,
+            "phase3_vs_phase1_improved": improved,
+            "phase3_vs_phase1_regressed": regressed,
             "unchanged_or_both_hit": len(rows) - improved - regressed,
         },
         "details": [
@@ -135,6 +152,12 @@ def run_eval(
                     "rank": row.phase2_rank,
                     "ms": round(row.phase2_ms, 2),
                     "top": row.phase2_top,
+                },
+                "phase3": {
+                    "hit": row.phase3_hit,
+                    "rank": row.phase3_rank,
+                    "ms": round(row.phase3_ms, 2),
+                    "top": row.phase3_top,
                 },
             }
             for row in rows

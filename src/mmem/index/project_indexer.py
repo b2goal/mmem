@@ -110,5 +110,5 @@ class ProjectIndexer:
                 "episodes": len(hierarchy_data["episodes"]) if hierarchy_data else 0,
                 "local_spans": len(hierarchy_data.get("local_spans", {})) if hierarchy_data else 0,
             },
-            "routing": "not_indexed" if not hierarchy_path.exists() else "pending_phase_3",
+            "routing": "not_indexed" if not hierarchy_path.exists() else "dual_view",
         }

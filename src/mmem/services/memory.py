@@ -7,7 +7,7 @@ from mmem.config import project_slug
 from mmem.formatting import format_recall_hits, format_sessions, trim_to_token_budget
 from mmem.index import ProjectIndexer
 from mmem.ingest import observe
-from mmem.retrieval import Bm25Retriever, RecallHit
+from mmem.retrieval import DualViewRetriever, RecallHit
 from mmem.store import TraceStore
 
 TOOL_NAMES = sorted(
@@ -25,8 +25,8 @@ TOOL_NAMES = sorted(
 class MemoryService:
     def __init__(self, store: TraceStore | None = None) -> None:
         self.store = store or TraceStore()
-        self.retriever = Bm25Retriever(self.store)
-        self.indexer = ProjectIndexer(store=self.store)
+        self.retriever = DualViewRetriever(self.store)
+        self.indexer = ProjectIndexer(store=self.store, graph_store=self.retriever.graph_store)
 
     def observe_trace(
         self,
@@ -104,12 +104,25 @@ class MemoryService:
     ) -> str:
         project_name = project_slug(project or None) if project else None
         hits = self.retriever.recall(query, project=project_name, limit=limit)
-        if expand_ids.strip():
+        if expand_ids.strip() and project_name:
             wanted = {part.strip() for part in expand_ids.split(",") if part.strip()}
             existing = {hit.unit.id for hit in hits}
             for unit in self.store.load_units(project=project_name):
                 if unit.id in wanted and unit.id not in existing:
                     hits.append(RecallHit(unit=unit, score=0.0))
+            for neighbor_id in self.retriever.expand_neighbors(
+                project_name,
+                list(wanted),
+                limit=limit,
+            ):
+                if neighbor_id not in existing:
+                    unit = next(
+                        (item for item in self.store.load_units(project=project_name) if item.id == neighbor_id),
+                        None,
+                    )
+                    if unit is not None:
+                        hits.append(RecallHit(unit=unit, score=0.0))
+                        existing.add(neighbor_id)
         text = format_recall_hits(hits, format=format)
         return trim_to_token_budget(text, token_budget or None)
 
@@ -121,4 +134,6 @@ class MemoryService:
     def explain(self, query: str = "", project: str = "") -> str:
         project_name = project_slug(project or None)
         payload = self.indexer.explain(project_name, query=query)
+        if query and isinstance(self.retriever, DualViewRetriever):
+            payload["dual_view"] = self.retriever.explain(query, project=project_name).to_dict()
         return json.dumps(payload, ensure_ascii=False, indent=2)

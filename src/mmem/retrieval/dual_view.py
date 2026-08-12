@@ -1,0 +1,190 @@
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+
+from mmem.index import ProjectIndexer
+from mmem.models import TraceUnit
+from mmem.retrieval.bm25 import Bm25Retriever, RecallHit
+from mmem.retrieval.calibration import apply_evidence_closure, calibrate_scores, rank_hits
+from mmem.retrieval.fusion import fuse_dual_view, top_score_preview
+from mmem.retrieval.graph_view import score_graph_view
+from mmem.retrieval.hierarchy_view import score_hierarchy_view
+from mmem.retrieval.query_profile import build_query_profile
+from mmem.retrieval.routing import route_query
+from mmem.retrieval.scoring import fuse_scores, normalize_scores
+from mmem.store import TraceStore
+from mmem.substrate import GraphStore
+
+
+@dataclass
+class DualViewExplanation:
+    route: str
+    rho: float
+    profile: dict
+    graph_top: list[dict]
+    hierarchy_top: list[dict]
+    fused_top: list[dict]
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+class DualViewRetriever:
+    """Phase 3: query profile, routing, graph PageRank, hierarchy view, fusion, closure."""
+
+    def __init__(
+        self,
+        store: TraceStore,
+        graph_store: GraphStore | None = None,
+        indexer: ProjectIndexer | None = None,
+        *,
+        rho: float = 0.6,
+        gamma: float = 0.6,
+    ) -> None:
+        self.store = store
+        self.bm25 = Bm25Retriever(store)
+        self.graph_store = graph_store or GraphStore(root=store.root)
+        self.indexer = indexer or ProjectIndexer(store=store, graph_store=self.graph_store)
+        self.rho = rho
+        self.gamma = gamma
+
+    def _load_context(
+        self,
+        project: str,
+    ) -> tuple[list[TraceUnit], dict[str, TraceUnit], dict[str, str], dict[str, str]]:
+        units = self.store.load_units(project=project)
+        unit_map = {unit.id: unit for unit in units}
+        unit_text = {unit.id: unit.content for unit in units}
+        unit_timestamp = {unit.id: unit.timestamp for unit in units}
+        return units, unit_map, unit_text, unit_timestamp
+
+    def recall(
+        self,
+        query: str,
+        *,
+        project: str | None = None,
+        limit: int = 10,
+    ) -> list[RecallHit]:
+        if not project:
+            return self.bm25.recall(query, project=project, limit=limit)
+
+        hierarchy = self.indexer.load_hierarchy(project)
+        if hierarchy is None:
+            return self.bm25.recall(query, project=project, limit=limit)
+
+        _, unit_map, unit_text, unit_timestamp = self._load_context(project)
+        if not unit_map:
+            return []
+
+        profile = build_query_profile(query)
+        route, rho = route_query(profile)
+        snapshot = self.graph_store.load_snapshot(project)
+
+        bm25_hits = self.bm25.recall(query, project=project, limit=max(limit * 2, 10))
+        lexical_seed = {hit.unit.id: hit.score for hit in bm25_hits}
+
+        graph_scores = score_graph_view(
+            query,
+            profile,
+            snapshot,
+            unit_text,
+            gamma=self.gamma,
+        )
+        hierarchy_scores = score_hierarchy_view(
+            profile,
+            hierarchy,
+            unit_text,
+            unit_timestamp,
+            lexical_seed=lexical_seed,
+        )
+
+        if not graph_scores and lexical_seed:
+            graph_scores = normalize_scores(lexical_seed)
+        if not hierarchy_scores and lexical_seed:
+            hierarchy_scores = normalize_scores(lexical_seed)
+
+        view_fused = fuse_dual_view(graph_scores, hierarchy_scores, route=route, rho=rho)
+        if lexical_seed:
+            fused = fuse_scores(normalize_scores(lexical_seed), view_fused, rho=0.55)
+        else:
+            fused = view_fused
+        closed = apply_evidence_closure(
+            fused,
+            hierarchy=hierarchy,
+            snapshot=snapshot,
+            top_k=min(5, limit),
+        )
+        calibrated = calibrate_scores(closed, unit_map)
+        return rank_hits(calibrated, unit_map, limit=limit)
+
+    def explain(
+        self,
+        query: str,
+        *,
+        project: str,
+    ) -> DualViewExplanation:
+        profile = build_query_profile(query)
+        route, rho = route_query(profile)
+        hierarchy = self.indexer.load_hierarchy(project)
+        _, unit_map, unit_text, unit_timestamp = self._load_context(project)
+        snapshot = self.graph_store.load_snapshot(project)
+
+        bm25_hits = self.bm25.recall(query, project=project, limit=10)
+        lexical_seed = {hit.unit.id: hit.score for hit in bm25_hits}
+
+        graph_scores = score_graph_view(query, profile, snapshot, unit_text, gamma=self.gamma)
+        hierarchy_scores = score_hierarchy_view(
+            profile,
+            hierarchy,
+            unit_text,
+            unit_timestamp,
+            lexical_seed=lexical_seed,
+        ) if hierarchy else {}
+
+        if not graph_scores and lexical_seed:
+            graph_scores = normalize_scores(lexical_seed)
+        if not hierarchy_scores and lexical_seed:
+            hierarchy_scores = normalize_scores(lexical_seed)
+
+        view_fused = fuse_dual_view(graph_scores, hierarchy_scores, route=route, rho=rho)
+        if lexical_seed:
+            fused = fuse_scores(normalize_scores(lexical_seed), view_fused, rho=0.55)
+        else:
+            fused = view_fused
+        return DualViewExplanation(
+            route=route,
+            rho=rho,
+            profile={
+                "subject": profile.subject,
+                "keywords": profile.keywords,
+                "answer_type": profile.answer_type,
+                "temporal_cues": profile.temporal_cues,
+                "quoted": profile.quoted,
+            },
+            graph_top=top_score_preview(graph_scores, unit_text),
+            hierarchy_top=top_score_preview(hierarchy_scores, unit_text),
+            fused_top=top_score_preview(fused, unit_text),
+        )
+
+    def expand_neighbors(
+        self,
+        project: str,
+        unit_ids: list[str],
+        *,
+        limit: int = 10,
+    ) -> list[str]:
+        snapshot = self.graph_store.load_snapshot(project)
+        expanded: list[str] = []
+        seen = set(unit_ids)
+        for unit_id in unit_ids:
+            for neighbor in snapshot.adjacency.get(unit_id, []):
+                if neighbor not in seen:
+                    seen.add(neighbor)
+                    expanded.append(neighbor)
+            for source, neighbors in snapshot.adjacency.items():
+                if unit_id in neighbors and source not in seen:
+                    seen.add(source)
+                    expanded.append(source)
+            if len(expanded) >= limit:
+                break
+        return expanded[:limit]

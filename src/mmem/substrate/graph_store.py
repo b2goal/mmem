@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from mmem.config import data_dir
@@ -15,6 +15,13 @@ class GraphStats:
     context_nodes: int
     entity_context_edges: int
     adjacency_edges: int
+
+
+@dataclass
+class GraphSnapshot:
+    adjacency: dict[str, list[str]] = field(default_factory=dict)
+    entity_context: dict[str, dict[str, float]] = field(default_factory=dict)
+    entities: dict[str, str] = field(default_factory=dict)
 
 
 class GraphStore:
@@ -180,3 +187,23 @@ class GraphStore:
                 for context_id, weight in rows:
                     scores[context_id] = scores.get(context_id, 0.0) + float(weight)
         return scores
+
+    def load_snapshot(self, project: str) -> GraphSnapshot:
+        snapshot = GraphSnapshot()
+        with self._connect() as conn:
+            for entity_id, normalized in conn.execute(
+                "SELECT id, normalized FROM entities WHERE project = ?",
+                (project,),
+            ):
+                snapshot.entities[entity_id] = normalized
+            for context_id, entity_id, weight in conn.execute(
+                "SELECT context_id, entity_id, weight FROM entity_context_edges WHERE project = ?",
+                (project,),
+            ):
+                snapshot.entity_context.setdefault(context_id, {})[entity_id] = float(weight)
+            for from_id, to_id in conn.execute(
+                "SELECT from_context_id, to_context_id FROM context_adjacency WHERE project = ?",
+                (project,),
+            ):
+                snapshot.adjacency.setdefault(from_id, []).append(to_id)
+        return snapshot
