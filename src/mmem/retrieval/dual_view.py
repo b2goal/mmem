@@ -57,6 +57,7 @@ class DualViewRetriever:
         subject_bonus: float | None = None,
         answer_bonus: float | None = None,
         temporal_bonus: float | None = None,
+        evidence_weight: bool | None = None,
         settings: RetrievalConfig | None = None,
     ) -> None:
         self.store = store
@@ -75,6 +76,9 @@ class DualViewRetriever:
         self.subject_bonus = self.settings.subject_bonus if subject_bonus is None else subject_bonus
         self.answer_bonus = self.settings.answer_bonus if answer_bonus is None else answer_bonus
         self.temporal_bonus = self.settings.temporal_bonus if temporal_bonus is None else temporal_bonus
+        self.evidence_weight = (
+            self.settings.evidence_weight if evidence_weight is None else evidence_weight
+        )
         self._dense_seed_enabled = dense_seed if dense_seed is not None else dense_seed_in_retrieval()
 
     def _load_context(
@@ -210,6 +214,7 @@ class DualViewRetriever:
                 temporal_bonus=self.temporal_bonus,
             ),
             unit_map,
+            use_weight=self.evidence_weight,
         )
         return rank_hits(calibrated, unit_map, limit=limit)
 

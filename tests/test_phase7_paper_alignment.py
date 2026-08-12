@@ -259,6 +259,42 @@ def test_dual_view_uses_settings_and_explicit_params_win(tmp_path, monkeypatch) 
     assert explicit.gamma == 0.9
 
 
+def test_calibrate_scores_ignores_metadata_weight_by_default() -> None:
+    from mmem.models import TraceUnit
+    from mmem.retrieval.calibration import calibrate_scores
+
+    unit_map = {
+        "curated": TraceUnit(
+            id="curated",
+            session_id="s1",
+            project="p",
+            timestamp="2026-08-12T00:00:00+00:00",
+            content="alpha",
+            metadata={"weight": 2.0},
+        ),
+        "plain": TraceUnit(
+            id="plain",
+            session_id="s1",
+            project="p",
+            timestamp="2026-08-12T00:00:00+00:00",
+            content="beta",
+        ),
+    }
+    # Paper-faithful default: metadata weight does NOT distort ranking.
+    assert calibrate_scores({"curated": 1.0, "plain": 0.9}, unit_map) == {
+        "curated": 1.0,
+        "plain": 0.9,
+    }
+    # Legacy agentmemory-compat mode restores the ×weight boost.
+    boosted = calibrate_scores(
+        {"curated": 1.0, "plain": 0.9},
+        unit_map,
+        use_weight=True,
+    )
+    assert boosted["curated"] == 2.0
+    assert boosted["plain"] == 0.9
+
+
 def test_dual_view_uses_entity_alignment(tmp_path, monkeypatch, fake_embedder) -> None:
     monkeypatch.setenv("MMEM_DATA_DIR", str(tmp_path))
     store = TraceStore(root=tmp_path)

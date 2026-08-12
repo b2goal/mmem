@@ -52,6 +52,8 @@ def apply_evidence_closure(
 def calibrate_scores(
     scores: dict[str, float],
     unit_map: dict[str, TraceUnit],
+    *,
+    use_weight: bool = False,
 ) -> dict[str, float]:
     calibrated: dict[str, float] = {}
     for unit_id, score in scores.items():
@@ -60,8 +62,14 @@ def calibrate_scores(
         unit = unit_map.get(unit_id)
         if unit is None:
             continue
-        weight = float(unit.metadata.get("weight", 1.0)) if unit.metadata else 1.0
-        calibrated[unit_id] = score * weight
+        if use_weight:
+            # Legacy agentmemory-compat boost: multiply by the unit's metadata
+            # weight (memory_save sets 2.0). NOT in the paper — its calibration
+            # (Eq. 15) ranks by query-profile compatibility only, and metadata
+            # serves provenance. Off by default; restore with MMEM_EVIDENCE_WEIGHT=1.
+            weight = float(unit.metadata.get("weight", 1.0)) if unit.metadata else 1.0
+            score = score * weight
+        calibrated[unit_id] = score
     return calibrated
 
 

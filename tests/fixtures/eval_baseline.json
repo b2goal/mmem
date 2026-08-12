@@ -10,9 +10,9 @@
   },
   "metrics": {
     "phase3_dual_view": {
-      "recall_at_k": 92.9,
-      "mrr": 0.881,
-      "latency_ms_p50": 45.47
+      "recall_at_k": 100.0,
+      "mrr": 0.895,
+      "latency_ms_p50": 55.8
     }
   },
   "per_query": [
@@ -68,8 +68,8 @@
     },
     {
       "query": "brainstorm architecture decisions one by one",
-      "phase3_hit": false,
-      "phase3_rank": null
+      "phase3_hit": true,
+      "phase3_rank": 5
     },
     {
       "query": "quyết định kiến trúc",
