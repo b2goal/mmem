@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mmem"
+version = "0.1.0"
+description = "Zero-Mem MCP server for Cursor — zero-token agent memory"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "mcp>=2.0.0",
+  "rank-bm25>=0.2.2",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+  "pytest-asyncio>=0.24",
+]
+full = [
+  "spacy>=3.7",
+  "networkx>=3.2",
+  "sentence-transformers>=3.0",
+  "numpy>=1.26",
+]
+openvino = [
+  "openvino>=2024.3",
+  "optimum-intel>=1.20",
+]
+
+[project.scripts]
+mmem = "mmem.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
