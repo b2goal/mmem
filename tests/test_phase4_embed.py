@@ -156,11 +156,11 @@ def test_ov_device_knob(monkeypatch) -> None:
     from mmem.config import ov_device
 
     monkeypatch.delenv("MMEM_OV_DEVICE", raising=False)
-    assert ov_device() == "CPU"
+    assert ov_device() == "AUTO"
     monkeypatch.setenv("MMEM_OV_DEVICE", "GPU")
     assert ov_device() == "GPU"
-    monkeypatch.setenv("MMEM_OV_DEVICE", "AUTO")
-    assert ov_device() == "AUTO"
+    monkeypatch.setenv("MMEM_OV_DEVICE", "CPU")
+    assert ov_device() == "CPU"
 
 
 def test_merge_seed_scores_combines_lexical_and_dense() -> None:

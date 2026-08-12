@@ -62,13 +62,14 @@ def ov_cache_dir() -> str:
 
 
 def ov_device() -> str:
-    """OpenVINO inference device: CPU (default) | GPU | AUTO | CPU,GPU.
+    """OpenVINO inference device: AUTO (default) | CPU | GPU | CPU,GPU.
 
-    Measured on i7-1360P (Iris Xe iGPU): GPU is ~1.75x faster than CPU for
-    batched embedding (rebuilds) but at parity for single queries. Falls back
-    to CPU automatically when the requested device is unavailable.
+    AUTO lets OpenVINO pick per workload (GPU for batched embedding, CPU for
+    low-latency single calls) and falls back to CPU when no accelerator is
+    available. Measured on i7-1360P (Iris Xe iGPU): GPU is ~1.75x faster for
+    batched embedding (rebuilds), at parity for single queries.
     """
-    return os.environ.get("MMEM_OV_DEVICE", "CPU").strip() or "CPU"
+    return os.environ.get("MMEM_OV_DEVICE", "AUTO").strip() or "AUTO"
 
 
 def evidence_weight_enabled() -> bool:
