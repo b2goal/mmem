@@ -2,7 +2,7 @@
 
 Zero-Mem MCP server for Cursor. Replaces agentmemory. Python monolith, MCP stdio, paper-faithful retrieval, zero LLM in memory ops.
 
-**Status:** Phases 0–7 done (core → MCP+BM25 → substrate graph/hierarchy → dual-view retrieval → dense embedding → **paper alignment: Eq. 8–9, Eq. 15, BGE-M3 default, dense seed on for auto, relevance-judged eval**). Dogfood eval with BGE-M3: recall_at_k 100.0 / mrr 0.815 (14/14, was 92.9/0.81 on hash); the `brainstorm architecture decisions one by one` cross-lingual canary flipped miss → hit@4. Phase 5 (hooks) is next — the enabler for the **dogfooding loop**.
+**Status:** Phases 0–7 done (core → MCP+BM25 → substrate graph/hierarchy → dual-view retrieval → dense embedding → **paper alignment: Eq. 8–9, Eq. 15, BGE-M3 default, dense seed on for auto, relevance-judged eval, OpenVINO INT8, multilingual hybrid NER**). Dogfood eval (OpenVINO INT8, hybrid NER, 190 units): recall_at_k 100.0 / mrr 0.845 (14/14); hash baseline 100.0/0.895; `brainstorm` cross-lingual canary hit@4. Phase 5 (hooks) is next — the enabler for the **dogfooding loop**.
 **Last updated:** 2026-08-12 (session 3)
 
 ---
@@ -140,7 +140,7 @@ Shipped: MCP stdio server (`create_server(service)` factory), CLI (`observe/impo
 
 - [x] Fix `dense_seed_in_retrieval()` for `auto`: return `True` when a real embedder resolves (design flaw #6)
 - [x] Default model → `BAAI/bge-m3`; `intfloat/multilingual-e5-small` documented as light alternative; keep `MMEM_EMBED_MODEL` override
-- [ ] OpenVINO INT8 export path for the chosen model on Intel laptop *(deferred — Phase 7 done without it; env `MMEM_USE_OPENVINO=1` path exists)*
+- [x] OpenVINO INT8 export path — rewritten backend (openvino + nncf direct): persistent INT8 IR cache (`.cache/ov`, `MMEM_OV_CACHE`), CLS pooling per model config, length-aware batching. Load ~25s (was ~7 min fp32), single embed 24ms, fidelity vs fp32 cos 0.999+, rebuild 253s @8192 (was 20+ min). `MMEM_USE_OPENVINO=1` / `MMEM_EMBED_BACKEND=openvino`
 - [x] **Canary gate:** `brainstorm architecture decisions one by one` (Vietnamese ground truth) flips miss → hit — **hit@4 with BGE-M3** (was miss on hash)
 
 ### 7.2 Eq. 8 — dense entity alignment
@@ -158,6 +158,7 @@ Shipped: MCP stdio server (`create_server(service)` factory), CLI (`observe/impo
 - [x] Two-stage: `Filter` (structural/score gate) then `Rank` (deterministic re-rank by combined evidence)
 - [x] Preserve provenance + zero-LLM constraint
 - [x] Re-tune magic numbers (γ, ρ, weights, floors) behind a config layer (design flaw #7 — `RetrievalConfig`, `MMEM_*` env knobs)
+- [x] **Dropped the metadata-weight boost** (`calibrate_scores` ×2.0 on curated `memory_save` units): not in the paper — Eq. 15 ranks by query-profile compatibility only, metadata is provenance. The boost let weight-2.0 handoff units hijack top-5 as the corpus grew (canary 100.0 → 92.9 on every backend); removing it restored 100.0/0.845 (OV) and lifted the hash baseline to 100.0/0.895. Restore with `MMEM_EVIDENCE_WEIGHT=1`
 
 ### 7.5 NER
 
