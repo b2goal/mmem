@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "mmem": {
+      "command": "${workspaceFolder}/.venv/Scripts/python.exe",
+      "args": ["-m", "mmem.mcp"],
+      "env": {
+        "MMEM_DATA_DIR": "${workspaceFolder}/.mmem-data"
+      }
+    }
+  }
+}

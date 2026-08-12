@@ -1,0 +1,111 @@
+from __future__ import annotations
+
+import json
+from typing import Literal
+
+from mmem.config import project_slug
+from mmem.formatting import format_recall_hits, format_sessions, trim_to_token_budget
+from mmem.ingest import observe
+from mmem.retrieval import Bm25Retriever, RecallHit
+from mmem.store import TraceStore
+
+TOOL_NAMES = sorted(
+    [
+        "memory_observe",
+        "memory_recall",
+        "memory_save",
+        "memory_sessions",
+        "memory_smart_search",
+    ]
+)
+
+
+class MemoryService:
+    def __init__(self, store: TraceStore | None = None) -> None:
+        self.store = store or TraceStore()
+        self.retriever = Bm25Retriever(self.store)
+
+    def observe_trace(
+        self,
+        *,
+        content: str,
+        session_id: str,
+        project: str,
+        hook_type: str = "observation",
+        source_type: str = "observation",
+        metadata: dict | None = None,
+    ) -> str:
+        unit = observe(
+            self.store,
+            content=content,
+            session_id=session_id,
+            project=project_slug(project),
+            hook_type=hook_type,
+            source_type=source_type,
+            metadata=metadata or {},
+        )
+        return unit.id
+
+    def save_memory(
+        self,
+        *,
+        content: str,
+        session_id: str = "manual",
+        project: str = "",
+        memory_type: str = "fact",
+        concepts: str = "",
+        files: str = "",
+    ) -> str:
+        metadata = {
+            "memory_type": memory_type,
+            "concepts": [part.strip() for part in concepts.split(",") if part.strip()],
+            "files": [part.strip() for part in files.split(",") if part.strip()],
+            "weight": 2.0,
+        }
+        return self.observe_trace(
+            content=content,
+            session_id=session_id,
+            project=project_slug(project or None),
+            hook_type="memory_save",
+            source_type="curated",
+            metadata=metadata,
+        )
+
+    def list_sessions(self, project: str = "") -> str:
+        project_name = project_slug(project or None) if project else None
+        return format_sessions(self.store.list_sessions(project=project_name))
+
+    def recall(
+        self,
+        query: str,
+        *,
+        limit: int = 10,
+        project: str = "",
+        token_budget: int = 0,
+        format: Literal["full", "compact", "narrative"] = "full",
+    ) -> str:
+        project_name = project_slug(project or None) if project else None
+        hits = self.retriever.recall(query, project=project_name, limit=limit)
+        text = format_recall_hits(hits, format=format)
+        return trim_to_token_budget(text, token_budget or None)
+
+    def smart_search(
+        self,
+        query: str,
+        *,
+        limit: int = 10,
+        project: str = "",
+        expand_ids: str = "",
+        token_budget: int = 0,
+        format: Literal["full", "compact", "narrative"] = "full",
+    ) -> str:
+        project_name = project_slug(project or None) if project else None
+        hits = self.retriever.recall(query, project=project_name, limit=limit)
+        if expand_ids.strip():
+            wanted = {part.strip() for part in expand_ids.split(",") if part.strip()}
+            existing = {hit.unit.id for hit in hits}
+            for unit in self.store.load_units(project=project_name):
+                if unit.id in wanted and unit.id not in existing:
+                    hits.append(RecallHit(unit=unit, score=0.0))
+        text = format_recall_hits(hits, format=format)
+        return trim_to_token_budget(text, token_budget or None)

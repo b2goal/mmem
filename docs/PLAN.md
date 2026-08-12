@@ -2,7 +2,7 @@
 
 Zero-Mem MCP server for Cursor. Replaces agentmemory. Python monolith, MCP stdio, paper-faithful retrieval, zero LLM in memory ops.
 
-**Status:** Planning complete — implementation not started  
+**Status:** Phase 0–1 foundation implemented (MCP stdio + ingest + BM25 recall)  
 **Last updated:** 2026-08-12
 
 ---
