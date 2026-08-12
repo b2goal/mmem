@@ -1,0 +1,145 @@
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+from mmem.config import data_dir, embed_enabled, safe_component
+from mmem.embed import cosine_similarity, get_embedder
+
+
+@dataclass
+class EntityVectorMeta:
+    project: str
+    model: str
+    backend: str
+    dimension: int
+    vectors: int
+
+    def to_dict(self) -> dict:
+        return {
+            "project": self.project,
+            "model": self.model,
+            "backend": self.backend,
+            "dimension": self.dimension,
+            "vectors": self.vectors,
+        }
+
+
+class EntityVectorStore:
+    """Dense representations of observed graph entities (Eq. 8 alignment target).
+
+    Built by ProjectIndexer.rebuild alongside the entity-context graph, using
+    the same embedder as the dense unit index. Only populated when a real
+    embedder (non-hash) is active; hash backend keeps the lexical fallback.
+    """
+
+    def __init__(self, root: Path | None = None) -> None:
+        self.root = root or data_dir()
+
+    def _project_dir(self, project: str) -> Path:
+        path = self.root / "projects" / safe_component(project)
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def _meta_path(self, project: str) -> Path:
+        return self._project_dir(project) / "entity_meta.json"
+
+    def _vectors_path(self, project: str) -> Path:
+        return self._project_dir(project) / "entity_vectors.json"
+
+    def has_index(self, project: str) -> bool:
+        return self._meta_path(project).exists() and self._vectors_path(project).exists()
+
+    def build(self, project: str, entity_texts: dict[str, str]) -> EntityVectorMeta | None:
+        """Embed each graph entity's canonical name.
+
+        Returns None (no index written) when embeddings are disabled or the
+        resolved embedder is the hash fallback — the caller keeps the lexical
+        entity match in that case.
+        """
+        if not embed_enabled():
+            return None
+        embedder = get_embedder()
+        if embedder.name == "hash":
+            return None
+
+        ids = sorted(entity_texts)
+        texts = [entity_texts[entity_id] for entity_id in ids]
+        if not texts:
+            return None
+        vectors = embedder.embed(texts)
+        payload = {"entity_ids": ids, "vectors": vectors}
+        self._vectors_path(project).write_text(json.dumps(payload), encoding="utf-8")
+        meta = EntityVectorMeta(
+            project=project,
+            model=embedder.model,
+            backend=embedder.name,
+            dimension=embedder.dimension,
+            vectors=len(ids),
+        )
+        self._meta_path(project).write_text(json.dumps(meta.to_dict(), indent=2), encoding="utf-8")
+        return meta
+
+    def load_meta(self, project: str) -> EntityVectorMeta | None:
+        path = self._meta_path(project)
+        if not path.exists():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return EntityVectorMeta(
+            project=data["project"],
+            model=data["model"],
+            backend=data["backend"],
+            dimension=int(data["dimension"]),
+            vectors=int(data["vectors"]),
+        )
+
+    def load(self, project: str) -> tuple[list[str], list[list[float]]]:
+        path = self._vectors_path(project)
+        if not path.exists():
+            return [], []
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data.get("entity_ids", []), data.get("vectors", [])
+
+    def is_current(self, project: str) -> bool:
+        """True when a usable index exists for the currently resolved embedder."""
+        if not self.has_index(project):
+            return False
+        meta = self.load_meta(project)
+        if meta is None or meta.vectors <= 0:
+            return False
+        embedder = get_embedder()
+        return meta.backend == embedder.name and meta.model == embedder.model
+
+    def align_mentions(
+        self,
+        project: str,
+        mentions: list[str],
+    ) -> dict[str, float]:
+        """Eq. 8: align each query entity mention to its most similar graph entity.
+
+        Returns {entity_id: cosine} with, per mention, the argmax entity and its
+        similarity as activation eta0.
+        """
+        if not mentions:
+            return {}
+        if not self.is_current(project):
+            return {}
+        entity_ids, vectors = self.load(project)
+        if not entity_ids or not vectors:
+            return {}
+
+        embedder = get_embedder()
+        mention_vectors = embedder.embed(mentions)
+        alignment: dict[str, float] = {}
+        for mention_vector in mention_vectors:
+            best_id: str | None = None
+            best_cos = 0.0
+            for entity_id, entity_vector in zip(entity_ids, vectors, strict=False):
+                similarity = cosine_similarity(mention_vector, entity_vector)
+                if similarity > best_cos:
+                    best_cos = similarity
+                    best_id = entity_id
+            if best_id is not None and best_cos > 0.0:
+                alignment[best_id] = max(alignment.get(best_id, 0.0), best_cos)
+        return alignment

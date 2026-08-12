@@ -22,6 +22,7 @@ from mmem.retrieval.routing import route_query
 from mmem.retrieval.scoring import fuse_scores, normalize_scores
 from mmem.store import TraceStore
 from mmem.substrate import GraphStore
+from mmem.substrate.ner import extract_entities
 
 
 @dataclass
@@ -50,6 +51,7 @@ class DualViewRetriever:
         rho: float = 0.6,
         gamma: float = 0.6,
         dense_seed: bool | None = None,
+        propagation_steps: int = 2,
     ) -> None:
         self.store = store
         self.bm25 = Bm25Retriever(store)
@@ -57,6 +59,7 @@ class DualViewRetriever:
         self.indexer = indexer or ProjectIndexer(store=store, graph_store=self.graph_store)
         self.rho = rho
         self.gamma = gamma
+        self.propagation_steps = propagation_steps
         self._dense_seed_enabled = dense_seed if dense_seed is not None else dense_seed_in_retrieval()
 
     def _load_context(
@@ -75,6 +78,27 @@ class DualViewRetriever:
         if not self.indexer.dense_store.has_index(project):
             return {}
         return self.indexer.dense_store.score(query, project)
+
+    def _entity_alignment(self, query: str, profile: QueryProfile, project: str) -> dict[str, float] | None:
+        """Eq. 8: dense alignment of query entity mentions to graph entities.
+
+        Returns None when the dense channel is off or no current entity-vector
+        index exists (e.g. hash backend) — the graph view keeps its lexical
+        entity matching then.
+        """
+        if not self._dense_seed_enabled:
+            return None
+        mentions = list(
+            dict.fromkeys(
+                mention.strip()
+                for mention in extract_entities(query, use_spacy=False) + profile.keywords + profile.quoted
+                if mention and mention.strip()
+            )
+        )
+        if not mentions:
+            return None
+        alignment = self.indexer.entity_vectors.align_mentions(project, mentions)
+        return alignment or None
 
     def recall(
         self,
@@ -107,6 +131,7 @@ class DualViewRetriever:
             else lexical_seed
         )
 
+        entity_alignment = self._entity_alignment(query, profile, project)
         graph_scores = score_graph_view(
             query,
             profile,
@@ -114,6 +139,8 @@ class DualViewRetriever:
             unit_text,
             gamma=self.gamma,
             dense_seed=dense_seed,
+            entity_alignment=entity_alignment,
+            propagation_steps=self.propagation_steps,
         )
         hierarchy_scores = score_hierarchy_view(
             profile,
@@ -169,8 +196,16 @@ class DualViewRetriever:
             else lexical_seed
         )
 
+        entity_alignment = self._entity_alignment(query, profile, project)
         graph_scores = score_graph_view(
-            query, profile, snapshot, unit_text, gamma=self.gamma, dense_seed=dense_seed
+            query,
+            profile,
+            snapshot,
+            unit_text,
+            gamma=self.gamma,
+            dense_seed=dense_seed,
+            entity_alignment=entity_alignment,
+            propagation_steps=self.propagation_steps,
         )
         hierarchy_scores = score_hierarchy_view(
             profile,
