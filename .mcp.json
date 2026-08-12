@@ -5,7 +5,7 @@
       "args": ["-m", "mmem.mcp"],
       "env": {
         "MMEM_DATA_DIR": ".mmem-data",
-        "MMEM_EMBED_BACKEND": "hash"
+        "MMEM_EMBED_BACKEND": "openvino"
       }
     }
   }
