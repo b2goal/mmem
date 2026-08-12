@@ -3,10 +3,18 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
 from mmem.config import project_slug
-from mmem.ingest import observe
+from mmem.ingest import import_transcript_dir, observe
+from mmem.services import MemoryService
 from mmem.store import TraceStore
+
+
+def _print(text: str) -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    print(text)
 
 
 def _cmd_observe(args: argparse.Namespace) -> int:
@@ -35,7 +43,35 @@ def _cmd_observe(args: argparse.Namespace) -> int:
         hook_type=hook_type,
         metadata=metadata,
     )
-    print(json.dumps({"observation_id": unit.id}))
+    _print(json.dumps({"observation_id": unit.id}))
+    return 0
+
+
+def _cmd_import_transcripts(args: argparse.Namespace) -> int:
+    store = TraceStore()
+    transcripts_dir = Path(args.dir).expanduser().resolve()
+    project = project_slug(args.project or None)
+    results = import_transcript_dir(store, transcripts_dir, project=project)
+    _print(json.dumps({"project": project, "imports": results}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_sessions(args: argparse.Namespace) -> int:
+    service = MemoryService()
+    _print(service.list_sessions(project=args.project or ""))
+    return 0
+
+
+def _cmd_recall(args: argparse.Namespace) -> int:
+    service = MemoryService()
+    _print(
+        service.recall(
+            args.query,
+            limit=args.limit,
+            project=args.project or "",
+            format=args.format,
+        )
+    )
     return 0
 
 
@@ -51,6 +87,22 @@ def main(argv: list[str] | None = None) -> int:
     observe_parser.add_argument("--hook-type", default="observation")
     observe_parser.add_argument("--metadata-json", default="")
     observe_parser.set_defaults(func=_cmd_observe)
+
+    import_parser = subparsers.add_parser("import-transcripts", help="Import Cursor agent transcripts")
+    import_parser.add_argument("dir", help="Path to agent-transcripts directory")
+    import_parser.add_argument("--project", default="mmem")
+    import_parser.set_defaults(func=_cmd_import_transcripts)
+
+    sessions_parser = subparsers.add_parser("sessions", help="List stored sessions")
+    sessions_parser.add_argument("--project", default="")
+    sessions_parser.set_defaults(func=_cmd_sessions)
+
+    recall_parser = subparsers.add_parser("recall", help="Search stored traces")
+    recall_parser.add_argument("query")
+    recall_parser.add_argument("--project", default="")
+    recall_parser.add_argument("--limit", type=int, default=5)
+    recall_parser.add_argument("--format", choices=["full", "compact", "narrative"], default="compact")
+    recall_parser.set_defaults(func=_cmd_recall)
 
     args = parser.parse_args(argv)
     return args.func(args)
