@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -10,7 +11,7 @@ from mmem.embed import get_embedder
 from mmem.hierarchy import EpisodeNode, Hierarchy, TurnNode, WindowNode, build_hierarchy
 from mmem.index.dense_store import DenseIndexMeta, DenseStore
 from mmem.index.entity_vectors import EntityVectorMeta, EntityVectorStore
-from mmem.models import TraceUnit
+from mmem.models import TraceUnit, unit_order_key
 from mmem.store import TraceStore
 from mmem.substrate import GraphStore, GraphStats
 
@@ -70,6 +71,13 @@ class ProjectIndexer:
         # hierarchy.json is re-read on every recall (dual-view + structured
         # paths); cache per (project, mtime) since it only changes on rebuild.
         self._hierarchy_cache: dict[tuple[str, int], Hierarchy] = {}
+
+    @staticmethod
+    def _stage(name: str, t0: float) -> float:
+        """Log a named stage's duration (ms) and return the new clock."""
+        elapsed = (time.perf_counter() - t0) * 1000
+        logger.info("index.update: %-28s %8.1f ms", name, elapsed)
+        return time.perf_counter()
 
     def _hierarchy_path(self, project: str) -> Path:
         path = self.root / "projects" / safe_component(project)
@@ -146,10 +154,46 @@ class ProjectIndexer:
         Falls back to a full rebuild when no dense index exists yet or the
         existing backend differs (split-brain guard).
         """
+        t0 = time.perf_counter()
+        t_start = t0
         units = self.store.load_units(project=project)
-        graph_stats = self.graph_store.build_from_units(project, units)
+        t0 = self._stage("load_units", t0)
+
+        known_contexts = self.graph_store.context_ids(project)
+        existing_units = {unit.id for unit in units}
+        safe_incremental = bool(known_contexts)
+        if safe_incremental:
+            # Incremental NER is safe only when new units are appended at the
+            # end of their session (observe path). Detect mid-session inserts:
+            # any new unit that sorts before an already-indexed unit of the
+            # same session would need adjacency rewiring -> full rebuild.
+            new_unit_ids = existing_units - known_contexts
+            for unit in units:
+                if unit.id not in new_unit_ids:
+                    continue
+                session_units = [u for u in units if u.session_id == unit.session_id]
+                max_known_key = max(
+                    (unit_order_key(u) for u in session_units if u.id in known_contexts),
+                    default=None,
+                )
+                if max_known_key is not None and unit_order_key(unit) < max_known_key:
+                    logger.info(
+                        "index.update: mid-session insert for %r -> full graph rebuild",
+                        unit.id,
+                    )
+                    safe_incremental = False
+                    break
+
+        if safe_incremental:
+            graph_stats = self.graph_store.append_units(project, units, known_contexts)
+            t0 = self._stage("graph append (NER new only)", t0)
+        else:
+            graph_stats = self.graph_store.build_from_units(project, units)
+            t0 = self._stage("graph (NER + adjacency)", t0)
         hierarchy = build_hierarchy(units)
+        t0 = self._stage("build_hierarchy", t0)
         snapshot = self.graph_store.load_snapshot(project)
+        t0 = self._stage("load_snapshot", t0)
 
         existing_dense = self.dense_store.load_meta(project)
         embedder_name = get_embedder().name
@@ -168,18 +212,33 @@ class ProjectIndexer:
             )
         elif existing_dense is None or not self.dense_store.has_index(project):
             dense_meta = self.dense_store.build(project, units)
+            t0 = self._stage("dense build (full)", t0)
             entity_meta = self.entity_vectors.build(project, snapshot.entities)
+            t0 = self._stage("entity build (full)", t0)
         else:
             dense_meta = self.dense_store.update(project, units)
+            t0 = self._stage("dense update (new only)", t0)
             entity_meta = self.entity_vectors.update(project, snapshot.entities)
+            t0 = self._stage("entity update (new only)", t0)
             if dense_meta is None or entity_meta is None:
                 # update() bailed (backend mismatch / no index) — full rebuild.
+                logger.info("index.update: falling back to full rebuild")
                 dense_meta = self.dense_store.build(project, units)
+                t0 = self._stage("dense build (full fallback)", t0)
                 entity_meta = self.entity_vectors.build(project, snapshot.entities)
+                t0 = self._stage("entity build (full fallback)", t0)
 
         self._hierarchy_path(project).write_text(
             json.dumps(hierarchy.to_dict(), ensure_ascii=False, indent=2),
             encoding="utf-8",
+        )
+        self._stage("write hierarchy.json", t0)
+        logger.info(
+            "index.update: done in %.1f ms (units=%d dense=%s entity=%s)",
+            (time.perf_counter() - t_start) * 1000,
+            len(units),
+            dense_meta.backend if dense_meta else "none",
+            entity_meta.vectors if entity_meta else 0,
         )
         return IndexStats(
             project=project,

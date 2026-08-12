@@ -131,6 +131,90 @@ class GraphStore:
             adjacency_edges=adjacency_edges,
         )
 
+    def context_ids(self, project: str) -> set[str]:
+        """Context (unit) ids already present in the graph.
+
+        A unit is indexed when it appears in either table: units without any
+        extracted entity still get an adjacency edge (except the first unit of
+        each session), so entity_context_edges alone would under-count them
+        and make incremental NER fall back to a full rebuild every time.
+        """
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT context_id FROM entity_context_edges WHERE project = ?
+                UNION
+                SELECT DISTINCT from_context_id FROM context_adjacency WHERE project = ?
+                UNION
+                SELECT DISTINCT to_context_id FROM context_adjacency WHERE project = ?
+                """,
+                (project, project, project),
+            ).fetchall()
+        return {row[0] for row in rows}
+
+    def append_units(
+        self,
+        project: str,
+        units: list[TraceUnit],
+        known_context_ids: set[str],
+    ) -> GraphStats:
+        """Incrementally add only the new units' NER + edges to the graph.
+
+        Same per-unit logic as build_from_units() but WITHOUT clearing the
+        graph: NER per unit is corpus-independent (extract_entities is
+        deterministic per text; weights are count/total within the unit;
+        entity ids are name-derived), so the entities / entity_context_edges
+        produced here are identical to a full rebuild.
+
+        SAFE ONLY when new units are appended at the end of their session
+        (the observe path). Mid-session insertion would need to rewire the
+        old adjacency edge — update() falls back to a full build for that.
+        """
+        ordered = sorted(units, key=unit_order_key)
+        new_ids = {unit.id for unit in ordered if unit.id not in known_context_ids}
+        entity_edges = 0
+        adjacency_edges = 0
+        with self._connect() as conn:
+            for index, unit in enumerate(ordered):
+                if unit.id not in new_ids:
+                    continue
+                entities = extract_entities(unit.content)
+                counts: dict[str, int] = {}
+                for entity in entities:
+                    normalized = normalize_entity(entity)
+                    counts[normalized] = counts.get(normalized, 0) + 1
+                total = sum(counts.values()) or 1
+                for normalized, count in counts.items():
+                    entity_id = f"ent:{normalized}"
+                    conn.execute(
+                        "INSERT OR IGNORE INTO entities (id, project, name, normalized) VALUES (?, ?, ?, ?)",
+                        (entity_id, project, normalized, normalized),
+                    )
+                    weight = count / total
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO entity_context_edges
+                        (project, entity_id, context_id, weight)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (project, entity_id, unit.id, weight),
+                    )
+                    entity_edges += 1
+                if index > 0:
+                    prev = ordered[index - 1]
+                    if prev.session_id == unit.session_id:
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO context_adjacency
+                            (project, from_context_id, to_context_id)
+                            VALUES (?, ?, ?)
+                            """,
+                            (project, prev.id, unit.id),
+                        )
+                        adjacency_edges += 1
+            conn.commit()
+        return self.stats(project)
+
     def stats(self, project: str) -> GraphStats:
         with self._connect() as conn:
             entities = conn.execute(

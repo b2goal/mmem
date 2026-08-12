@@ -71,7 +71,15 @@ class MemoryService:
                 # otherwise invalidate each other's dense seed).
                 # update() is incremental (embeds only new units/entities) —
                 # full rebuild() is reserved for `mmem index rebuild`.
+                import time as _time
+
+                _t0 = _time.perf_counter()
                 self.indexer.update(unit.project, keep_dense_backend=True)
+                logger.info(
+                    "observe_trace: index update for %r took %.1f ms",
+                    unit.project,
+                    (_time.perf_counter() - _t0) * 1000,
+                )
             except Exception as exc:  # index maintenance must never lose a trace
                 logger.warning("index rebuild after observe failed for %r: %s", unit.project, exc)
         return unit.id
