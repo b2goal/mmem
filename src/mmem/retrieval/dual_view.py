@@ -138,7 +138,8 @@ class DualViewRetriever:
             return []
 
         profile = build_query_profile(query)
-        route, rho = route_query(profile)
+        route, _ = route_query(profile)
+        rho = self.rho
         snapshot = self.graph_store.load_snapshot(project)
 
         bm25_hits = self.bm25.recall(query, project=project, limit=max(limit * 2, 10))
@@ -225,7 +226,8 @@ class DualViewRetriever:
         project: str,
     ) -> DualViewExplanation:
         profile = build_query_profile(query)
-        route, rho = route_query(profile)
+        route, _ = route_query(profile)
+        rho = self.rho
         hierarchy = self.indexer.load_hierarchy(project)
         _, unit_map, unit_text, unit_timestamp = self._load_context(project)
         snapshot = self.graph_store.load_snapshot(project)
