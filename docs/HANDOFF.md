@@ -83,7 +83,7 @@ Both queries **hit with plain BM25 top-5**, so this is a fusion-weight/calibrati
 2. ~~Index lifecycle: auto-maintain on observe + freshness~~ **done** (`27896ab`); incremental index still open (see §3.2.1).
 3. ~~Composition root + MCP injection~~ **done** (`27896ab`).
 4. ~~Test hardening + CI~~ **done** (`17e7f4d`).
-5. **Paper alignment (if that is the goal):** enable dense seed by default (`MMEM_DENSE_SEED` semantics for `auto`) + BGE-M3; implement Eq. 8–9 (dense entity alignment + sentence propagation); real `Filter`/`Rank` calibration; document or drop the 3rd fusion term. **Decision needed** — ask the user whether mmem is meant to mirror the paper (then do this) or to stay a pragmatic BM25+graph store (then tune eval quality directly).
+5. **Paper alignment — DECIDED: full alignment is the goal (user, session 2).** Next session starts here: enable dense seed by default (`MMEM_DENSE_SEED` semantics for `auto`) + BGE-M3 default model; implement Eq. 8–9 (dense entity alignment + sentence propagation); real `Filter`/`Rank` calibration; document or drop the 3rd fusion term; re-tune and re-baseline (current baseline: recall 83.3 / mrr 0.833, hash backend + dense seed 1).
 6. Phase 5 (Cursor hooks) and Phase 6 (polish: governance/export tools, `.env.example`, README migration guide) from `docs/PLAN.md`.
 
 ## 8. Repo hygiene notes
