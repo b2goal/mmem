@@ -107,6 +107,12 @@ def memory_smart_search(
     )
 
 
+@server.tool()
+def zeromem_explain(query: str = "", project: str = "") -> str:
+    """Debug graph/hierarchy index stats and routing state for a query."""
+    return _service.explain(query=query, project=project)
+
+
 def main() -> None:
     logger.info("Starting mmem MCP server (stdio) with tools: %s", ", ".join(TOOL_NAMES))
     server.run(transport="stdio")

@@ -5,6 +5,7 @@ from typing import Literal
 
 from mmem.config import project_slug
 from mmem.formatting import format_recall_hits, format_sessions, trim_to_token_budget
+from mmem.index import ProjectIndexer
 from mmem.ingest import observe
 from mmem.retrieval import Bm25Retriever, RecallHit
 from mmem.store import TraceStore
@@ -16,6 +17,7 @@ TOOL_NAMES = sorted(
         "memory_save",
         "memory_sessions",
         "memory_smart_search",
+        "zeromem_explain",
     ]
 )
 
@@ -24,6 +26,7 @@ class MemoryService:
     def __init__(self, store: TraceStore | None = None) -> None:
         self.store = store or TraceStore()
         self.retriever = Bm25Retriever(self.store)
+        self.indexer = ProjectIndexer(store=self.store)
 
     def observe_trace(
         self,
@@ -109,3 +112,13 @@ class MemoryService:
                     hits.append(RecallHit(unit=unit, score=0.0))
         text = format_recall_hits(hits, format=format)
         return trim_to_token_budget(text, token_budget or None)
+
+    def rebuild_index(self, project: str = "") -> str:
+        project_name = project_slug(project or None)
+        stats = self.indexer.rebuild(project_name)
+        return json.dumps(stats.to_dict(), ensure_ascii=False, indent=2)
+
+    def explain(self, query: str = "", project: str = "") -> str:
+        project_name = project_slug(project or None)
+        payload = self.indexer.explain(project_name, query=query)
+        return json.dumps(payload, ensure_ascii=False, indent=2)

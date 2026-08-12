@@ -42,7 +42,7 @@ def test_bm25_recall_returns_matching_unit(store: TraceStore) -> None:
 def test_mcp_tool_registry_is_deterministic() -> None:
     assert TOOL_NAMES == sorted(TOOL_NAMES)
     assert "memory_recall" in TOOL_NAMES
-    assert "memory_observe" in TOOL_NAMES
+    assert "zeromem_explain" in TOOL_NAMES
 
 
 def test_memory_service_round_trip(store: TraceStore) -> None:

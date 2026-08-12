@@ -75,6 +75,18 @@ def _cmd_recall(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_index_rebuild(args: argparse.Namespace) -> int:
+    service = MemoryService()
+    _print(service.rebuild_index(project=args.project or ""))
+    return 0
+
+
+def _cmd_explain(args: argparse.Namespace) -> int:
+    service = MemoryService()
+    _print(service.explain(query=args.query or "", project=args.project or ""))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="mmem")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -103,6 +115,17 @@ def main(argv: list[str] | None = None) -> int:
     recall_parser.add_argument("--limit", type=int, default=5)
     recall_parser.add_argument("--format", choices=["full", "compact", "narrative"], default="compact")
     recall_parser.set_defaults(func=_cmd_recall)
+
+    index_parser = subparsers.add_parser("index", help="Index operations")
+    index_sub = index_parser.add_subparsers(dest="index_command", required=True)
+    rebuild_parser = index_sub.add_parser("rebuild", help="Rebuild graph and hierarchy")
+    rebuild_parser.add_argument("--project", default="")
+    rebuild_parser.set_defaults(func=_cmd_index_rebuild)
+
+    explain_parser = subparsers.add_parser("explain", help="Show index stats")
+    explain_parser.add_argument("query", nargs="?", default="")
+    explain_parser.add_argument("--project", default="")
+    explain_parser.set_defaults(func=_cmd_explain)
 
     args = parser.parse_args(argv)
     return args.func(args)
