@@ -21,6 +21,24 @@ def safe_component(value: str, *, fallback: str = "default") -> str:
     return cleaned
 
 
+def _ensure_hf_cache_on_project_disk() -> None:
+    """Redirect HuggingFace caches to the project disk.
+
+    The system drive (C:) ran 100% full — partly from an old HF cache — and a
+    full system drive destabilizes any process (OpenVINO compile temp files,
+    OS pagefile growth, allocator behavior). All mmem processes (CLI, MCP,
+    tests) must resolve HF models from the project-local `.cache` on the same
+    disk as the workspace, unless the user explicitly overrides HF_HOME /
+    HF_HUB_CACHE.
+    """
+    base = Path.cwd()
+    os.environ.setdefault("HF_HOME", str(base / ".cache" / "hf"))
+    os.environ.setdefault("HF_HUB_CACHE", str(base / ".cache" / "hub"))
+
+
+_ensure_hf_cache_on_project_disk()
+
+
 def data_dir() -> Path:
     raw = os.environ.get("MMEM_DATA_DIR", ".mmem-data")
     path = Path(raw).expanduser()
