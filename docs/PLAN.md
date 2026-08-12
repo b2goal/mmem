@@ -2,7 +2,7 @@
 
 Zero-Mem MCP server for Cursor. Replaces agentmemory. Python monolith, MCP stdio, paper-faithful retrieval, zero LLM in memory ops.
 
-**Status:** Phases 0–4 complete (core → MCP+BM25 → substrate graph/hierarchy → dual-view retrieval → dense embedding). Phase 5 (Cursor hooks) and Phase 6 (polish/CI) not done. Review bugs 1–4 fixed; index auto-maintenance, composition root, and CI wired — see `docs/HANDOFF.md`.  
+**Status:** Phases 0–4 done (core → MCP+BM25 → substrate graph/hierarchy → dual-view retrieval → dense embedding). Review bugs 1–4 fixed; index auto-maintenance, composition root, and CI wired (see `docs/HANDOFF.md`). Phase 5 (hooks) is next — it is the enabler for the **dogfooding loop**. Paper alignment (Phase 7) is the confirmed goal.
 **Last updated:** 2026-08-12 (session 2)
 
 ---
@@ -14,9 +14,12 @@ Zero-Mem MCP server for Cursor. Replaces agentmemory. Python monolith, MCP stdio
 | vs agentmemory | Full replacement; keep tool names (`memory_recall`, `memory_save`, …) |
 | Stack | Python monolith (`mmem` package) |
 | Transport | MCP stdio (Phase 1); no HTTP |
-| Hooks | Phase 2 via `mmem` CLI subprocess |
-| Retrieval | Paper-faithful: graph + hierarchy + PageRank + routing + calibration |
-| Embedding | Configurable; default `bge-small` on CPU; `BGE-M3` + OpenVINO optional |
+| Hooks | `mmem` CLI subprocess bridge (Phase 5) |
+| Retrieval goal | **Full paper alignment** (user decision, session 2): implement Eq. 8–9 + Eq. 15, BGE-M3 dense, spaCy NER; 3rd-fusion-term/floor/tiebreak extensions explicitly documented or dropped |
+| Embedding | Default → `BAAI/bge-m3` (multilingual, 1024-dim, paper model); `intfloat/multilingual-e5-small` as the light alternative; OpenVINO INT8 on Intel laptop; `MMEM_EMBED_MODEL` override stays |
+| Dense in retrieval | **On by default** — fix the `auto`-backend contradiction (`dense_seed_in_retrieval()` must not return `False` when a real embedder resolves) |
+| Dogfooding | **mmem self-hosts in its own dev environment**: hooks auto-ingest this repo's dev sessions; eval runs on the real corpus; failed real queries become eval canaries that drive upgrades |
+| Eval | Relevance-based judgment (not substring keyword match); cross-lingual cases included; baseline regenerated on the dogfood corpus |
 | Memory ops | Zero LLM tokens; MCP returns evidence only |
 | Cursor target | See `.cursor/skills/mmem-cursor-target/SKILL.md` |
 | Git discipline | Commit per logical unit — `commit-on-change` skill |
@@ -27,22 +30,22 @@ Zero-Mem MCP server for Cursor. Replaces agentmemory. Python monolith, MCP stdio
 
 ```
 ┌─────────────────────────────────────────────────────────┐
-│ Cursor Agent                                            │
+│ Cursor Agent (incl. mmem's own dev sessions — dogfood)  │
 │  ├─ MCP tools/call (stdio)                              │
-│  └─ Hooks Phase 2 → mmem CLI                            │
+│  └─ Hooks Phase 5 → mmem CLI (auto-ingest)              │
 └────────────┬────────────────────────────────────────────┘
              │
 ┌────────────▼────────────────────────────────────────────┐
 │ mmem (Python)                                           │
 │  ├─ mmem.mcp          MCP stdio server + tool handlers  │
-│  ├─ mmem.cli          observe / session commands        │
+│  ├─ mmem.cli          observe / import / eval commands  │
 │  ├─ ingest/           trace units, sessions, turns      │
-│  ├─ store/            SQLite + JSONL provenance          │
-│  ├─ substrate/        entity-context graph (spaCy)    │
+│  ├─ store/            SQLite + JSONL provenance         │
+│  ├─ substrate/        entity-context graph (spaCy)      │
 │  ├─ hierarchy/        turn → window → episode → local   │
-│  ├─ retrieval/        dual-view, PageRank, fusion        │
-│  ├─ calibration/      deterministic filter + rank       │
-│  └─ embed/            BM25 + dense (OpenVINO optional)  │
+│  ├─ retrieval/        dual-view, PageRank, fusion       │
+│  ├─ calibration/      Filter + Rank (Eq. 15)            │
+│  └─ embed/            BGE-M3 dense + BM25 hybrid        │
 └────────────┬────────────────────────────────────────────┘
              │
 ┌────────────▼────────────────────────────────────────────┐
@@ -50,8 +53,9 @@ Zero-Mem MCP server for Cursor. Replaces agentmemory. Python monolith, MCP stdio
 │  projects/{project_id}/                                 │
 │    traces/{session_id}.jsonl                            │
 │    graph.db                                             │
-│    index/          BM25 + embedding cache               │
 │    hierarchy.json                                       │
+│    dense_vectors.*                                      │
+│  dev/eval-runs/   ← run history + baselines             │
 └─────────────────────────────────────────────────────────┘
 ```
 
@@ -61,333 +65,160 @@ Zero-Mem MCP server for Cursor. Replaces agentmemory. Python monolith, MCP stdio
 
 | Phase | Goal | Est. |
 |-------|------|------|
-| **0** | Scaffold + contracts | 2–3 days |
-| **1** | MCP + ingest + basic recall | 1 week |
-| **2** | Paper substrate (graph + hierarchy) | 1 week |
-| **3** | Paper retrieval (dual-view + calibration) | 1 week |
-| **4** | OpenVINO + embedding pipeline | 3–4 days |
-| **5** | Cursor hooks (CLI bridge) | 3–4 days |
-| **6** | Polish, eval, docs | 3–5 days |
-
-**Total:** ~4–6 weeks part-time
+| **0–4** | Core → MCP+BM25 → substrate graph/hierarchy → dual-view retrieval → dense embedding | ✅ done (41 tests; eval deterministic) |
+| **5** | Cursor hooks — auto-ingest + dogfooding enabler | 3–4 days |
+| **6** | Polish — governance/export/audit tools, `.env.example`, README migration, eval methodology | 3–5 days |
+| **7** | Paper alignment — Eq. 8–9, Eq. 15, BGE-M3, spaCy NER, extension decision | 1–2 weeks |
+| **8** | Dogfooding feedback loop — continuous, runs across 5–7 | ongoing |
 
 ---
 
-## Phase 0 — Scaffold & contracts
+## Phase 0–4 — Done (history)
 
-**Goal:** Runnable empty MCP server; CI-ready layout.
-
-### Tasks
-
-- [ ] `pyproject.toml` — deps: `mcp`, `fastapi` (optional later), `spacy`, `rank-bm25`, `sentence-transformers`, `networkx`, `sqlite-utils`
-- [ ] Package layout:
-
-```
-src/mmem/
-  __init__.py
-  mcp.py              # MCP entry: python -m mmem.mcp
-  cli.py              # mmem observe | session start|end
-  config.py           # MMEM_DATA_DIR, embed model, OpenVINO flag
-  ingest/
-  store/
-  substrate/
-  hierarchy/
-  retrieval/
-  calibration/
-  embed/
-tests/
-  contract/
-    test_mcp_tools.py
-.cursor/mcp.json
-.gitignore            # .mmem-data/, models cache, .venv
-```
-
-- [ ] `.cursor/mcp.json` — Cursor MCP config template
-- [ ] Contract test skeleton: `tools/list` shape, `tools/call` content envelope
-- [ ] README minimal: install, run MCP, env vars
-
-### Done when
-
-- `python -m mmem.mcp` starts without error
-- `tools/list` returns empty or stub tools
-- One contract test passes
-
-### Commit units
-
-1. `chore: scaffold pyproject and package layout`
-2. `feat(mcp): stub stdio server with tools/list`
-3. `chore: add mcp.json and gitignore`
+Shipped: MCP stdio server (`create_server(service)` factory), CLI (`observe/import-transcripts/sessions/recall/index/explain/eval`), trace store (SQLite `mmem.db` + JSONL, per-session `seq` ordinals, path-traversal hardening), entity-context graph + hierarchy (`hierarchy.json`), dual-view retrieval (BM25 + PageRank + hierarchy + dense seed), embedding backends (hash / sentence-transformers / OpenVINO), eval tooling (`benchmark.py` + `run_log.py` + baseline checks), CI (pytest 3.11/3.13 + eval-regression job).
 
 ---
 
-## Phase 1 — Ingest + MCP tools + basic recall
+## Phase 5 — Cursor hooks (auto-ingest; dogfooding enabler)
 
-**Goal:** Cursor can call tools; traces persist; BM25 recall works.
+**Goal:** every dev session (starting with mmem's own repo) auto-populates traces with zero manual `memory_observe`.
 
-### 1.1 Store layer
+### 5.1 CLI session commands
 
-- [ ] `TraceUnit` model: `id`, `session_id`, `project`, `timestamp`, `hook_type`, `content`, `metadata`, `source_type` (`observation` | `curated`)
-- [ ] JSONL append per session: `traces/{session_id}.jsonl`
-- [ ] SQLite index: sessions, observation counts, project scope
-- [ ] `SessionManager`: start / end / list
+- [ ] `mmem session start --id <id> --project <slug>` — register session, set ordinal
+- [ ] `mmem session end --id <id>` — close session (`ended_at`)
+- [ ] Fast path: append JSONL only (< 100 ms); index maintenance stays on `observe()` (`MMEM_AUTO_INDEX`)
 
-### 1.2 Ingest
+### 5.2 Hook scripts + wiring
 
-- [ ] `observe(payload)` — validate, append JSONL, enqueue index job
-- [ ] Turn boundary: group by `user_prompt` + following tool calls (metadata flag)
-
-### 1.3 MCP tools (Phase 1 subset)
-
-| Tool | Implementation |
-|------|----------------|
-| `memory_observe` | → `observe()` |
-| `memory_save` | → `observe()` with `source_type=curated`, higher weight |
-| `memory_sessions` | → `SessionManager.list()` |
-| `memory_recall` | → BM25 only over trace text (no graph yet) |
-
-### 1.4 MCP contract compliance
-
-- [ ] Deterministic tool order in `tools/list`
-- [ ] All errors → `isError: true` + text content
-- [ ] Log to stderr only
-- [ ] Contract tests for each tool
+- [ ] `.cursor/scripts/mmem-session-start.mjs`, `mmem-prompt-submit.mjs`, `mmem-post-tool-use.mjs`, `mmem-post-tool-failure.mjs`, `mmem-session-end.mjs`
+- [ ] `.cursor/hooks.json` — wire events per `hooks-contract.md`
+- [ ] **Dogfood wiring:** activate hooks + MCP config in this repo so mmem's own development is ingested
+- [ ] Cloud-agent fallback: derive `session_id` from hook payload when `sessionStart` unavailable
 
 ### Done when
 
-- Register mmem in Cursor → tools appear
-- `memory_observe` + `memory_recall` round-trip in Cursor chat
-- Contract tests green
+- mmem's own dev sessions appear in `mmem sessions` without manual observe
+- `memory_recall` finds tool outputs from earlier mmem dev sessions
 
 ### Commit units
 
-1. `feat(store): trace JSONL + SQLite session index`
-2. `feat(ingest): observe pipeline`
-3. `feat(mcp): memory_observe, memory_save, memory_sessions`
-4. `feat(retrieval): BM25 memory_recall`
-5. `test(contract): MCP tool schemas and responses`
-
----
-
-## Phase 2 — Paper substrate (graph + hierarchy)
-
-**Goal:** Non-generative structures over traces per Zero-Mem paper §3.1.
-
-### 2.1 Entity–context graph
-
-- [ ] spaCy NER on each trace unit → entity nodes + context nodes
-- [ ] Edges: entity–context co-occurrence (weighted), context adjacency
-- [ ] Store in SQLite / networkx export
-- [ ] Lazy (re)build on observe or batch indexer
-
-### 2.2 Temporal hierarchy
-
-- [ ] `U_turn` — atomic units from ingest
-- [ ] `U_window` — fixed or semantic window (N turns)
-- [ ] `U_episode` — session boundary or time gap > 30min
-- [ ] `U_local` — neighbor spans around candidate turns
-- [ ] `hierarchy.json` per project
-
-### 2.3 Index signals
-
-- [ ] BM25 index over all hierarchy levels
-- [ ] Dense embedding index (stub → Phase 4)
-
-### Done when
-
-- Graph + hierarchy built from sample traces
-- Unit tests: NER entities, episode boundaries, provenance preserved
-
-### Commit units
-
-1. `feat(substrate): entity-context graph from spaCy NER`
-2. `feat(hierarchy): turn/window/episode/local units`
-3. `feat(index): BM25 over hierarchy levels`
-
----
-
-## Phase 3 — Paper retrieval + calibration
-
-**Goal:** Dual-view retrieval, fusion, closure, calibration — paper §3.2–3.4.
-
-### 3.1 Query profile (heuristic, no LLM)
-
-- [ ] `φ(q)`: subject, keywords, answer-type, temporal cues, boundary
-- [ ] Extract from query text + regex (dates, numbers, quoted strings)
-
-### 3.2 Routing
-
-- [ ] `Route(q)` → relational vs local
-- [ ] Weight ρ (default 0.6) for primary view
-
-### 3.3 Graph view
-
-- [ ] Entity match from query → dense similarity
-- [ ] Activation propagation (eq. 9)
-- [ ] Personalized PageRank (γ=0.6)
-- [ ] Lexical refinement for names/dates
-
-### 3.4 Hierarchy view
-
-- [ ] Coarse-to-fine: episode → window → turn → local
-- [ ] Structural compatibility signals (subject, temporal, boundary, type)
-
-### 3.5 Fusion + closure + calibration
-
-- [ ] Score normalization + fuse (eq. 12–13)
-- [ ] Evidence closure: graph neighbors + local spans
-- [ ] Deterministic filter + rank → `R(q)`
-- [ ] `token_budget` trim on output
-
-### 3.6 MCP tools (full)
-
-- [ ] `memory_recall` → full pipeline
-- [ ] `memory_smart_search` → + `expandIds`, graph expansion
-- [ ] `zeromem_explain` → routing mode, scores, paths
-
-### Done when
-
-- Recall quality visibly better than BM25-only on hand-crafted multi-hop examples
-- `zeromem_explain` shows dual-view scores
-
-### Commit units
-
-1. `feat(retrieval): query profile and routing`
-2. `feat(retrieval): graph PageRank view`
-3. `feat(retrieval): hierarchical coarse-to-fine view`
-4. `feat(retrieval): fusion, closure, calibration`
-5. `feat(mcp): memory_smart_search and zeromem_explain`
-
----
-
-## Phase 4 — Embedding + OpenVINO
-
-**Goal:** Dense retrieval + Intel laptop optimization.
-
-### 4.1 Embedding backend
-
-- [ ] `embed/` module with pluggable backend
-- [ ] Default: `sentence-transformers` + `BAAI/bge-small-en-v1.5`
-- [ ] Optional: `BAAI/bge-m3` via env `MMEM_EMBED_MODEL`
-
-### 4.2 OpenVINO path
-
-- [ ] `MMEM_USE_OPENVINO=1` → export/compile INT8 model
-- [ ] Fallback to PyTorch if OpenVINO unavailable
-- [ ] Lazy load on first recall (not at `tools/list`)
-
-### 4.3 Index integration
-
-- [ ] Dense vectors in `index/` (numpy or sqlite-vec)
-- [ ] Graph + hierarchy views use dense seeds
-
-### Done when
-
-- Recall works on CPU laptop without GPU
-- OpenVINO path tested on Windows Intel if available
-
-### Commit units
-
-1. `feat(embed): sentence-transformers backend with lazy load`
-2. `feat(embed): OpenVINO optional backend`
-3. `feat(index): dense vector store integration`
-
----
-
-## Phase 5 — Cursor hooks (CLI bridge)
-
-**Goal:** Auto-ingest without HTTP; hooks → `mmem` CLI → same store.
-
-### 5.1 CLI commands
-
-```bash
-mmem session start --id <id> --project <slug>
-mmem session end --id <id>
-mmem observe --stdin          # JSON trace from stdin
-```
-
-- [ ] Fast path: append JSONL only (< 100ms)
-- [ ] Background indexer (optional thread/subprocess)
-
-### 5.2 Hook scripts
-
-- [ ] `.cursor/scripts/mmem-session-start.mjs`
-- [ ] `.cursor/scripts/mmem-prompt-submit.mjs`
-- [ ] `.cursor/scripts/mmem-post-tool-use.mjs`
-- [ ] `.cursor/scripts/mmem-post-tool-failure.mjs`
-- [ ] `.cursor/scripts/mmem-session-end.mjs`
-- [ ] `.cursor/hooks.json` — wire events per hooks-contract.md
-
-### 5.3 Cloud agent fallback
-
-- [ ] Derive `session_id` from hook payload when `sessionStart` unavailable
-- [ ] `postToolUse` + `beforeSubmitPrompt` sufficient for ingest
-
-### Done when
-
-- Agent session auto-populates traces
-- `memory_recall` finds tool outputs from same session without manual `memory_observe`
-
-### Commit units
-
-1. `feat(cli): session and observe commands`
+1. `feat(cli): session start/end commands`
 2. `feat(hooks): Cursor hook scripts and hooks.json`
-3. `test(hooks): stdin JSON mapping contract`
+3. `chore(dogfood): enable hooks + MCP for this repo`
+4. `test(hooks): stdin JSON mapping contract`
 
 ---
 
-## Phase 6 — Polish & validation
+## Phase 6 — Polish & eval methodology
 
-### Tasks
+### 6.1 Tool parity (agentmemory replacement)
 
-- [ ] `memory_governance_delete`, `memory_export`, `memory_audit` (parity with agentmemory)
-- [ ] `.env.example` — all `MMEM_*` env vars
-- [ ] Install script / `pip install -e .`
-- [ ] Hand eval script (LoCoMo-style Q&A over fixture traces)
-- [ ] Performance: recall latency target < 500ms on laptop (BM25+dense, top-5)
-- [ ] README: replace agentmemory setup guide
+- [ ] `memory_governance_delete`, `memory_export`, `memory_audit`
+- [ ] `.env.example` — document every `MMEM_*` var (add `MMEM_AUTO_INDEX`, `MMEM_EMBED_MODEL`, …)
+- [ ] README: uninstall/replace agentmemory migration guide
+
+### 6.2 Eval methodology (fix design flaw #9)
+
+- [ ] Replace substring-keyword "hit" with relevance judgment (judge top-k: relevant/not; or golden-unit lists per query)
+- [ ] Add cross-lingual eval cases (English query → Vietnamese evidence, e.g. the `brainstorm architecture decisions` canary)
+- [ ] Eval runs against the **dogfood corpus** (real dev traces), not only the hand-made fixture
+- [ ] Track per-query history so canaries don't silently regress
 
 ### Done when
 
-- Can uninstall agentmemory from Cursor MCP config and use mmem only
-- Documented migration path from agentmemory projects
+- `mmem eval` numbers are meaningful on real data and every failed real query has a canary entry
+- agentmemory can be uninstalled from `.cursor/mcp.json` and mmem used alone
 
 ---
 
-## Dependencies (initial)
+## Phase 7 — Paper alignment (arXiv 2607.29377)
 
-```toml
-[project]
-name = "mmem"
-requires-python = ">=3.11"
-dependencies = [
-  "mcp>=1.9",
-  "spacy>=3.7",
-  "rank-bm25>=0.2",
-  "networkx>=3.2",
-  "sqlite-utils>=3.36",
-  "sentence-transformers>=3.0",
-  "numpy>=1.26",
-]
+**Goal:** implement the paper's dense/calibration machinery that mmem currently diverges from; keep what aligns (Eq. 4 graph weights, Eq. 10 PageRank, hierarchy, γ=ρ=0.6, fusion Eq. 12–13).
 
-[project.optional-dependencies]
-openvino = ["openvino>=2024.3", "optimum-intel>=1.20"]
-dev = ["pytest>=8.0", "pytest-asyncio>=0.24"]
+### 7.1 Dense channel on by default
+
+- [ ] Fix `dense_seed_in_retrieval()` for `auto`: return `True` when a real embedder resolves (design flaw #6)
+- [ ] Default model → `BAAI/bge-m3`; `intfloat/multilingual-e5-small` documented as light alternative; keep `MMEM_EMBED_MODEL` override
+- [ ] OpenVINO INT8 export path for the chosen model on Intel laptop
+- [ ] **Canary gate:** `brainstorm architecture decisions one by one` (Vietnamese ground truth) flips miss → hit
+
+### 7.2 Eq. 8 — dense entity alignment
+
+- [ ] Replace lexical `_entity_matches` (`graph_view.py`) with dense cosine similarity between query entity mentions and graph entity representations
+- [ ] Keep lexical fallback when dense is unavailable (hash backend)
+
+### 7.3 Eq. 9 — sentence-level propagation
+
+- [ ] Sentence-level scoring `sim(q, z)` for each sentence `z` in candidate contexts
+- [ ] Build the PageRank reset from entity-context weights × sentence similarity (replace the direct entity-context reset)
+
+### 7.4 Eq. 15 — Filter + Rank calibration
+
+- [ ] Two-stage: `Filter` (structural/score gate) then `Rank` (deterministic re-rank by combined evidence)
+- [ ] Preserve provenance + zero-LLM constraint
+- [ ] Re-tune magic numbers (γ, ρ, weights, floors) behind a config layer (design flaw #7)
+
+### 7.5 NER
+
+- [ ] Enable the spaCy path (`extract_entities(use_spacy=True)`) with regex fallback, or explicitly document regex-only as a deliberate trade-off
+- [ ] Measure NER quality on the dogfood corpus
+
+### 7.6 Extension decision (paper vs pragmatic)
+
+- [ ] Decide for each of: 3rd fusion term (`combined_seed`), `apply_bm25_floor`, `apply_lexical_tiebreak` — keep (configurable + documented as delta) or drop (paper-exact)
+- [ ] Default lean: keep behind config knobs, evaluate on canaries, drop only if paper-exactness is required
+
+### Done when
+
+- Eq. 8–9 + Eq. 15 implemented and unit-tested
+- Both known eval misses (BM25 memory recall; brainstorm) resolved or explicitly justified
+- Baseline regenerated; recall/mrr on the dogfood corpus ≥ current, no canary regressions
+
+### Commit units
+
+1. `feat(embed): multilingual default model + dense seed on for auto`
+2. `feat(retrieval): dense entity alignment (Eq. 8)`
+3. `feat(retrieval): sentence-level propagation (Eq. 9)`
+4. `feat(calibration): Filter + Rank (Eq. 15)`
+5. `refactor(config): expose retrieval weights`
+6. `feat(eval): relevance judgment + cross-lingual cases`
+
+---
+
+## Phase 8 — Dogfooding feedback loop (continuous)
+
+**Goal:** mmem's own development is the test bed — real usage evaluates it and drives upgrades.
+
+### The loop (repeat per dev cycle)
+
+```
+dev session (hooks auto-ingest)
+        │
+        ▼
+eval on dogfood corpus (recall@5 / mrr / latency, per-query history)
+        │
+        ▼
+missed/weak real query ──► add as eval canary (with golden unit)
+        │
+        ▼
+fix/upgrade (paper alignment or tuning) ──► verify canary flips
+        │
+        ▼
+regenerate baseline on the grown corpus
 ```
 
-Post-install: `python -m spacy download en_core_web_sm`
+### Tasks
 
----
+- [ ] Periodic (weekly or per-milestone): `mmem eval` over the dogfood corpus; record run history
+- [ ] Canary registry: failed real queries committed to the eval fixture with golden units
+- [ ] Baseline regeneration cadence documented (hash backend + dense seed for determinism; latency advisory)
+- [ ] Cross-session metrics trend (does the store get better as the corpus grows?)
 
-## Risk register
+### Done when
 
-| Risk | Mitigation |
-|------|------------|
-| MCP Python SDK vs spec `2026-07-28` gap | Contract tests; pin SDK; validate envelope |
-| spaCy on Windows install | Document `pip install` + model download |
-| OpenVINO model export friction | Default PyTorch path always works |
-| Hook timeout (10s) | CLI append-only; index async |
-| Paper code not public | Implement from paper equations; ablation fixtures |
-| Large `tool_output` in hooks | Truncate 8k like agentmemory |
+- The loop is documented and followed for one full dev cycle
+- Every retrieval change is gated by the canary set
 
 ---
 
@@ -395,16 +226,14 @@ Post-install: `python -m spacy download en_core_web_sm`
 
 | Milestone | Phase | Verification |
 |-----------|-------|--------------|
-| M0: MCP boots | 0 | `tools/list` in Cursor |
-| M1: Manual memory works | 1 | observe + recall in chat |
-| M2: Structures built | 2 | graph + hierarchy unit tests |
-| M3: Paper retrieval | 3 | explain tool shows dual-view |
-| M4: Laptop perf | 4 | recall < 500ms top-5 |
-| M5: Auto ingest | 5 | hooks populate traces |
-| M6: agentmemory replaced | 6 | full tool parity + README |
+| M0–M4 | 0–4 | ✅ done |
+| M5: Auto ingest | 5 | hooks populate traces from mmem's own dev sessions |
+| M6: agentmemory replaced | 6 | tool parity + README migration guide |
+| M7: Paper-aligned retrieval | 7 | Eq. 8–9/15 implemented; canary queries flip; dogfood eval ≥ current |
+| M8: Dogfood loop live | 8 | weekly eval cadence; canaries tracked; baseline regenerated on real corpus |
 
 ---
 
 ## Next action
 
-Continue from `docs/HANDOFF.md` §7. Remaining: Phase 5 (Cursor hooks), Phase 6 polish, and the conditional paper-alignment work (item 5 in the handoff: enable dense seed by default + BGE-M3, implement Eq. 8–9, real Filter/Rank calibration).
+Start **Phase 5** — implement `mmem session start/end`, hook scripts + `.cursor/hooks.json`, and wire dogfooding into this repo so the first real dev traces land in `.mmem-data` and the Phase 8 loop can begin. Paper alignment (Phase 7) follows once the store is self-feeding.

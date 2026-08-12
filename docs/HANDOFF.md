@@ -72,10 +72,10 @@ Verdict: **faithful skeleton, weak in the dense/sentence machinery.** Unchanged 
 
 Eval `--check-baseline` passes, but two of 12 fixture queries miss:
 
-- `BM25 memory recall implementation` — keyword `memory_recall`-bearing units rank 4–6 in BM25; dual-view lexical fusion (3rd fusion term, ρ=0.55/0.72) pushes them below top-5.
-- `brainstorm architecture decisions one by one` — the `brainstorm` unit is a long planning doc; hierarchy/graph fusion does not surface it in top-5.
+- `BM25 memory recall implementation` (keywords: `Bm25Retriever`, `rank_bm25`, `memory_recall`) — the ground-truth units are tool-JSON records containing those identifiers; plain BM25 puts them at ranks 4–5 (a knife-edge hit), but the dual-view fusion (graph view dominant at 0.6 for the relational route + min-max normalization + the 3rd fusion term) pushes the best one to final rank 7.
+- `brainstorm architecture decisions one by one` (keywords: `AskQuestion`, `quyết định`, `kiến trúc` — **Vietnamese**) — the ground truth is Vietnamese while the query is English; the ASCII-only tokenizer shreds Vietnamese words (`quyết định` → `['quy','t','nh']`), so **plain BM25 misses too** (bm25=0 for all 17 ground-truth units). Only the dense channel can bridge this, and it is off by default for the `auto` backend.
 
-Both queries **hit with plain BM25 top-5**, so this is a fusion-weight/calibration quality issue (design flaws 7/9), not a bug in the fixes. Fixing it means touching the fusion weights or the eval "hit" definition — treat as part of §7.5 if paper alignment is the goal, or a separate tuning task.
+Root causes: fusion-weight/calibration quality (design flaws 7/9) for query 1; **cross-lingual gap** for query 2 (fix = multilingual dense, BGE-M3, on by default). Both are targets of the paper-alignment phase (`docs/PLAN.md` Phase 7), with canary gates.
 
 ## 7. Suggested next steps (priority order)
 
@@ -83,11 +83,11 @@ Both queries **hit with plain BM25 top-5**, so this is a fusion-weight/calibrati
 2. ~~Index lifecycle: auto-maintain on observe + freshness~~ **done** (`27896ab`); incremental index still open (see §3.2.1).
 3. ~~Composition root + MCP injection~~ **done** (`27896ab`).
 4. ~~Test hardening + CI~~ **done** (`17e7f4d`).
-5. **Paper alignment — DECIDED: full alignment is the goal (user, session 2).** Next session starts here: enable dense seed by default (`MMEM_DENSE_SEED` semantics for `auto`) + BGE-M3 default model; implement Eq. 8–9 (dense entity alignment + sentence propagation); real `Filter`/`Rank` calibration; document or drop the 3rd fusion term; re-tune and re-baseline (current baseline: recall 83.3 / mrr 0.833, hash backend + dense seed 1).
-6. Phase 5 (Cursor hooks) and Phase 6 (polish: governance/export tools, `.env.example`, README migration guide) from `docs/PLAN.md`.
+5. **Plan revised (session 2):** `docs/PLAN.md` now plans Phases 5–8 — Cursor hooks (auto-ingest), polish + eval methodology (relevance-based, cross-lingual), **paper alignment** (Eq. 8–9, Eq. 15, BGE-M3 default + dense seed on for `auto`, spaCy NER, extension decision; canary gates: the two misses above), and a **dogfooding feedback loop** (mmem self-hosts in its own dev: hooks ingest dev sessions → eval on the real corpus → failed real queries become canaries → upgrades → re-baseline).
+6. **Next session starts with Phase 5** (hooks + dogfood wiring in this repo), then Phase 7 paper alignment. Current baseline reference: recall 83.3 / mrr 0.833 (hash backend + dense seed 1).
 
 ## 8. Repo hygiene notes
 
 - `.reasonix/desktop-topic-*.json` are untracked harness state — still not gitignored.
-- `docs/PLAN.md` status updated to match reality.
+- `docs/PLAN.md` restructured (session 2): Phases 0–4 done; Phases 5–8 planned — hooks, polish + eval methodology, paper alignment, dogfooding loop.
 - CI present (`.github/workflows/ci.yml`); no lint config yet (`.ruff_cache` ignored but ruff not configured).
