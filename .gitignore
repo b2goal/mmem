@@ -10,6 +10,7 @@ build/
 .ruff_cache/
 
 .mmem-data/
+.temp/
 *.db
 .env
 .env.local
