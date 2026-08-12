@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "project": "mmem",
+  "limit": 5,
+  "fixture": "tests/fixtures/eval_queries_tiny.json",
+  "primary_phase": "phase3_dual_view",
+  "metrics": {
+    "phase3_dual_view": {
+      "recall_at_k": 100.0,
+      "mrr": 1.0
+    }
+  },
+  "per_query": [
+    {
+      "query": "PageRank graph routing",
+      "phase3_hit": true,
+      "phase3_rank": 1
+    },
+    {
+      "query": "OpenVINO Intel embedding",
+      "phase3_hit": true,
+      "phase3_rank": 1
+    }
+  ]
+}

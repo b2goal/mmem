@@ -1,0 +1,7 @@
+{"type": "event", "role": "user", "message": {"content": [{"type": "text", "text": "<user_query>how does PageRank graph routing work?</user_query>"}]}}
+{"type": "event", "role": "assistant", "message": {"content": [{"type": "text", "text": "Zero-Mem runs personalized PageRank over the entity-context graph in auth.py."}]}}
+{"type": "event", "role": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"path": "src/mmem/retrieval/graph_view.py"}}]}}
+{"type": "event", "role": "user", "message": {"content": [{"type": "text", "text": "<user_query>what about embeddings on this laptop?</user_query>"}]}}
+{"type": "event", "role": "assistant", "message": {"content": [{"type": "text", "text": "Use OpenVINO for embeddings on the Intel laptop to avoid heavy GPU deps."}]}}
+{"type": "event", "role": "user", "message": {"content": [{"type": "text", "text": "<user_query>unrelated topic that should not rank</user_query>"}]}}
+{"type": "event", "role": "assistant", "message": {"content": [{"type": "text", "text": "The README was reformatted with no functional changes."}]}}

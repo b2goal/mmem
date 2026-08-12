@@ -86,6 +86,22 @@ def test_dual_view_uses_dense_index(tmp_path, monkeypatch) -> None:
 
 
 def test_create_embedder_defaults_to_hash_without_ml_deps(monkeypatch) -> None:
+    # The suite pins MMEM_EMBED_BACKEND=hash via conftest, but this test checks
+    # the fallback: with "auto" and no sentence-transformers available, the
+    # factory must return the hash backend. Simulate the missing dependency
+    # instead of relying on the host environment.
+    import builtins
+
     monkeypatch.setenv("MMEM_EMBED_BACKEND", "auto")
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "mmem.embed.sentence_transformers_backend":
+            raise ImportError("sentence-transformers not installed")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    from mmem.embed.factory import create_embedder
+
     embedder = create_embedder()
     assert embedder.name == "hash"
