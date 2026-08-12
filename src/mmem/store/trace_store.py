@@ -51,15 +51,12 @@ class TraceStore:
 
     def ensure_session(self, session_id: str, project: str) -> None:
         with sqlite3.connect(self._db_path) as conn:
-            row = conn.execute(
-                "SELECT 1 FROM sessions WHERE session_id = ? AND project = ?",
-                (session_id, project),
-            ).fetchone()
-            if row:
-                return
+            # INSERT OR IGNORE: two concurrent first-appends to the same session
+            # would otherwise both try to INSERT and one crashes with a PK
+            # conflict (UNIQUE constraint on session_id+project).
             conn.execute(
                 """
-                INSERT INTO sessions (session_id, project, started_at, observation_count)
+                INSERT OR IGNORE INTO sessions (session_id, project, started_at, observation_count)
                 VALUES (?, ?, ?, 0)
                 """,
                 (session_id, project, utc_now_iso()),
@@ -68,16 +65,22 @@ class TraceStore:
 
     def append(self, unit: TraceUnit) -> TraceUnit:
         self.ensure_session(unit.session_id, unit.project)
-        with sqlite3.connect(self._db_path) as conn:
+        trace_path = self._trace_path(unit.project, unit.session_id)
+        # One connection + BEGIN IMMEDIATE serializes concurrent appends across
+        # processes: SELECT-seq, JSONL append and count UPDATE all happen under
+        # the SQLite write lock, so no two observes can read the same count
+        # (previously: 2 processes could both SELECT count N -> duplicate seq,
+        # and the JSONL write raced the count UPDATE).
+        conn = sqlite3.connect(self._db_path, timeout=30.0)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT observation_count FROM sessions WHERE session_id = ? AND project = ?",
                 (unit.session_id, unit.project),
             ).fetchone()
             unit.seq = int(row[0]) if row is not None else 0
-        trace_path = self._trace_path(unit.project, unit.session_id)
-        with trace_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(unit.to_dict(), ensure_ascii=False) + "\n")
-        with sqlite3.connect(self._db_path) as conn:
+            with trace_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(unit.to_dict(), ensure_ascii=False) + "\n")
             conn.execute(
                 """
                 UPDATE sessions
@@ -87,6 +90,8 @@ class TraceStore:
                 (unit.session_id, unit.project),
             )
             conn.commit()
+        finally:
+            conn.close()
         return unit
 
     def list_sessions(self, project: str | None = None) -> list[SessionInfo]:
