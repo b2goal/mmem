@@ -20,6 +20,8 @@ TOOL_NAMES = sorted(
         "memory_save",
         "memory_sessions",
         "memory_smart_search",
+        "memory_invalidate",
+        "memory_reactivate",
         "zeromem_explain",
     ]
 )
@@ -93,6 +95,7 @@ class MemoryService:
         memory_type: str = "fact",
         concepts: str = "",
         files: str = "",
+        supersedes: str = "",
     ) -> str:
         metadata = {
             "memory_type": memory_type,
@@ -100,13 +103,80 @@ class MemoryService:
             "files": [part.strip() for part in files.split(",") if part.strip()],
             "weight": 2.0,
         }
-        return self.observe_trace(
+        project_name = project_slug(project or None)
+        unit_id = self.observe_trace(
             content=content,
             session_id=session_id,
-            project=project_slug(project or None),
+            project=project_name,
             hook_type="memory_save",
             source_type="curated",
             metadata=metadata,
+        )
+        # Phase 5B: this save replaces an older unit — mark it superseded so
+        # recall resolves chains to the newest live fact.
+        supersedes = (supersedes or "").strip()
+        if supersedes:
+            self.store.set_status(
+                supersedes,
+                project_name,
+                "superseded",
+                superseded_by=unit_id,
+                reason=f"superseded by newer save {unit_id}",
+                invalidated_by=session_id,
+            )
+        return unit_id
+
+    def _unit_project(self, observation_id: str) -> str | None:
+        """Locate the project of an observation id (rare, agent-driven op)."""
+        for unit in self.store.load_units():
+            if unit.id == observation_id:
+                return unit.project
+        return None
+
+    def invalidate(
+        self,
+        *,
+        observation_id: str,
+        reason: str,
+        superseded_by: str = "",
+        session_id: str = "manual",
+    ) -> None:
+        """Phase 5B: mark a unit invalid (garbage) or superseded (replaced).
+
+        reason is required (audit); superseded_by points at the live
+        replacement so recall can resolve the chain when a query only matches
+        the old unit. Soft flag — reactivate() restores.
+        """
+        if not (reason or "").strip():
+            raise ValueError("reason is required to invalidate a unit")
+        project = self._unit_project(observation_id)
+        if project is None:
+            raise ValueError(f"unknown observation_id: {observation_id}")
+        status = "superseded" if (superseded_by or "").strip() else "invalid"
+        self.store.set_status(
+            observation_id,
+            project,
+            status,
+            superseded_by=(superseded_by or "").strip() or None,
+            reason=reason,
+            invalidated_by=session_id,
+        )
+
+    def reactivate(
+        self,
+        *,
+        observation_id: str,
+        session_id: str = "manual",
+        reason: str = "reactivated by agent",
+    ) -> None:
+        """Phase 5B: restore an invalidated/superseded unit to active."""
+        project = self._unit_project(observation_id)
+        if project is None:
+            raise ValueError(f"unknown observation_id: {observation_id}")
+        self.store.reactivate(
+            observation_id,
+            reason=reason,
+            invalidated_by=session_id,
         )
 
     def list_sessions(self, project: str = "") -> str:
@@ -121,9 +191,14 @@ class MemoryService:
         project: str = "",
         token_budget: int = 0,
         format: Literal["full", "compact", "narrative"] = "full",
+        include_invalid: bool = False,
+        include_meta: bool = False,
     ) -> str:
         project_name = project_slug(project or None) if project else None
-        hits = self.retriever.recall(query, project=project_name, limit=limit)
+        hits = self.retriever.recall(
+            query, project=project_name, limit=limit,
+            include_invalid=include_invalid, include_meta=include_meta,
+        )
         text = format_recall_hits(hits, format=format)
         return trim_to_token_budget(text, token_budget or None)
 
@@ -136,25 +211,49 @@ class MemoryService:
         expand_ids: str = "",
         token_budget: int = 0,
         format: Literal["full", "compact", "narrative"] = "full",
+        include_invalid: bool = False,
+        include_meta: bool = False,
     ) -> str:
         project_name = project_slug(project or None) if project else None
-        hits = self.retriever.recall(query, project=project_name, limit=limit)
+        hits = self.retriever.recall(
+            query, project=project_name, limit=limit,
+            include_invalid=include_invalid, include_meta=include_meta,
+        )
         if expand_ids.strip() and project_name:
             wanted = {part.strip() for part in expand_ids.split(",") if part.strip()}
             existing = {hit.unit.id for hit in hits}
-            for unit in self.store.load_units(project=project_name):
-                if unit.id in wanted and unit.id not in existing:
-                    hits.append(RecallHit(unit=unit, score=0.0))
+            units = self.store.load_units(project=project_name)
+            unit_map = {unit.id: unit for unit in units}
+            for unit in units:
+                if unit.id not in wanted or unit.id in existing:
+                    continue
+                # Phase 5B: explicit ids still honour the status layer —
+                # invalid → clear error; superseded → resolve chain live
+                # (error when the chain dead-ends at a cycle/invalid).
+                if unit.status == "invalid" and not include_invalid:
+                    raise ValueError(
+                        f"observation {unit.id} is invalid; pass include_invalid=1 to inspect it"
+                    )
+                if unit.status == "superseded" and not include_invalid:
+                    resolved = self.retriever._resolve_superseded(unit.id, unit_map)
+                    if resolved is not None:
+                        hits.append(RecallHit(unit=resolved, score=0.0, supersedes=unit.id))
+                        existing.add(resolved.id)
+                        continue
+                    raise ValueError(
+                        f"observation {unit.id} is superseded but has no live "
+                        "replacement (cycle or invalid successor); "
+                        "pass include_invalid=1 to inspect it"
+                    )
+                hits.append(RecallHit(unit=unit, score=0.0))
+                existing.add(unit.id)
             for neighbor_id in self.retriever.expand_neighbors(
                 project_name,
                 list(wanted),
                 limit=limit,
             ):
                 if neighbor_id not in existing:
-                    unit = next(
-                        (item for item in self.store.load_units(project=project_name) if item.id == neighbor_id),
-                        None,
-                    )
+                    unit = unit_map.get(neighbor_id)
                     if unit is not None:
                         hits.append(RecallHit(unit=unit, score=0.0))
                         existing.add(neighbor_id)
@@ -171,4 +270,10 @@ class MemoryService:
         payload = self.indexer.explain(project_name, query=query)
         if query and isinstance(self.retriever, DualViewRetriever):
             payload["dual_view"] = self.retriever.explain(query, project=project_name).to_dict()
+        # Phase 5B: expose curation status so agents can judge index hygiene.
+        counts = self.store.status_counts(project_name)
+        payload["status"] = counts
+        units = len(self.store.load_units(project=project_name))
+        inactive = counts["superseded"] + counts["invalid"]
+        payload["invalid_ratio"] = round(inactive / units, 4) if units else 0.0
         return json.dumps(payload, ensure_ascii=False, indent=2)
