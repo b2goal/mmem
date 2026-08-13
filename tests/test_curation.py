@@ -191,6 +191,44 @@ def test_supersedes_reason_fallback_auto(service: MemoryService) -> None:
     assert reason == f"superseded by newer save {b}"
 
 
+def test_narrative_format_includes_observation_id(store: TraceStore) -> None:
+    u = observe(store, content="narrative probe unit", session_id="s1", project="demo")
+    from mmem.formatting import format_recall_hits
+    from mmem.retrieval import RecallHit
+
+    text = format_recall_hits([RecallHit(unit=u, score=1.0)], format="narrative")
+    assert f"observation_id: {u.id}" in text  # agents can curate without re-recall
+
+
+def test_superseded_dominance_resolves_with_marker(service: MemoryService,
+                                                   retriever: DualViewRetriever) -> None:
+    # Query lexically matches the SUPERSEDED unit strongly and only a weak
+    # active one -> chain resolves to the replacement with marker + reason.
+    a = service.observe_trace(content="the old api endpoint is /v1/login",
+                              session_id="s1", project="demo")
+    b = service.save_memory(content="authentication now uses OAuth2 tokens",
+                            session_id="s1", project="demo", supersedes=a,
+                            supersedes_reason="v1 deprecated, OAuth2 adopted")
+    service.observe_trace(content="api reference card", session_id="s1", project="demo")
+    hits = retriever.recall("old api endpoint login", project="demo")
+    assert len(hits) == 1 and hits[0].unit.id == b and hits[0].supersedes == a
+    assert hits[0].supersedes_reason == "v1 deprecated, OAuth2 adopted"
+
+
+def test_superseded_dominance_not_enough_keeps_normal_ranking(service: MemoryService,
+                                                              retriever: DualViewRetriever) -> None:
+    # Query matches an ACTIVE unit better than the superseded one -> normal
+    # ranking (no marker), superseded stays hidden.
+    a = service.observe_trace(content="the old api endpoint is /v1/login",
+                              session_id="s1", project="demo")
+    service.save_memory(content="authentication now uses OAuth2 tokens",
+                        session_id="s1", project="demo", supersedes=a)
+    d = service.observe_trace(content="api reference card", session_id="s1", project="demo")
+    hits = retriever.recall("api reference", project="demo")
+    assert any(h.unit.id == d for h in hits)
+    assert all(h.supersedes is None for h in hits)
+
+
 def test_smart_search_expand_ids_honours_status(service: MemoryService) -> None:
     a = observe(service.store, content="status of service alpha", session_id="s1", project="demo").id
     b = service.save_memory(content="status of service alpha v2", session_id="s1",
