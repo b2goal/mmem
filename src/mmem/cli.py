@@ -109,7 +109,9 @@ def _cmd_sessions(args: argparse.Namespace) -> int:
 def _cmd_recall(args: argparse.Namespace) -> int:
     if _daemon_mode(args):
         _print(daemon_client.recall(args.query, limit=args.limit, project=args.project or "",
-                                   format=args.format)["result"])
+                                    format=args.format,
+                                    include_invalid=args.include_invalid,
+                                    include_meta=args.include_meta)["result"])
         return 0
     service = MemoryService()
     _print(
@@ -118,8 +120,47 @@ def _cmd_recall(args: argparse.Namespace) -> int:
             limit=args.limit,
             project=args.project or "",
             format=args.format,
+            include_invalid=args.include_invalid,
+            include_meta=args.include_meta,
         )
     )
+    return 0
+
+
+def _cmd_invalidate(args: argparse.Namespace) -> int:
+    if not args.reason:
+        _print("error: --reason is required (audit trail)")
+        return 1
+    if _daemon_mode(args):
+        resp = daemon_client.invalidate(
+            observation_id=args.observation_id, reason=args.reason,
+            superseded_by=args.superseded_by or "", session_id=args.session_id,
+        )
+    else:
+        service = MemoryService()
+        service.invalidate(
+            observation_id=args.observation_id, reason=args.reason,
+            superseded_by=args.superseded_by or "", session_id=args.session_id,
+        )
+        resp = {"ok": True}
+    _print(json.dumps(resp))
+    return 0
+
+
+def _cmd_reactivate(args: argparse.Namespace) -> int:
+    if _daemon_mode(args):
+        resp = daemon_client.reactivate(
+            observation_id=args.observation_id, session_id=args.session_id,
+            reason=args.reason or "reactivated by agent",
+        )
+    else:
+        service = MemoryService()
+        service.reactivate(
+            observation_id=args.observation_id, session_id=args.session_id,
+            reason=args.reason or "reactivated by agent",
+        )
+        resp = {"ok": True}
+    _print(json.dumps(resp))
     return 0
 
 
@@ -252,8 +293,30 @@ def main(argv: list[str] | None = None) -> int:
     recall_parser.add_argument("--project", default="")
     recall_parser.add_argument("--limit", type=int, default=5)
     recall_parser.add_argument("--format", choices=["full", "compact", "narrative"], default="compact")
+    recall_parser.add_argument("--include-invalid", action="store_true",
+                               help="Also return invalidated/superseded units (debug/audit)")
+    recall_parser.add_argument("--include-meta", action="store_true",
+                               help="Also return memory-tool call envelopes (debug)")
     recall_parser.add_argument("--in-process", action="store_true", help="Bypass the daemon")
     recall_parser.set_defaults(func=_cmd_recall)
+
+    invalidate_parser = subparsers.add_parser(
+        "invalidate", help="Mark a unit invalid (garbage) or superseded (replaced) — Phase 5B")
+    invalidate_parser.add_argument("observation_id")
+    invalidate_parser.add_argument("--reason", required=True, help="Audit reason (required)")
+    invalidate_parser.add_argument("--superseded-by", default="",
+                                   help="observation_id of the live replacement")
+    invalidate_parser.add_argument("--session-id", default="manual")
+    invalidate_parser.add_argument("--in-process", action="store_true", help="Bypass the daemon")
+    invalidate_parser.set_defaults(func=_cmd_invalidate)
+
+    reactivate_parser = subparsers.add_parser(
+        "reactivate", help="Restore an invalidated/superseded unit to active — Phase 5B")
+    reactivate_parser.add_argument("observation_id")
+    reactivate_parser.add_argument("--reason", default="", help="Optional reactivation note")
+    reactivate_parser.add_argument("--session-id", default="manual")
+    reactivate_parser.add_argument("--in-process", action="store_true", help="Bypass the daemon")
+    reactivate_parser.set_defaults(func=_cmd_reactivate)
 
     index_parser = subparsers.add_parser("index", help="Index operations")
     index_sub = index_parser.add_subparsers(dest="index_command", required=True)

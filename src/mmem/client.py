@@ -196,27 +196,51 @@ def observe(*, content: str, session_id: str, project: str,
 
 
 def save(*, content: str, session_id: str = "manual", project: str = "",
-         memory_type: str = "fact", concepts: str = "", files: str = "") -> dict:
+         memory_type: str = "fact", concepts: str = "", files: str = "",
+         supersedes: str = "") -> dict:
     return request("POST", "/save", {
         "content": content, "session_id": session_id, "project": project,
         "memory_type": memory_type, "concepts": concepts, "files": files,
+        "supersedes": supersedes,
+    })
+
+
+def invalidate(*, observation_id: str, reason: str, superseded_by: str = "",
+               session_id: str = "manual") -> dict:
+    return request("POST", "/invalidate", {
+        "observation_id": observation_id, "reason": reason,
+        "superseded_by": superseded_by, "session_id": session_id,
+    })
+
+
+def reactivate(*, observation_id: str, session_id: str = "manual",
+               reason: str = "reactivated by agent") -> dict:
+    return request("POST", "/reactivate", {
+        "observation_id": observation_id, "session_id": session_id,
+        "reason": reason,
     })
 
 
 def recall(query: str, *, limit: int = 10, project: str = "",
-           token_budget: int = 0, format: str = "full") -> dict:
+           token_budget: int = 0, format: str = "full",
+           include_invalid: bool = False, include_meta: bool = False) -> dict:
     return request("GET", "/recall", {"query": query, "limit": limit,
                                       "project": project,
                                       "token_budget": token_budget,
-                                      "format": format})
+                                      "format": format,
+                                      "include_invalid": include_invalid,
+                                      "include_meta": include_meta})
 
 
 def smart_search(query: str, *, limit: int = 10, project: str = "",
                  expand_ids: str = "", token_budget: int = 0,
-                 format: str = "full") -> dict:
+                 format: str = "full", include_invalid: bool = False,
+                 include_meta: bool = False) -> dict:
     return request("GET", "/smart_search", {"query": query, "limit": limit,
                                             "project": project, "expand_ids": expand_ids,
-                                            "token_budget": token_budget, "format": format})
+                                            "token_budget": token_budget, "format": format,
+                                            "include_invalid": include_invalid,
+                                            "include_meta": include_meta})
 
 
 def sessions(project: str = "") -> dict:

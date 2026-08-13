@@ -26,24 +26,42 @@ class DaemonService:
         return resp["observation_id"]
 
     def save_memory(self, *, content, session_id="manual", project="",
-                    memory_type="fact", concepts="", files="") -> str:
+                    memory_type="fact", concepts="", files="", supersedes="") -> str:
         resp = daemon_client.save(content=content, session_id=session_id, project=project,
-                                  memory_type=memory_type, concepts=concepts, files=files)
+                                  memory_type=memory_type, concepts=concepts, files=files,
+                                  supersedes=supersedes)
         return resp["observation_id"]
+
+    def invalidate(self, *, observation_id, reason, superseded_by="",
+                   session_id="manual") -> str:
+        resp = daemon_client.invalidate(observation_id=observation_id, reason=reason,
+                                        superseded_by=superseded_by, session_id=session_id)
+        return json.dumps(resp)
+
+    def reactivate(self, *, observation_id, session_id="manual",
+                   reason="reactivated by agent") -> str:
+        resp = daemon_client.reactivate(observation_id=observation_id, session_id=session_id,
+                                        reason=reason)
+        return json.dumps(resp)
 
     def list_sessions(self, project: str = "") -> str:
         return daemon_client.sessions(project=project)["result"]
 
     def recall(self, query: str, *, limit: int = 10, project: str = "",
-               token_budget: int = 0, format: str = "full") -> str:
+               token_budget: int = 0, format: str = "full",
+               include_invalid: bool = False, include_meta: bool = False) -> str:
         return daemon_client.recall(query, limit=limit, project=project,
-                                    token_budget=token_budget, format=format)["result"]
+                                    token_budget=token_budget, format=format,
+                                    include_invalid=include_invalid,
+                                    include_meta=include_meta)["result"]
 
     def smart_search(self, query: str, *, limit: int = 10, project: str = "",
-                     expand_ids: str = "", token_budget: int = 0, format: str = "full") -> str:
+                     expand_ids: str = "", token_budget: int = 0, format: str = "full",
+                     include_invalid: bool = False, include_meta: bool = False) -> str:
         return daemon_client.smart_search(query, limit=limit, project=project,
                                           expand_ids=expand_ids, token_budget=token_budget,
-                                          format=format)["result"]
+                                          format=format, include_invalid=include_invalid,
+                                          include_meta=include_meta)["result"]
 
     def explain(self, query: str = "", project: str = "") -> str:
         return daemon_client.explain(query=query, project=project)["result"]
@@ -88,8 +106,14 @@ def create_server(service=None) -> MCPServer:
         type: str = "fact",
         concepts: str = "",
         files: str = "",
+        supersedes: str = "",
     ) -> str:
-        """Save a curated fact or decision with higher retrieval weight."""
+        """Save a curated fact or decision with higher retrieval weight.
+
+        Pass `supersedes=<observation_id>` when this save replaces an older
+        unit — the old unit becomes superseded and recall resolves chains to
+        the newest live fact.
+        """
         observation_id = service.save_memory(
             content=content,
             session_id=session_id,
@@ -97,8 +121,45 @@ def create_server(service=None) -> MCPServer:
             memory_type=type,
             concepts=concepts,
             files=files,
+            supersedes=supersedes,
         )
         return json.dumps({"observation_id": observation_id})
+
+    @server.tool(name="memory_invalidate")
+    def memory_invalidate(
+        observation_id: str,
+        reason: str,
+        superseded_by: str = "",
+        session_id: str = "manual",
+    ) -> str:
+        """Mark a unit as garbage (invalid) or replaced (superseded).
+
+        `reason` is required (audit trail). Pass `superseded_by=<id>` when a
+        newer unit already replaces this one; recall then resolves the chain
+        to the live unit (with a marker) instead of returning empty. Soft
+        flag — `memory_reactivate` restores it.
+        """
+        result = service.invalidate(
+            observation_id=observation_id,
+            reason=reason,
+            superseded_by=superseded_by,
+            session_id=session_id,
+        )
+        return json.dumps({"ok": True, "observation_id": observation_id})
+
+    @server.tool(name="memory_reactivate")
+    def memory_reactivate(
+        observation_id: str,
+        session_id: str = "manual",
+        reason: str = "reactivated by agent",
+    ) -> str:
+        """Restore an invalidated/superseded unit to active."""
+        service.reactivate(
+            observation_id=observation_id,
+            session_id=session_id,
+            reason=reason,
+        )
+        return json.dumps({"ok": True, "observation_id": observation_id})
 
     @server.tool(name="memory_sessions")
     def memory_sessions(project: str = "") -> str:
@@ -112,14 +173,23 @@ def create_server(service=None) -> MCPServer:
         project: str = "",
         token_budget: int = 0,
         format: Literal["full", "compact", "narrative"] = "full",
+        include_invalid: bool = False,
+        include_meta: bool = False,
     ) -> str:
-        """Search interaction traces for evidence relevant to a query."""
+        """Search interaction traces for evidence relevant to a query.
+
+        Inactive (invalidated/superseded) units are hidden by default; set
+        `include_invalid=True` for debug/audit. Set `include_meta=True` to also
+        see the memory-tool call envelopes that are normally filtered.
+        """
         return service.recall(
             query,
             limit=limit,
             project=project,
             token_budget=token_budget,
             format=format,
+            include_invalid=include_invalid,
+            include_meta=include_meta,
         )
 
     @server.tool(name="memory_smart_search")
@@ -130,8 +200,15 @@ def create_server(service=None) -> MCPServer:
         expand_ids: str = "",
         token_budget: int = 0,
         format: Literal["full", "compact", "narrative"] = "full",
+        include_invalid: bool = False,
+        include_meta: bool = False,
     ) -> str:
-        """Hybrid search with optional expansion of specific observation IDs."""
+        """Hybrid search with optional expansion of specific observation IDs.
+
+        Same status/meta filtering as memory_recall; `expand_ids` pointing at
+        an invalid unit raises a clear error, a superseded one resolves to its
+        live replacement.
+        """
         return service.smart_search(
             query,
             limit=limit,
@@ -139,6 +216,8 @@ def create_server(service=None) -> MCPServer:
             expand_ids=expand_ids,
             token_budget=token_budget,
             format=format,
+            include_invalid=include_invalid,
+            include_meta=include_meta,
         )
 
     @server.tool(name="zeromem_explain")

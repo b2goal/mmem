@@ -129,6 +129,29 @@ class Daemon:
         self.last_activity = time.monotonic()
         return unit_id
 
+    def invalidate(self, *, observation_id: str, reason: str,
+                   superseded_by: str = "", session_id: str = "manual") -> None:
+        """Phase 5B: mark a unit invalid/superseded (sidecar status)."""
+        with self.lock_append:
+            self.service.invalidate(
+                observation_id=observation_id,
+                reason=reason,
+                superseded_by=superseded_by,
+                session_id=session_id,
+            )
+        self.last_activity = time.monotonic()
+
+    def reactivate(self, *, observation_id: str, session_id: str = "manual",
+                   reason: str = "reactivated by agent") -> None:
+        """Phase 5B: restore a unit to active."""
+        with self.lock_append:
+            self.service.reactivate(
+                observation_id=observation_id,
+                session_id=session_id,
+                reason=reason,
+            )
+        self.last_activity = time.monotonic()
+
     def _enqueue(self, project: str) -> None:
         if self.queue.qsize() >= self.queue.maxsize:
             logger.warning("index queue full (%s) — trace appended, index lagging", self.queue.maxsize)
@@ -172,10 +195,18 @@ class Daemon:
             self.pending_units += 1
 
     def reconcile_startup(self) -> None:
-        """Count-based reconcile: enqueue projects whose traces outnumber their dense vectors."""
+        """Count-based reconcile: enqueue projects whose ACTIVE traces outnumber
+        their ACTIVE dense vectors.
+
+        Phase 5B: expected count = active units (sidecar status), and the dense
+        count is reduced by the inactive ids it still holds (v1 keeps inactive
+        vectors until a rebuild, so a naive stored-vs-indexed compare would
+        either re-embed invalidated units or miss newly added active ones).
+        """
         projects_dir = self.service.store.root / "projects"
         if not projects_dir.exists():
             return
+        store = self.service.store
         for pdir in sorted(projects_dir.iterdir()):
             if not pdir.is_dir():
                 continue
@@ -186,15 +217,21 @@ class Daemon:
             traces_dir = pdir / "traces"
             stored = sum(1 for f in traces_dir.glob("*.jsonl") if f.is_file()
                          for _ in open(f, encoding="utf-8", errors="replace")) if traces_dir.exists() else 0
+            inactive = store.inactive_ids(project)
+            stored_active = max(0, stored - len(inactive))
             ids_path = pdir / "dense_unit_ids.json"
-            indexed = 0
+            dense_ids: set[str] = set()
             if ids_path.exists():
                 try:
-                    indexed = len(json.loads(ids_path.read_text(encoding="utf-8")))
+                    dense_ids = set(json.loads(ids_path.read_text(encoding="utf-8")))
                 except Exception:
-                    indexed = 0
-            if stored > indexed:
-                logger.info("reconcile: %s stored=%s indexed=%s → enqueue", project, stored, indexed)
+                    dense_ids = set()
+            active_in_dense = len(dense_ids) - len(inactive & dense_ids)
+            if stored_active > active_in_dense:
+                logger.info(
+                    "reconcile: %s stored_active=%s active_in_dense=%s (inactive=%s) → enqueue",
+                    project, stored_active, active_in_dense, len(inactive),
+                )
                 self._enqueue(project)
 
     # ---------------- stats ----------------
@@ -202,6 +239,8 @@ class Daemon:
         projects_dir = self.service.store.root / "projects"
         units = 0
         projects = {}
+        store = self.service.store
+        total_status = {"active": 0, "superseded": 0, "invalid": 0}
         if projects_dir.exists():
             for pdir in projects_dir.iterdir():
                 if not pdir.is_dir():
@@ -210,17 +249,24 @@ class Daemon:
                 n = sum(1 for f in (pdir / "traces").glob("*.jsonl") if f.is_file()
                         for _ in open(f, encoding="utf-8", errors="replace")) if (pdir / "traces").exists() else 0
                 units += n
+                counts = store.status_counts(project)
+                for key in total_status:
+                    total_status[key] += counts[key]
                 projects[project] = {
                     "units": n,
                     "dense_indexed": _len_ids(pdir / "dense_unit_ids.json"),
                     "dense_backend": _read_meta(pdir / "dense_meta.json"),
+                    "status": counts,
                 }
+        inactive_total = total_status["superseded"] + total_status["invalid"]
         return {
             "service": SERVICE,
             "version": _version(),
             "status": "running",
             "projects": projects,
             "total_units": units,
+            "status_counts": total_status,
+            "invalid_ratio": round(inactive_total / units, 4) if units else 0.0,
             "queue_depth": self.queue.qsize(),
             "pending_units": self.pending_units,
             "last_index_run": self.last_index_run,
@@ -352,7 +398,9 @@ def make_handler(daemon: Daemon):
                             body.get("query", ""), limit=int(body.get("limit", 10)),
                             project=body.get("project", ""),
                             token_budget=int(body.get("token_budget", 0)),
-                            format=body.get("format", "full"))
+                            format=body.get("format", "full"),
+                            include_invalid=bool(body.get("include_invalid")),
+                            include_meta=bool(body.get("include_meta")))
                     self._send(200, {"result": result})
                 elif path == "/smart_search":
                     with daemon.lock_index:
@@ -360,7 +408,9 @@ def make_handler(daemon: Daemon):
                             body.get("query", ""), limit=int(body.get("limit", 10)),
                             project=body.get("project", ""), expand_ids=body.get("expand_ids", ""),
                             token_budget=int(body.get("token_budget", 0)),
-                            format=body.get("format", "full"))
+                            format=body.get("format", "full"),
+                            include_invalid=bool(body.get("include_invalid")),
+                            include_meta=bool(body.get("include_meta")))
                     self._send(200, {"result": result})
                 elif path == "/sessions":
                     self._send(200, {"result": daemon.service.list_sessions(project=body.get("project", ""))})
@@ -397,8 +447,22 @@ def make_handler(daemon: Daemon):
                     uid = daemon.save_and_enqueue(
                         content=body.get("content", ""), session_id=body.get("session_id", "manual"),
                         project=body.get("project", ""), memory_type=body.get("memory_type", "fact"),
-                        concepts=body.get("concepts", ""), files=body.get("files", ""))
+                        concepts=body.get("concepts", ""), files=body.get("files", ""),
+                        supersedes=body.get("supersedes", ""))
                     self._send(200, {"observation_id": uid})
+                elif path == "/invalidate":
+                    daemon.invalidate(
+                        observation_id=body.get("observation_id", ""),
+                        reason=body.get("reason", ""),
+                        superseded_by=body.get("superseded_by", ""),
+                        session_id=body.get("session_id", "manual"))
+                    self._send(200, {"ok": True})
+                elif path == "/reactivate":
+                    daemon.reactivate(
+                        observation_id=body.get("observation_id", ""),
+                        session_id=body.get("session_id", "manual"),
+                        reason=body.get("reason", "reactivated by agent"))
+                    self._send(200, {"ok": True})
                 elif path == "/index/rebuild":
                     with daemon.lock_index:
                         result = daemon.service.rebuild_index(project=body.get("project", ""))
