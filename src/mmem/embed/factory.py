@@ -21,15 +21,22 @@ def reset_embedder() -> None:
 def _ov_cache_available() -> bool:
     """True when a cached OpenVINO IR export exists for the configured model.
 
-    Lets the `auto` backend prefer the fast INT8 OpenVINO path (load ~12s,
-    GPU-capable) over the heavy fp32 sentence-transformers load.
+    Lets the `auto` backend prefer the fast quantized OpenVINO path (load ~12s,
+    GPU-capable) over the heavy fp32 sentence-transformers load. Honors the
+    configured quantization: INT4 if MMEM_OV_INT4, else INT8, else fp32.
     """
     from pathlib import Path
 
-    from mmem.config import embed_model, ov_cache_dir, ov_int8_enabled, safe_component
+    from mmem.config import (
+        embed_model,
+        ov_cache_dir,
+        ov_int4_enabled,
+        ov_int8_enabled,
+        safe_component,
+    )
 
-    root = Path(ov_cache_dir()) / safe_component(embed_model())
-    root = root / ("int8" if ov_int8_enabled() else "fp32")
+    quant = "int4" if ov_int4_enabled() else ("int8" if ov_int8_enabled() else "fp32")
+    root = Path(ov_cache_dir()) / safe_component(embed_model()) / quant
     return (root / "model.xml").exists() and (root / "model.bin").exists()
 
 

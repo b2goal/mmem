@@ -25,10 +25,11 @@ class SentenceTransformersBackend:
 
 
 class OpenVINOEmbeddingBackend:
-    """OpenVINO INT8 embedding with a persistent local export cache.
+    """OpenVINO quantized embedding with a persistent local export cache.
 
-    The PyTorch model is converted to OpenVINO IR and INT8-compressed once
-    (nncf.compress_weights), then cached on disk (MMEM_OV_CACHE, default
+    The PyTorch model is converted to OpenVINO IR once and weight-compressed
+    (nncf.compress_weights: INT8_ASYM by default, INT4_SYM g128 + scale
+    estimation when MMEM_OV_INT4=1), then cached on disk (MMEM_OV_CACHE, default
     .cache/ov). Subsequent loads compile the cached IR in seconds instead of
     loading ~10GB of fp32 weights. Pooling follows the model's own
     sentence-transformers config (bge-m3 uses CLS + L2 normalize), so vectors
@@ -48,13 +49,20 @@ class OpenVINOEmbeddingBackend:
         except ImportError as exc:  # pragma: no cover - optional dep
             raise RuntimeError("openvino backend requires openvino and transformers") from exc
 
-        from mmem.config import ov_cache_dir, ov_int8_enabled, safe_component
+        from mmem.config import ov_cache_dir, ov_int4_enabled, ov_int8_enabled, safe_component
 
         self.model = model_name
-        self.quantize = ov_int8_enabled() if quantize is None else quantize
+        # Quantization mode: "int4" (MMEM_OV_INT4) > "int8" (MMEM_OV_INT8) > None (fp32).
+        # Explicit `quantize=False` forces an fp32 export (used by fidelity probes).
+        if quantize is False:
+            self.quant_mode: str | None = None
+        elif ov_int4_enabled():
+            self.quant_mode = "int4"
+        else:
+            self.quant_mode = "int8" if ov_int8_enabled() else None
         self._tokenizer = AutoTokenizer.from_pretrained(model_name)
         self._pooling = _pooling_mode(model_name)
-        export_root = Path(ov_cache_dir()) / safe_component(model_name) / ("int8" if self.quantize else "fp32")
+        export_root = Path(ov_cache_dir()) / safe_component(model_name) / (self.quant_mode or "fp32")
         self._export_root = export_root
         self._compiled = self._load_or_export()
         sample = self.embed(["warmup"])
@@ -93,12 +101,22 @@ class OpenVINOEmbeddingBackend:
         ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]])
         attention = torch.ones_like(ids)
         ov_model = ov.convert_model(hf_model, example_input=(ids, attention))
-        if self.quantize:
+        if self.quant_mode == "int8":
             import nncf
 
             ov_model = nncf.compress_weights(
                 ov_model,
                 mode=nncf.CompressWeightsMode.INT8_ASYM,
+            )
+        elif self.quant_mode == "int4":
+            import nncf
+
+            ov_model = nncf.compress_weights(
+                ov_model,
+                mode=nncf.CompressWeightsMode.INT4_SYM,
+                group_size=128,
+                scale_estimation=True,
+                dataset=self._int4_calibration_dataset(),
             )
         self._export_root.mkdir(parents=True, exist_ok=True)
         tmp_dir = Path(tempfile.mkdtemp(prefix="ov-export-", dir=self._export_root.parent))
@@ -107,6 +125,47 @@ class OpenVINOEmbeddingBackend:
         shutil.move(str(tmp_dir), str(self._export_root))
         del hf_model, st
         return self._compile(core, self._export_root / "model.xml")
+
+    def _int4_calibration_dataset(self):
+        """Small fixed calibration corpus for INT4 scale estimation (data-aware).
+
+        nncf scale estimation needs a representative activation sample; a short
+        fixed multilingual set keeps the one-time export corpus-independent and
+        deterministic (~2 min for 148 layers on this machine).
+        """
+        import nncf
+
+        texts = [
+            "The quick brown fox jumps over the lazy dog near the riverbank at dawn.",
+            "She explained the entire procedure step by step so everyone could follow.",
+            "According to the latest report, quarterly revenue grew by twelve percent.",
+            "The committee will meet again next Tuesday to review the remaining proposals.",
+            "We booked a flight to Berlin for the first week of June and reserved a hotel.",
+            "His favorite hobby is hiking in the mountains with friends every weekend.",
+            "The company announced a new product line targeting small and medium businesses.",
+            "Please remember to submit the signed document before the end of the month.",
+            "Tôi đã gặp bạn của mình ở quán cà phê gần nhà vào sáng thứ bảy.",
+            "Báo cáo tài chính quý này cho thấy lợi nhuận tăng mười hai phần trăm.",
+            "Chúng tôi sẽ họp lại vào thứ ba tuần sau để xem xét các đề xuất còn lại.",
+            "Cô ấy giải thích toàn bộ quy trình từng bước để mọi người có thể theo dõi.",
+            "Das Wetter wird morgen deutlich kälter und es ist mit Regen zu rechnen.",
+            "Wir haben einen Flug nach Berlin gebucht und ein Hotel in der Innenstadt reserviert.",
+            "彼は毎週末、友人たちと山でハイキングを楽しむのが一番の趣味だ。",
+            "請記得在月底之前提交簽署的文件。",
+            "def calculate_average(values):\n    return sum(values) / len(values) if values else 0",
+            "class MemoryStore:\n    def recall(self, query, limit=5):\n        return self._search(query)[:limit]",
+        ]
+        return nncf.Dataset(
+            [
+                {
+                    k: v.numpy()
+                    for k, v in self._tokenizer(
+                        t, padding=True, truncation=True, max_length=256, return_tensors="pt"
+                    ).items()
+                }
+                for t in texts
+            ]
+        )
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         import numpy as np
