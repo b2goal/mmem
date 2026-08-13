@@ -5,7 +5,7 @@
         "command": ".venv\\Scripts\\python.exe .reasonix\\hooks\\mmem-reasonix.py",
         "cwd": "D:\\source\\mmem",
         "description": "mmem: inspect + ingest pre-tool (noise, ingest skipped)",
-        "timeout": 5000
+        "timeout": 30000
       }
     ],
     "PostToolUse": [
@@ -13,7 +13,7 @@
         "command": ".venv\\Scripts\\python.exe .reasonix\\hooks\\mmem-reasonix.py",
         "cwd": "D:\\source\\mmem",
         "description": "mmem: record tool call + result",
-        "timeout": 10000
+        "timeout": 30000
       }
     ],
     "PostToolUseFailure": [
@@ -21,7 +21,7 @@
         "command": ".venv\\Scripts\\python.exe .reasonix\\hooks\\mmem-reasonix.py",
         "cwd": "D:\\source\\mmem",
         "description": "mmem: record failed tool call",
-        "timeout": 10000
+        "timeout": 30000
       }
     ],
     "PermissionRequest": [
@@ -29,7 +29,7 @@
         "command": ".venv\\Scripts\\python.exe .reasonix\\hooks\\mmem-reasonix.py",
         "cwd": "D:\\source\\mmem",
         "description": "mmem: record permission prompt",
-        "timeout": 5000
+        "timeout": 30000
       }
     ],
     "UserPromptSubmit": [
@@ -37,7 +37,7 @@
         "command": ".venv\\Scripts\\python.exe .reasonix\\hooks\\mmem-reasonix.py",
         "cwd": "D:\\source\\mmem",
         "description": "mmem: record user prompt",
-        "timeout": 5000
+        "timeout": 30000
       }
     ],
     "Stop": [
@@ -45,7 +45,7 @@
         "command": ".venv\\Scripts\\python.exe .reasonix\\hooks\\mmem-reasonix.py",
         "cwd": "D:\\source\\mmem",
         "description": "mmem: record assistant turn",
-        "timeout": 10000
+        "timeout": 30000
       }
     ],
     "StopFailure": [
@@ -53,7 +53,7 @@
         "command": ".venv\\Scripts\\python.exe .reasonix\\hooks\\mmem-reasonix.py",
         "cwd": "D:\\source\\mmem",
         "description": "mmem: record failed turn",
-        "timeout": 10000
+        "timeout": 30000
       }
     ],
     "PostLLMCall": [
@@ -61,7 +61,7 @@
         "command": ".venv\\Scripts\\python.exe .reasonix\\hooks\\mmem-reasonix.py",
         "cwd": "D:\\source\\mmem",
         "description": "mmem: inspect raw reasoning (ingest skipped)",
-        "timeout": 10000
+        "timeout": 30000
       }
     ],
     "SessionStart": [
@@ -69,7 +69,7 @@
         "command": ".venv\\Scripts\\python.exe .reasonix\\hooks\\mmem-reasonix.py",
         "cwd": "D:\\source\\mmem",
         "description": "mmem: session start marker",
-        "timeout": 5000
+        "timeout": 30000
       }
     ],
     "SessionEnd": [
@@ -77,7 +77,7 @@
         "command": ".venv\\Scripts\\python.exe .reasonix\\hooks\\mmem-reasonix.py",
         "cwd": "D:\\source\\mmem",
         "description": "mmem: session end marker",
-        "timeout": 10000
+        "timeout": 30000
       }
     ],
     "SubagentStop": [
@@ -85,7 +85,7 @@
         "command": ".venv\\Scripts\\python.exe .reasonix\\hooks\\mmem-reasonix.py",
         "cwd": "D:\\source\\mmem",
         "description": "mmem: record subagent result",
-        "timeout": 10000
+        "timeout": 30000
       }
     ],
     "Notification": [
@@ -93,7 +93,7 @@
         "command": ".venv\\Scripts\\python.exe .reasonix\\hooks\\mmem-reasonix.py",
         "cwd": "D:\\source\\mmem",
         "description": "mmem: record notification",
-        "timeout": 5000
+        "timeout": 30000
       }
     ],
     "PreCompact": [
@@ -101,7 +101,7 @@
         "command": ".venv\\Scripts\\python.exe .reasonix\\hooks\\mmem-reasonix.py",
         "cwd": "D:\\source\\mmem",
         "description": "mmem: record compaction trigger",
-        "timeout": 10000
+        "timeout": 30000
       }
     ]
   }

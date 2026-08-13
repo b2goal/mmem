@@ -152,12 +152,9 @@ def main() -> int:
 
     def emit(hook_type: str, content: str, extra: dict | None = None) -> None:
         try:
-            from mmem.ingest import observe
-            from mmem.store import TraceStore
+            from mmem.client import observe as daemon_observe
 
-            store = TraceStore(root=root / ".mmem-data")
-            observe(
-                store,
+            daemon_observe(
                 content=content,
                 session_id=sid,
                 project=project,
@@ -165,7 +162,7 @@ def main() -> int:
                 metadata={"source": "reasonix-hook", **(extra or {})},
             )
         except Exception as exc:  # never break the agent loop over memory
-            print(f"[mmem-reasonix] observe failed: {exc}", file=sys.stderr)
+            print(f"[mmem-reasonix] observe via daemon failed: {exc}", file=sys.stderr)
         else:
             if os.environ.get("MMEM_HOOK_DEBUG"):
                 print(f"[mmem-reasonix] wrote {hook_type} sid={sid[:24]} project={project} root={root}", file=sys.stderr)
