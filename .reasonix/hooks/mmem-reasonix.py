@@ -91,6 +91,25 @@ def truncate(s, n: int) -> str:
     return s if len(s) <= n else s[:n] + f"...<truncated {len(s)-n} chars>"
 
 
+def inspect_log(payload: dict) -> None:
+    """MMEM_HOOK_INSPECT=1: append the raw hook payload (plus a timestamp) to a
+    gitignored log so we can see exactly what information each event carries.
+    Never raises — inspection must not break the agent loop."""
+    if os.environ.get("MMEM_HOOK_INSPECT") not in ("1", "true", "yes"):
+        return
+    try:
+        import time
+
+        line = json.dumps(
+            {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "raw": payload},
+            ensure_ascii=False,
+        )
+        with open(".temp/reasonix-hook-inspect.jsonl", "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+
+
 def main() -> int:
     raw = sys.stdin.read()
     if not raw.strip():
@@ -101,9 +120,15 @@ def main() -> int:
         return 0
 
     event = payload.get("event")
-    if event not in ("SessionStart", "SessionEnd", "UserPromptSubmit", "PostToolUse",
-                     "Stop", "SubagentStop", "Notification", "PreCompact"):
-        return 0  # PreToolUse / PostLLMCall / unknown -> skip silently
+    inspect_log(payload)
+
+    KNOWN = (
+        "SessionStart", "SessionEnd", "UserPromptSubmit", "PostToolUse",
+        "PostToolUseFailure", "PermissionRequest", "Stop", "StopFailure",
+        "SubagentStop", "Notification", "PreCompact",
+    )
+    if event not in KNOWN:
+        return 0  # PreToolUse / PostLLMCall / unknown -> inspect-only, no ingest
 
     cwd = payload.get("cwd") or os.getcwd()
     root = git_root(cwd)
@@ -152,10 +177,28 @@ def main() -> int:
         )
     elif event == "Stop":
         emit("assistant_response", truncate(payload.get("lastAssistantText", ""), 4000), meta)
+    elif event == "StopFailure":
+        emit("assistant_response", truncate(payload.get("lastAssistantText", ""), 4000),
+             {**meta, "failed": True})
+    elif event == "PostToolUseFailure":
+        args = payload.get("toolArgs")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except Exception:
+                pass
+        args_json = truncate(json.dumps(args, ensure_ascii=False), 800)
+        result = truncate(payload.get("toolResult", ""), 1500)
+        tool = payload.get("toolName", "?")
+        emit(
+            "observation",
+            f"[{tool}] FAILED args={args_json}",
+            {**meta, "tool": tool, "args": args_json, "result": result, "failed": True},
+        )
     elif event == "SubagentStop":
         emit("assistant_response", truncate(payload.get("lastAssistantText", ""), 4000),
              {**meta, "subagent": True})
-    elif event == "Notification":
+    elif event in ("Notification", "PermissionRequest"):
         emit("observation", truncate(payload.get("message", ""), 1000), meta)
     elif event == "PreCompact":
         emit("observation", f"[precompact {payload.get('trigger', '')}]", meta)
