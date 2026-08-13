@@ -161,12 +161,15 @@ def test_ov_pooling_mode_reads_model_config(tmp_path, monkeypatch) -> None:
 def test_ov_device_knob(monkeypatch) -> None:
     from mmem.config import ov_device
 
+    # GPU is the default device; CPU is the safe fallback for long batch runs.
     monkeypatch.delenv("MMEM_OV_DEVICE", raising=False)
-    assert ov_device() == "AUTO"
+    assert ov_device() == "GPU"
     monkeypatch.setenv("MMEM_OV_DEVICE", "GPU")
     assert ov_device() == "GPU"
     monkeypatch.setenv("MMEM_OV_DEVICE", "CPU")
     assert ov_device() == "CPU"
+    monkeypatch.setenv("MMEM_OV_DEVICE", "AUTO")
+    assert ov_device() == "AUTO"
 
 
 def test_auto_prefers_cached_openvino_int8(monkeypatch) -> None:
