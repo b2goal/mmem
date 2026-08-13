@@ -153,15 +153,24 @@ def ensure(timeout: float = _START_TIMEOUT_S) -> tuple[int, str]:
 
 
 def spawn_daemon() -> None:
-    """Start a detached daemon process; the server writes the locator when bound."""
+    """Start a detached daemon process; the server writes the locator when bound.
+
+    On Windows the daemon is launched with pythonw.exe (no console attached) plus
+    CREATE_NO_WINDOW, so spawning it never pops an empty "python terminal" window.
+    stdio is redirected to <data_dir>/daemon.log either way.
+    """
     data_dir().mkdir(parents=True, exist_ok=True)
     log_path = data_dir() / "daemon.log"
+    exe = sys.executable
     kwargs = {}
     if os.name == "nt":
-        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+        candidate = Path(sys.executable).with_name("pythonw.exe")
+        if candidate.exists():
+            exe = str(candidate)
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
     with log_path.open("ab") as logf:
         subprocess.Popen(
-            [sys.executable, "-m", "mmem.server", "--detach"],
+            [exe, "-m", "mmem.server", "--detach"],
             cwd=os.getcwd(),
             stdin=subprocess.DEVNULL,
             stdout=logf,
