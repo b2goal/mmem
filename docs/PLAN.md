@@ -137,21 +137,31 @@ reactive — chặn trước khi pollute), agent lo phần còn lại.
 
 **Thiết kế chi tiết:** `docs/DAEMON-DESIGN.md` §9.
 
+**Đã chốt (2026-08-13):** (1) lưu status = sidecar SQLite `unit_status` (JSONL giữ nguyên);
+(2) index = v1 mask query-time trước, **sửa reconcile expected=active-count ngay**, v2 gỡ
+hẳn index chỉ sau dogfood + đo `invalid_ratio`; (3) meta-filter = hẹp, chỉ envelope tool
+`memory_*`/`zeromem_explain`; (4) superseded ở recall = resolve chain `superseded_by` →
+bản live cuối + marker `(superseded: <id>)`, `invalid` luôn ẩn hẳn.
+
 ### Tasks
 
-1. Sidecar SQLite `unit_status` (status/superseded_by/invalidated_at/reason/invalidated_by) + merge vào load path — JSONL giữ nguyên, backward-compatible
-2. `POST /invalidate` + `POST /reactivate` (daemon, LOCK_APPEND, reason required)
-3. MCP tools `memory_invalidate` / `memory_reactivate` + CLI `mmem invalidate|reactivate`
-4. Recall/smart_search filter `status != active` (v1: mask query-time) + `include_invalid` cho debug
-5. Filter deterministic meta-observation ở recall
-6. Tests: invalidate → hết recall; reactivate → hồi; superseded chain; concurrent; JSONL cũ không regression
-7. (sau dogfood, optional) v2: gỡ hẳn khỏi dense/entity/graph
+1. Sidecar `unit_status` + merge vào `TraceStore.load_units` — JSONL giữ nguyên, backward-compatible
+2. **Sửa reconcile**: expected count = số unit active (server.py:174) — không re-embed node inactive
+3. `POST /save` thêm `supersedes` + `POST /invalidate` + `POST /reactivate` (daemon, LOCK_APPEND, reason required, idempotent)
+4. MCP tools `memory_save(supersedes?)` / `memory_invalidate` / `memory_reactivate` + CLI `mmem invalidate|reactivate`
+5. Recall/smart_search: filter `status != active` trong retriever trước fusion (v1 mask) + `include_invalid` / `include_meta`
+6. Superseded chain resolution (depth cap 10 + cycle detect; invalid thắng) + marker
+7. Filter deterministic meta-observation: chỉ envelope tool `memory_*`/`zeromem_explain`
+8. `/stats` + `zeromem_explain`: active/invalid/superseded count + `invalid_ratio`
+9. Tests: invalidate → hết recall; reactivate → hồi; supersedes chain A→B→C; cycle; invalid-thắng; concurrent; JSONL cũ không regression; reconcile không re-embed
+10. (sau dogfood, optional) v2: gỡ hẳn khỏi dense/entity/graph
 
 ### Done when
 
-- Recall không trả node đã invalidate (kể cả query đích danh observation_id)
+- Recall không trả node invalid (kể cả query đích danh observation_id); node superseded → resolve chain + marker khi query chỉ match node cũ
 - Query chung "trạng thái mới nhất" không bị meta-observation chiếm top
-- `zeromem_explain` expose active/invalid; audit đầy đủ (ai/khi nào/lý do)
+- Reconcile chạy xong KHÔNG re-embed node inactive (dense count = active count)
+- `zeromem_explain` + `/stats` expose active/invalid/superseded + `invalid_ratio`; audit đầy đủ (ai/khi nào/lý do)
 - JSONL cũ load + recall y hệt trước đây — không regression
 
 ---
