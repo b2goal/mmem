@@ -75,13 +75,14 @@ def ov_int8_enabled() -> bool:
 
 
 def ov_int4_enabled() -> bool:
-    """Compress the OpenVINO export to INT4 weights (INT4_SYM g128 + scale estimation, off by default).
+    """Compress the OpenVINO export to INT4 weights (INT4_SYM g128 + scale estimation, default ON).
 
-    Measured on bge-m3 (LoCoMo corpus): INT4_SYM g128 + scale_estimation keeps ~0.973
-    cosine fidelity vs fp32 (INT8 = 0.9993) and ~81.9% top-5 neighbor agreement with the
-    INT8 space; dense-only recall@5 drops ~10% relative. Takes precedence over INT8.
+    Measured on bge-m3 (LoCoMo, 1,978 QA): INT4_SYM g128 + scale_estimation keeps ~0.973
+    cosine fidelity vs fp32 (INT8 = 0.9993), full-pipeline recall@5 48.4% vs INT8 48.8%
+    (-0.4, within noise) while cutting the model cache ~26% and RAM ~270MB. Set
+    MMEM_OV_INT4=0 to fall back to INT8. Takes precedence over INT8.
     """
-    return os.environ.get("MMEM_OV_INT4", "").strip().lower() in {"1", "true", "yes"}
+    return os.environ.get("MMEM_OV_INT4", "1").strip().lower() not in {"0", "false", "no"}
 
 
 def ov_cache_dir() -> str:

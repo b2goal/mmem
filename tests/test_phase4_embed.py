@@ -113,12 +113,18 @@ def test_dense_store_score_skips_stale_index(tmp_path, monkeypatch) -> None:
 
 
 def test_ov_config_knobs(monkeypatch) -> None:
-    from mmem.config import ov_cache_dir, ov_int8_enabled
+    from mmem.config import ov_cache_dir, ov_int4_enabled, ov_int8_enabled
 
     monkeypatch.delenv("MMEM_OV_INT8", raising=False)
     assert ov_int8_enabled() is True
     monkeypatch.setenv("MMEM_OV_INT8", "0")
     assert ov_int8_enabled() is False
+
+    # INT4 is the default quant mode; MMEM_OV_INT4=0 opts back to INT8.
+    monkeypatch.delenv("MMEM_OV_INT4", raising=False)
+    assert ov_int4_enabled() is True
+    monkeypatch.setenv("MMEM_OV_INT4", "0")
+    assert ov_int4_enabled() is False
 
     monkeypatch.delenv("MMEM_OV_CACHE", raising=False)
     assert ov_cache_dir() == ".cache/ov"
