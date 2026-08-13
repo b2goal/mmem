@@ -2,7 +2,7 @@
 
 Zero-Mem MCP server for Cursor. Replaces agentmemory. Python monolith, MCP stdio, paper-faithful retrieval, zero LLM in memory ops.
 
-**Status:** Phases 0–7 done (core → MCP+BM25 → substrate graph/hierarchy → dual-view retrieval → dense embedding → **paper alignment: Eq. 8–9, Eq. 15, BGE-M3 default, dense seed on for auto, relevance-judged eval, OpenVINO INT8, multilingual hybrid NER**). Dogfood eval (OpenVINO INT8, hybrid NER, 190 units): recall_at_k 100.0 / mrr 0.845 (14/14); hash baseline 100.0/0.895; `brainstorm` cross-lingual canary hit@4. Phase 5 (hooks) is next — the enabler for the **dogfooding loop**.
+**Status:** Phases 0–7 done (core → MCP+BM25 → substrate graph/hierarchy → dual-view retrieval → dense embedding → **paper alignment: Eq. 8–9, Eq. 15, BGE-M3 default, dense seed on for auto, relevance-judged eval, OpenVINO INT4+GPU default**). Dogfood eval (OpenVINO INT4, hybrid NER, 190 units): recall_at_k 100.0 / mrr 0.845 (14/14); hash baseline 100.0/0.895; `brainstorm` cross-lingual canary hit@4. **Ưu tiên hiện tại: Phase 5A — singleton daemon** (hook bridge Reasonix đang freeze, chờ daemon); rà soát 2026-08-13.
 **Last updated:** 2026-08-12 (session 3)
 
 ---
@@ -13,7 +13,7 @@ Zero-Mem MCP server for Cursor. Replaces agentmemory. Python monolith, MCP stdio
 |-------|----------|
 | vs agentmemory | Full replacement; keep tool names (`memory_recall`, `memory_save`, …) |
 | Stack | Python monolith (`mmem` package) |
-| Transport | MCP stdio (Phase 1); no HTTP |
+| Transport | MCP stdio cho client (Phase 1); **mmem daemon singleton dùng local HTTP (127.0.0.1) cho IPC nội bộ** (hooks/CLI/MCP → daemon) — xem Phase 5A |
 | Hooks | `mmem` CLI subprocess bridge (Phase 5) |
 | Retrieval goal | **Full paper alignment** (user decision, session 2): implement Eq. 8–9 + Eq. 15, BGE-M3 dense, spaCy NER; 3rd-fusion-term/floor/tiebreak extensions explicitly documented or dropped |
 | Embedding | Default → `BAAI/bge-m3` (multilingual, 1024-dim, paper model); `intfloat/multilingual-e5-small` as the light alternative; OpenVINO INT8 on Intel laptop; `MMEM_EMBED_MODEL` override stays |
@@ -79,13 +79,61 @@ Shipped: MCP stdio server (`create_server(service)` factory), CLI (`observe/impo
 
 ---
 
+## Phase 5A — Singleton daemon server (ƯU TIÊN HÀNG ĐẦU)
+
+**Problem (rà soát 2026-08-13):** mọi path hiện tại tự spawn process riêng mỗi lần gọi
+(hook event, CLI recall, MCP tool) → mỗi process trả giá **cold load model INT4 ~10–15s**,
+index không liên tục (hook append thô không vào dense/graph cho tới khi rebuild thủ công),
+config dễ drift (`MMEM_OV_CACHE` relative, env khác nhau giữa path), và MCP plugin phụ
+thuộc registry của Reasonix (project vs global, auto-start mong manh). Hook bridge đang
+bị **freeze** — chờ daemon.
+
+**Giải pháp:** một **mmem daemon singleton** — process duy nhất giữ toàn bộ memory
+pipeline (model INT4-GPU **warm**, indexer, TraceStore), mọi đường ghi/đọc đều đi qua
+nó = **single input function** thật sự (mỗi observe → incremental index, ~100–300ms vì
+model warm).
+
+```
+Reasonix hooks ──┐
+MCP stdio ───────┼──► mmem daemon (127.0.0.1:<port>, token auth) ──► MemoryService.observe_trace()
+CLI ─────────────┘        │            (single input: observe + indexer.update incremental)
+                          ├─ TraceStore (SQLite + JSONL — format GIỮ NGUYÊN, migrate 0)
+                          ├─ ProjectIndexer (INT4 GPU embedder resident, warm)
+                          └─ DualViewRetriever (recall / smart_search / explain)
+```
+
+### Tasks
+
+- [ ] `mmem server start` — bind 127.0.0.1 (port cố định hoặc random + token trong file
+  localhost-only), single-instance guard (port bind / PID file), start-on-demand từ
+  hook/CLI/MCP khi chưa chạy, `mmem server stop`, idle-shutdown tùy chọn
+- [ ] Endpoints tối thiểu: `POST /observe` (single input → `observe_trace` + incremental
+  index), `GET /recall`, `GET /sessions`, `GET /explain`; auth bằng token
+- [ ] Hook bridge đổi từ "ghi thẳng store" → `POST /observe` (append nhanh, model warm
+  trong daemon — bỏ hẳn vấn đề cold load + index stale)
+- [ ] MCP server thành **thin client** → daemon (stdio server giữ nguyên tool surface,
+  chỉ forward; `MemoryService` dời vào daemon)
+- [ ] CLI `observe/recall/sessions/index/explain` → gọi daemon nếu đang chạy, fallback
+  in-process (không break khi daemon tắt)
+- [ ] Rebuild index 1 lần (daemon hoặc CLI) để gom 273 units hiện tại (index đang stale 10:23)
+
+### Done when
+
+- Hook event → daemon → trace + incremental index, `memory_recall` tìm được unit **ngay
+  trong session** (không cần rebuild thủ công)
+- 1 process duy nhất giữ model (RAM ~1.3GB, INT4) — không cold load lặp lại
+- MCP auto-start không còn phụ thuộc registry Reasonix (daemon start-on-demand)
+
+---
+
 ## Phase 5 — Cursor hooks (auto-ingest; dogfooding enabler)
 
-> **Reasonix edition (đang chạy trước — repo này dùng Reasonix):** kế hoạch + trạng thái
-> chi tiết tại `docs/REASONIX-AUTO-INGEST.md` (đã review, APPROVED). Đã xong: bridge 13 events
+> **Reasonix edition (freeze 2026-08-13 — chờ Phase 5A daemon):** kế hoạch + trạng thái
+> chi tiết tại `docs/REASONIX-AUTO-INGEST.md`. Đã xong: bridge 13 events
 > (`.reasonix/hooks/mmem-reasonix.py`), settings wiring (commit `0e8ac20`), inspect mode,
-> session-id mapping, trust; đã xóa hooks agentmemory (backup trong `~/.reasonix`).
-> Còn lại: restart để kích hoạt. (Batch import transcript cũ đã bỏ — chưa cần thiết.)
+> session-id mapping, trust, config pin INT4+GPU (`a2ccef3`); đã xóa hooks agentmemory.
+> **Hook bridge đang bị FREEZE** — mọi việc tiếp theo dồn vào Phase 5A (singleton daemon):
+> bridge sẽ đổi thành HTTP client gọi daemon (bỏ ghi thẳng store).
 
 **Goal:** every dev session (starting with mmem's own repo) auto-populates traces with zero manual `memory_observe`.
 

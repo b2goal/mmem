@@ -26,24 +26,27 @@ backup tại `~/.reasonix/settings.json.agentmemory-bak-20260813`).
 lastAssistantText, message, trigger, reasoning, turn` — KHÔNG có session_id trong
 payload (lấy từ transcript filename).
 
-## 2. Kiến trúc
+## 2. Kiến trúc — daemon singleton (FREEZE hook; Phase 5A)
+
+> **2026-08-13:** hook bridge đang bị freeze. Kiến trúc mục tiêu: mọi đường (hook, MCP,
+> CLI) đi qua **mmem daemon singleton** — process duy nhất giữ model INT4-GPU warm +
+> indexer; `observe` = single input function → incremental index ngay (không cold load,
+> không index stale). Chi tiết tasks: `docs/PLAN.md` Phase 5A.
 
 ```
-Reasonix agent loop
-  ├─ 13 hook events (settings.json)
-  │     └─ .reasonix/hooks/mmem-reasonix.py (stdin JSON)   ← Normalizer duy nhất
-  │            ├─ MMEM_HOOK_INSPECT=1 → .temp/reasonix-hook-inspect.jsonl (raw payload)
-  │            └─ observe() → TraceStore(.mmem-data/projects/<project>/traces/<sid>.jsonl)
-  └─ transcript: %APPDATA%\reasonix\projects\<slug>\sessions\<ts>.jsonl (chỉ để đọc/lấy session id)
+Reasonix hooks ──┐
+MCP stdio ───────┼──► mmem daemon (127.0.0.1:<port>, token) ──► MemoryService.observe_trace()
+CLI ─────────────┘            (single input: observe + indexer.update incremental)
+      ├─ TraceStore (SQLite + JSONL — format GIỮ NGUYÊN)
+      ├─ ProjectIndexer (INT4 GPU warm)
+      └─ DualViewRetriever
 ```
 
-Nguyên tắc giữ nguyên từ Zero-Mem:
-- **Zero LLM trong memory path** (bridge chỉ parse + append, không gọi LLM).
-- **Trace thô là source of record**; index (graph/hierarchy/dense) build riêng.
-- Bridge không gọi MCP/tool → không tự kích hoạt lại; exit 0 luôn → không chặn agent loop.
-- **Bridge là normalizer duy nhất**: toàn bộ logic map payload → `TraceUnit`
-  (hook_type, metadata, truncation) chỉ tồn tại ở 1 chỗ — nếu sau này có importer
-  khác (mục 5) phải dùng chung normalizer này để schema TraceUnit không lệch nhau.
+- Bridge hiện tại (ghi thẳng store, append nhanh, không index) chỉ là **trung gian tạm**
+  — sau Phase 5A sẽ đổi thành `POST /observe` → daemon.
+- `MMEM_HOOK_INSPECT=1` vẫn giữ (log raw payload trước khi forward).
+- Nguyên tắc Zero-Mem giữ nguyên: daemon không gọi LLM; trace thô là source of record;
+  exit 0 luôn → không chặn agent loop.
 
 ## 3. Live ingestion (đã làm — chỉ còn kích hoạt)
 
