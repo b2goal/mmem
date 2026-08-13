@@ -88,6 +88,8 @@ config dễ drift (`MMEM_OV_CACHE` relative, env khác nhau giữa path), và MC
 thuộc registry của Reasonix (project vs global, auto-start mong manh). Hook bridge đang
 bị **freeze** — chờ daemon.
 
+**Thiết kế chi tiết:** `docs/DAEMON-DESIGN.md` (draft 2026-08-13).
+
 **Giải pháp:** một **mmem daemon singleton** — process duy nhất giữ toàn bộ memory
 pipeline (model INT4-GPU **warm**, indexer, TraceStore), mọi đường ghi/đọc đều đi qua
 nó = **single input function** thật sự (mỗi observe → incremental index, ~100–300ms vì
