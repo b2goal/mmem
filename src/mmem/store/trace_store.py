@@ -29,6 +29,13 @@ class TraceStore:
         # whole JSONL per query); re-parsing megabytes per query was pure waste.
         # Invalidated when the trace-file signature changes (any append/import).
         self._units_cache: dict[str | None, tuple[tuple[tuple[str, int, int], ...], list[TraceUnit]]] = {}
+        # Phase 5B: monotonic counter bumped on every sidecar status change so
+        # downstream caches keyed on trace-file signature (which sidecar writes
+        # don't touch) can also detect staleness.
+        self._status_version = 0
+
+    def status_version(self) -> int:
+        return self._status_version
 
     def units_signature(self, project: str | None) -> tuple[tuple[str, int, int], ...]:
         projects_root = self.root / "projects"
@@ -63,6 +70,19 @@ class TraceStore:
                     ended_at TEXT,
                     observation_count INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (session_id, project)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS unit_status (
+                    observation_id TEXT PRIMARY KEY,
+                    project TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    superseded_by TEXT,
+                    invalidated_at TEXT,
+                    invalidated_reason TEXT,
+                    invalidated_by TEXT
                 )
                 """
             )
@@ -121,6 +141,130 @@ class TraceStore:
             conn.close()
         return unit
 
+    def set_status(
+        self,
+        observation_id: str,
+        project: str,
+        status: str,
+        *,
+        superseded_by: str | None = None,
+        reason: str | None = None,
+        invalidated_by: str | None = None,
+    ) -> None:
+        """Phase 5B: upsert the curation status of a unit in the sidecar.
+
+        status must be one of active|superseded|invalid; a transition away from
+        ``active`` requires a non-empty reason (audit trail). The JSONL trace
+        file is never rewritten — the sidecar is the single source of truth.
+        """
+        if status not in ("active", "superseded", "invalid"):
+            raise ValueError(f"invalid status: {status!r} (want active|superseded|invalid)")
+        if status != "active" and not (reason or "").strip():
+            raise ValueError("reason is required when changing status away from active")
+        with sqlite3.connect(self._db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO unit_status (
+                    observation_id, project, status, superseded_by,
+                    invalidated_at, invalidated_reason, invalidated_by
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(observation_id) DO UPDATE SET
+                    project = excluded.project,
+                    status = excluded.status,
+                    superseded_by = excluded.superseded_by,
+                    invalidated_at = excluded.invalidated_at,
+                    invalidated_reason = excluded.invalidated_reason,
+                    invalidated_by = excluded.invalidated_by
+                """,
+                (
+                    observation_id,
+                    project,
+                    status,
+                    superseded_by,
+                    utc_now_iso(),
+                    reason,
+                    invalidated_by,
+                ),
+            )
+            conn.commit()
+        # Sidecar changes don't alter the trace-file signature the unit cache is
+        # keyed on — drop the cache so load_units picks up the new status.
+        self._units_cache.clear()
+        self._status_version += 1
+
+    def reactivate(
+        self,
+        observation_id: str,
+        *,
+        reason: str = "reactivated by agent",
+        invalidated_by: str = "manual",
+    ) -> None:
+        """Phase 5B: restore a unit to active. Audit history is preserved by
+        appending a REACTIVATED note to invalidated_reason."""
+        with sqlite3.connect(self._db_path) as conn:
+            row = conn.execute(
+                "SELECT invalidated_reason FROM unit_status WHERE observation_id = ?",
+                (observation_id,),
+            ).fetchone()
+            old = row[0] if row else None
+            note = f"REACTIVATED {utc_now_iso()} by {invalidated_by}: {reason}"
+            merged = f"{old} | {note}" if old else note
+            conn.execute(
+                """
+                UPDATE unit_status
+                SET status = 'active',
+                    superseded_by = NULL,
+                    invalidated_reason = ?
+                WHERE observation_id = ?
+                """,
+                (merged, observation_id),
+            )
+            conn.commit()
+        self._units_cache.clear()
+        self._status_version += 1
+
+    def get_status(self, observation_id: str) -> dict | None:
+        with sqlite3.connect(self._db_path) as conn:
+            row = conn.execute(
+                "SELECT status, superseded_by, invalidated_at, invalidated_reason, invalidated_by "
+                "FROM unit_status WHERE observation_id = ?",
+                (observation_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "status": row[0],
+            "superseded_by": row[1],
+            "invalidated_at": row[2],
+            "invalidated_reason": row[3],
+            "invalidated_by": row[4],
+        }
+
+    def status_counts(self, project: str | None = None) -> dict[str, int]:
+        """Counts of sidecar status rows; only units whose status changed from
+        the default appear here (a plain active unit has no row)."""
+        counts = {"active": 0, "superseded": 0, "invalid": 0}
+        query = "SELECT status, COUNT(*) FROM unit_status"
+        params: tuple[str, ...] = ()
+        if project:
+            query += " WHERE project = ?"
+            params = (project,)
+        query += " GROUP BY status"
+        with sqlite3.connect(self._db_path) as conn:
+            for status, n in conn.execute(query, params):
+                counts[status] = n
+        return counts
+
+    def inactive_ids(self, project: str | None = None) -> set[str]:
+        """observation_ids whose status is superseded or invalid."""
+        query = "SELECT observation_id FROM unit_status WHERE status IN ('superseded', 'invalid')"
+        params: tuple[str, ...] = ()
+        if project:
+            query += " AND project = ?"
+            params = (project,)
+        with sqlite3.connect(self._db_path) as conn:
+            return {row[0] for row in conn.execute(query, params)}
+
     def list_sessions(self, project: str | None = None) -> list[SessionInfo]:
         query = "SELECT session_id, project, started_at, ended_at, observation_count FROM sessions"
         params: tuple[str, ...] = ()
@@ -174,5 +318,37 @@ class TraceStore:
                             unit.seq = seq_counter.get(key, 0)
                         seq_counter[key] = seq_counter.get(key, 0) + 1
                         units.append(unit)
+        # Phase 5B: merge sidecar status (active/superseded/invalid) onto units.
+        # The JSONL never carries status — unit_status is the single source of
+        # truth; a unit without a sidecar row is implicitly active.
+        status_rows = self._status_rows(project)
+        for unit in units:
+            status = status_rows.get(unit.id)
+            if status is None:
+                continue
+            unit.status = status["status"]
+            unit.superseded_by = status["superseded_by"]
+            unit.invalidated_at = status["invalidated_at"]
+            unit.invalidated_reason = status["invalidated_reason"]
+            unit.invalidated_by = status["invalidated_by"]
         self._units_cache[project] = (sig, units)
         return units
+
+    def _status_rows(self, project: str | None) -> dict[str, dict]:
+        query = "SELECT observation_id, status, superseded_by, invalidated_at, invalidated_reason, invalidated_by FROM unit_status"
+        params: tuple[str, ...] = ()
+        if project:
+            query += " WHERE project = ?"
+            params = (project,)
+        with sqlite3.connect(self._db_path) as conn:
+            rows = conn.execute(query, params).fetchall()
+        return {
+            row[0]: {
+                "status": row[1],
+                "superseded_by": row[2],
+                "invalidated_at": row[3],
+                "invalidated_reason": row[4],
+                "invalidated_by": row[5],
+            }
+            for row in rows
+        }

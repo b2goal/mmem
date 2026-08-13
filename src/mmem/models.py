@@ -25,6 +25,16 @@ class TraceUnit:
     # legacy records. Used to keep chronology stable when timestamps collide
     # (e.g. transcript imports that stamp every unit with the same time).
     seq: int | None = None
+    # Curation status (Phase 5B). These are NEVER persisted to the JSONL trace
+    # (append-only format stays stable): the sidecar SQLite table `unit_status`
+    # is the single source of truth, merged into loaded units by TraceStore.
+    # status: "active" | "superseded" | "invalid"; superseded_by points at the
+    # observation_id that replaces this one (chain resolution at recall).
+    status: str = "active"
+    superseded_by: str | None = None
+    invalidated_at: str | None = None
+    invalidated_reason: str | None = None
+    invalidated_by: str | None = None
 
     @classmethod
     def create(
@@ -49,7 +59,17 @@ class TraceUnit:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        # Status fields live in the sidecar only — never pollute the JSONL.
+        for key in (
+            "status",
+            "superseded_by",
+            "invalidated_at",
+            "invalidated_reason",
+            "invalidated_by",
+        ):
+            d.pop(key, None)
+        return d
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> TraceUnit:
@@ -63,6 +83,11 @@ class TraceUnit:
             source_type=data.get("source_type", "observation"),
             metadata=data.get("metadata") or {},
             seq=data.get("seq"),
+            status=data.get("status", "active"),
+            superseded_by=data.get("superseded_by"),
+            invalidated_at=data.get("invalidated_at"),
+            invalidated_reason=data.get("invalidated_reason"),
+            invalidated_by=data.get("invalidated_by"),
         )
 
 
