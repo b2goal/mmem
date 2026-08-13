@@ -194,10 +194,20 @@ def save(*, content: str, session_id: str = "manual", project: str = "",
     })
 
 
-def recall(query: str, *, limit: int = 5, project: str = "",
-           format: str = "compact") -> dict:
+def recall(query: str, *, limit: int = 10, project: str = "",
+           token_budget: int = 0, format: str = "full") -> dict:
     return request("GET", "/recall", {"query": query, "limit": limit,
-                                      "project": project, "format": format})
+                                      "project": project,
+                                      "token_budget": token_budget,
+                                      "format": format})
+
+
+def smart_search(query: str, *, limit: int = 10, project: str = "",
+                 expand_ids: str = "", token_budget: int = 0,
+                 format: str = "full") -> dict:
+    return request("GET", "/smart_search", {"query": query, "limit": limit,
+                                            "project": project, "expand_ids": expand_ids,
+                                            "token_budget": token_budget, "format": format})
 
 
 def sessions(project: str = "") -> dict:

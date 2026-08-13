@@ -202,6 +202,7 @@ class Daemon:
         self._started = time.monotonic()
         handler = make_handler(self)
         self.httpd = ThreadingHTTPServer(("127.0.0.1", self.port), handler)
+        self.port = self.httpd.server_address[1]  # port 0 -> ephemeral (tests)
         self.httpd.daemon_threads = True
         self.worker.start()
         self.reconcile_startup()
@@ -317,8 +318,18 @@ def make_handler(daemon: Daemon):
                 if path == "/recall":
                     with daemon.lock_index:
                         result = daemon.service.recall(
-                            body.get("query", ""), limit=int(body.get("limit", 5)),
-                            project=body.get("project", ""), format=body.get("format", "compact"))
+                            body.get("query", ""), limit=int(body.get("limit", 10)),
+                            project=body.get("project", ""),
+                            token_budget=int(body.get("token_budget", 0)),
+                            format=body.get("format", "full"))
+                    self._send(200, {"result": result})
+                elif path == "/smart_search":
+                    with daemon.lock_index:
+                        result = daemon.service.smart_search(
+                            body.get("query", ""), limit=int(body.get("limit", 10)),
+                            project=body.get("project", ""), expand_ids=body.get("expand_ids", ""),
+                            token_budget=int(body.get("token_budget", 0)),
+                            format=body.get("format", "full"))
                     self._send(200, {"result": result})
                 elif path == "/sessions":
                     self._send(200, {"result": daemon.service.list_sessions(project=body.get("project", ""))})

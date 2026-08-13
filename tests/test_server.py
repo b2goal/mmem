@@ -1,0 +1,93 @@
+"""Daemon server tests (Phase 5A): in-process daemon on an ephemeral port with
+the hash embedder (no model load) so CI stays fast. Exercises the HTTP surface,
+auth, the IndexQueue worker, and the count-based reconcile.
+"""
+from __future__ import annotations
+
+import json
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from mmem import client
+from mmem.server import Daemon
+
+
+@pytest.fixture()
+def daemon_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("MMEM_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("MMEM_EMBED_BACKEND", "hash")
+    monkeypatch.setenv("MMEM_DENSE_SEED", "0")
+    monkeypatch.delenv("MMEM_DAEMON_TOKEN", raising=False)
+    daemon = Daemon(port=0, idle_minutes=0)
+    thread = threading.Thread(target=daemon.start, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and client.health() is None:
+        time.sleep(0.1)
+    assert client.health() is not None, "daemon did not come up"
+    yield daemon
+    daemon.request_shutdown()
+    thread.join(timeout=10)
+
+
+def test_daemon_observe_recall_smart_search(daemon_env) -> None:
+    pid = client.observe(
+        content="daemon test unit: banana yellow fruit",
+        session_id="daemon-test", project="demo",
+    )["observation_id"]
+    assert isinstance(pid, str) and len(pid) > 8
+
+    hits = client.smart_search("banana fruit", limit=3, project="demo")["result"]
+    assert "banana" in hits.lower()
+
+    rec = client.recall("banana", limit=3, project="demo", token_budget=400)["result"]
+    assert "banana" in rec.lower()
+    assert len(rec) <= 1600  # token_budget trim applied
+
+    stats = client.stats()
+    assert stats["service"] == client.SERVICE
+    assert stats["total_units"] >= 1
+    assert stats["queue_depth"] == 0  # worker drained
+
+
+def test_daemon_auth_rejects_bad_token(daemon_env) -> None:
+    with pytest.raises(client.DaemonError) as exc:
+        client._http(daemon_env.port, "POST", "/observe",
+                     token="wrong", payload={"content": "x", "session_id": "s", "project": "p"})
+    assert "401" in str(exc.value)
+
+
+def test_daemon_health_service_marker(daemon_env) -> None:
+    h = client.health()
+    assert h is not None
+    assert h["service"] == "mmem-daemon"
+    assert "version" in h and "port" in h
+
+
+def test_reconcile_enqueues_project_with_missing_index(tmp_path, monkeypatch) -> None:
+    """Count-based reconcile: a project with traces but no dense index is skipped
+    (nothing persistent to reconcile); with dense_meta and fewer indexed ids it
+    is enqueued."""
+    from mmem.server import Daemon as D
+
+    monkeypatch.setenv("MMEM_DATA_DIR", str(tmp_path))
+    projects = tmp_path / "projects"
+    pdir = projects / "demo"
+    (pdir / "traces").mkdir(parents=True)
+    (pdir / "traces" / "s.jsonl").write_text(
+        '{"id":"u1","session_id":"s","project":"demo","timestamp":"t","content":"x","hook_type":"o"}\n'
+        '{"id":"u2","session_id":"s","project":"demo","timestamp":"t","content":"y","hook_type":"o"}\n',
+        encoding="utf-8",
+    )
+    d = D(port=0, idle_minutes=0)
+    d.reconcile_startup()
+    assert d.queue.qsize() == 0  # no dense_meta -> skip
+
+    # add dense_meta + 1 indexed id -> 2 stored > 1 indexed -> enqueue
+    (pdir / "dense_meta.json").write_text('{"model":"hash"}', encoding="utf-8")
+    (pdir / "dense_unit_ids.json").write_text('["u1"]', encoding="utf-8")
+    d.reconcile_startup()
+    assert d.queue.qsize() >= 1

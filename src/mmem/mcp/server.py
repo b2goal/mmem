@@ -7,16 +7,52 @@ from typing import Literal
 
 from mcp.server.mcpserver import MCPServer
 
-from mmem.config import Config
-from mmem.services import MemoryService, TOOL_NAMES
+from mmem import client as daemon_client
+from mmem.services import TOOL_NAMES
 
 logging.basicConfig(stream=sys.stderr, level=logging.INFO)
 logger = logging.getLogger("mmem.mcp")
 
 
-def create_server(service: MemoryService | None = None) -> MCPServer:
-    """Build an MCP server wired to a concrete MemoryService (no module singleton)."""
-    service = service or MemoryService()
+class DaemonService:
+    """Thin adapter: same surface as MemoryService, but every call goes to the
+    singleton mmem daemon (warm INT4-GPU embedder + incremental index). The MCP
+    process itself never loads the model or touches the store."""
+
+    def observe_trace(self, *, content, session_id, project, hook_type="observation",
+                      source_type="observation", metadata=None) -> str:
+        resp = daemon_client.observe(content=content, session_id=session_id,
+                                     project=project, hook_type=hook_type, metadata=metadata)
+        return resp["observation_id"]
+
+    def save_memory(self, *, content, session_id="manual", project="",
+                    memory_type="fact", concepts="", files="") -> str:
+        resp = daemon_client.save(content=content, session_id=session_id, project=project,
+                                  memory_type=memory_type, concepts=concepts, files=files)
+        return resp["observation_id"]
+
+    def list_sessions(self, project: str = "") -> str:
+        return daemon_client.sessions(project=project)["result"]
+
+    def recall(self, query: str, *, limit: int = 10, project: str = "",
+               token_budget: int = 0, format: str = "full") -> str:
+        return daemon_client.recall(query, limit=limit, project=project,
+                                    token_budget=token_budget, format=format)["result"]
+
+    def smart_search(self, query: str, *, limit: int = 10, project: str = "",
+                     expand_ids: str = "", token_budget: int = 0, format: str = "full") -> str:
+        return daemon_client.smart_search(query, limit=limit, project=project,
+                                          expand_ids=expand_ids, token_budget=token_budget,
+                                          format=format)["result"]
+
+    def explain(self, query: str = "", project: str = "") -> str:
+        return daemon_client.explain(query=query, project=project)["result"]
+
+
+def create_server(service=None) -> MCPServer:
+    """Build an MCP server. Defaults to the daemon thin client (DaemonService);
+    pass an in-process MemoryService for tests."""
+    service = service if service is not None else DaemonService()
     server = MCPServer("mmem")
 
     @server.tool(name="memory_observe")
@@ -114,10 +150,8 @@ def create_server(service: MemoryService | None = None) -> MCPServer:
 
 
 def main() -> None:
-    config = Config.from_env()
-    service = MemoryService(config=config)
     logger.info("Starting mmem MCP server (stdio) with tools: %s", ", ".join(TOOL_NAMES))
-    create_server(service).run(transport="stdio")
+    create_server().run(transport="stdio")  # thin client -> mmem daemon
 
 
 if __name__ == "__main__":
