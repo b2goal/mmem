@@ -79,6 +79,16 @@ class ProjectIndexer:
         logger.info("index.update: %-28s %8.1f ms", name, elapsed)
         return time.perf_counter()
 
+    def _write_hierarchy(self, project: str, payload: dict) -> None:
+        """Atomic hierarchy.json write (tmp + os.replace) so a mid-write crash
+        never leaves a torn JSON that recall would fail to parse."""
+        import os
+
+        path = self._hierarchy_path(project)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+
     def _hierarchy_path(self, project: str) -> Path:
         path = self.root / "projects" / safe_component(project)
         path.mkdir(parents=True, exist_ok=True)
@@ -120,10 +130,7 @@ class ProjectIndexer:
             dense_meta = self.dense_store.build(project, units)
             entity_meta = self.entity_vectors.build(project, snapshot.entities)
 
-        self._hierarchy_path(project).write_text(
-            json.dumps(hierarchy.to_dict(), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        self._write_hierarchy(project, hierarchy.to_dict())
         return IndexStats(
             project=project,
             units=len(units),
@@ -228,10 +235,7 @@ class ProjectIndexer:
                 entity_meta = self.entity_vectors.build(project, snapshot.entities)
                 t0 = self._stage("entity build (full fallback)", t0)
 
-        self._hierarchy_path(project).write_text(
-            json.dumps(hierarchy.to_dict(), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        self._write_hierarchy(project, hierarchy.to_dict())
         self._stage("write hierarchy.json", t0)
         logger.info(
             "index.update: done in %.1f ms (units=%d dense=%s entity=%s)",

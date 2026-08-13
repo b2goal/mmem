@@ -96,8 +96,8 @@ def _http(port: int, method: str, path: str, token: str | None = None,
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:300]
         raise DaemonError(f"daemon HTTP {exc.code} on {path}: {detail}") from exc
-    except urllib.error.URLError as exc:
-        raise DaemonError(f"daemon unreachable on {path}: {exc.reason}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise DaemonError(f"daemon unreachable on {path}: {exc}") from exc
     except json.JSONDecodeError as exc:  # pragma: no cover - defensive
         raise DaemonError(f"daemon returned non-JSON on {path}") from exc
 
@@ -107,11 +107,24 @@ def health(port: int | None = None, timeout: float = 3.0) -> dict | None:
     port = port or daemon_port()
     try:
         body = _http(port, "GET", "/health", timeout=timeout)
-    except DaemonError:
+    except Exception:
         return None
     if body.get("service") != SERVICE:
         return None
     return body
+
+
+def _kill_pid(pid: int) -> None:
+    """Best-effort terminate of a stale daemon pid holding the port."""
+    if not pid or pid == os.getpid():
+        return
+    try:
+        import signal
+
+        os.kill(pid, signal.SIGTERM)
+    except (OSError, PermissionError):
+        pass
+    time.sleep(0.5)
 
 
 def ensure(timeout: float = _START_TIMEOUT_S) -> tuple[int, str]:
@@ -121,6 +134,7 @@ def ensure(timeout: float = _START_TIMEOUT_S) -> tuple[int, str]:
         h = health(int(loc["port"]))
         if h:
             return int(loc["port"]), str(loc["token"])
+        _kill_pid(int(loc.get("pid") or 0))  # stale daemon may still hold the port
 
     _unlink_locator()  # stale locator (dead daemon or foreign service on the port)
     spawn_daemon()
@@ -157,7 +171,7 @@ def spawn_daemon() -> None:
 
 
 def request(method: str, path: str, payload: dict | None = None,
-            timeout: float = 60.0) -> dict:
+            timeout: float = 120.0) -> dict:
     port, token = ensure()
     return _http(port, method, path, token=token, payload=payload, timeout=timeout)
 

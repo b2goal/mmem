@@ -208,6 +208,14 @@ class Daemon:
         if self.idle_minutes > 0:
             threading.Thread(target=self._idle_loop, name="mmem-idle", daemon=True).start()
         self.write_locator()
+        # Warm the embedder before serving: index updates then run in ~100-500ms
+        # instead of stalling recall behind a 10-15s cold model load.
+        try:
+            from mmem.embed import get_embedder
+
+            logger.info("warming embedder (%s)...", get_embedder())
+        except Exception as exc:
+            logger.warning("embedder warm-up failed: %s", exc)
         logger.info("mmem daemon listening on 127.0.0.1:%s (pid=%s)", self.port, os.getpid())
         try:
             self.httpd.serve_forever()

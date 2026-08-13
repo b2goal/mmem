@@ -76,10 +76,23 @@ class EntityVectorStore:
         return self._meta_path(project).exists() and self._vectors_path(project).exists()
 
     def _write_vectors(self, project: str, entity_ids: list[str], vectors: list) -> None:
+        import os
+
         import numpy as np
 
-        self._ids_path(project).write_text(json.dumps(entity_ids), encoding="utf-8")
-        np.save(self._vectors_path(project), np.asarray(vectors, dtype=np.float32))
+        ids_path = self._ids_path(project)
+        vec_path = self._vectors_path(project)
+        tmp_ids = ids_path.with_name(ids_path.name + ".tmp")
+        tmp_vec = vec_path.with_name(vec_path.name + ".tmp")
+        try:
+            tmp_ids.write_text(json.dumps(entity_ids), encoding="utf-8")
+            with open(tmp_vec, "wb") as fh:  # np.save appends ".npy" to other names
+                np.save(fh, np.asarray(vectors, dtype=np.float32))
+            os.replace(tmp_vec, vec_path)
+            os.replace(tmp_ids, ids_path)
+        finally:
+            tmp_ids.unlink(missing_ok=True)
+            tmp_vec.unlink(missing_ok=True)
 
     def _read_vectors(self, project: str) -> tuple[list[str], list[list[float]]]:
         npy_path = self._vectors_path(project)
