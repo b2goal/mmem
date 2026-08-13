@@ -186,25 +186,26 @@ class DualViewRetriever:
 
     def _mask_hits(self, hits: list[RecallHit], unit_map: dict[str, TraceUnit],
                    *, include_invalid: bool, include_meta: bool) -> list[RecallHit]:
-        """Drop inactive / meta units, then slice to the original limit; when a
-        query matched ONLY superseded units, resolve the best chain to its live
-        replacement and return it with the supersedes marker."""
+        """Drop inactive / meta units, then slice to the original limit. When a
+        superseded unit is the best lexical match — no active match, or one it
+        clearly dominates — resolve its chain to the live replacement and
+        return it with the supersedes marker."""
         kept = [h for h in hits if self._keep(h.unit, include_invalid=include_invalid,
                                               include_meta=include_meta)]
-        if kept:
-            return kept
         superseded = [
             h for h in hits
             if h.unit.status == "superseded" and not include_invalid
         ]
-        if not superseded:
-            return []
-        best = max(superseded, key=lambda h: h.score)
-        resolved = self._resolve_superseded(best.unit.id, unit_map)
-        if resolved is None:
-            return []
-        return [RecallHit(unit=resolved, score=best.score, supersedes=best.unit.id,
-                          supersedes_reason=best.unit.invalidated_reason)]
+        if superseded:
+            best_sup = max(superseded, key=lambda h: h.score)
+            best_act = max(kept, key=lambda h: h.score, default=None)
+            if best_act is None or best_sup.score > best_act.score:
+                resolved = self._resolve_superseded(best_sup.unit.id, unit_map)
+                if resolved is not None:
+                    return [RecallHit(unit=resolved, score=best_sup.score,
+                                      supersedes=best_sup.unit.id,
+                                      supersedes_reason=best_sup.unit.invalidated_reason)]
+        return kept
 
     def recall(
         self,
@@ -330,18 +331,26 @@ class DualViewRetriever:
         kept_lex = [uid for uid in lex if self._keep(unit_map[uid],
                                                      include_invalid=include_invalid,
                                                      include_meta=include_meta)]
-        if not kept_lex and lex:
-            # Every lexical match is hidden (superseded/invalid/meta). If a
-            # superseded unit is the match, resolve its chain to the live
-            # replacement (with marker); otherwise the query's answer is
-            # intentionally hidden — never return propagated noise instead.
-            superseded_lex = [uid for uid in lex if unit_map[uid].status == "superseded"]
-            if superseded_lex:
-                top = max(superseded_lex, key=lex.get)
-                resolved = self._resolve_superseded(top, unit_map)
+        superseded_lex = [uid for uid in lex if unit_map[uid].status == "superseded"]
+        if superseded_lex:
+            # Resolve when the best superseded lexical match strictly outscores
+            # the best active one — the query is really about the old fact
+            # (its replacement must surface with a marker instead of being
+            # buried under weaker active echoes). Ties (old and new fact share
+            # the same wording) keep normal ranking so a direct live match is
+            # not mislabelled as a chain resolution.
+            best_sup = max(superseded_lex, key=lex.get)
+            best_act = max(kept_lex, key=lex.get, default=None)
+            if best_act is None or lex[best_sup] > lex[best_act]:
+                resolved = self._resolve_superseded(best_sup, unit_map)
                 if resolved is not None:
-                    return [RecallHit(unit=resolved, score=lex[top], supersedes=top,
-                                      supersedes_reason=unit_map[top].invalidated_reason)]
+                    return [RecallHit(unit=resolved, score=lex[best_sup],
+                                      supersedes=best_sup,
+                                      supersedes_reason=unit_map[best_sup].invalidated_reason)]
+        if not kept_lex and lex:
+            # Every lexical match is hidden and no resolvable superseded chain
+            # (cycle / invalid successor) — the answer is intentionally hidden;
+            # never return propagated noise instead.
             return []
         return rank_hits(scored, unit_map, limit=limit)
 

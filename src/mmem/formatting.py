@@ -35,11 +35,13 @@ def format_recall_hits(
                 note = f" — {hit.supersedes_reason}" if hit.supersedes_reason else ""
                 parts.append(
                     f"From session {hit.unit.session_id} at {hit.unit.timestamp} "
+                    f"(observation_id: {hit.unit.id}) "
                     f"(superseded: {hit.supersedes}{note}): {hit.unit.content}"
                 )
             else:
                 parts.append(
-                    f"From session {hit.unit.session_id} at {hit.unit.timestamp}: {hit.unit.content}"
+                    f"From session {hit.unit.session_id} at {hit.unit.timestamp} "
+                    f"(observation_id: {hit.unit.id}): {hit.unit.content}"
                 )
         return "\n\n".join(parts)
 
