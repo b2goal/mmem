@@ -82,10 +82,10 @@ Shipped: MCP stdio server (`create_server(service)` factory), CLI (`observe/impo
 ## Phase 5 — Cursor hooks (auto-ingest; dogfooding enabler)
 
 > **Reasonix edition (đang chạy trước — repo này dùng Reasonix):** kế hoạch + trạng thái
-> chi tiết tại `docs/REASONIX-AUTO-INGEST.md`. Đã xong: bridge 13 events
+> chi tiết tại `docs/REASONIX-AUTO-INGEST.md` (đã review, APPROVED). Đã xong: bridge 13 events
 > (`.reasonix/hooks/mmem-reasonix.py`), settings wiring (commit `0e8ac20`), inspect mode,
 > session-id mapping, trust; đã xóa hooks agentmemory (backup trong `~/.reasonix`).
-> Còn lại: restart để kích hoạt, batch import transcript cũ (`mmem import-reasonix`).
+> Còn lại: restart để kích hoạt. (Batch import transcript cũ đã bỏ — chưa cần thiết.)
 
 **Goal:** every dev session (starting with mmem's own repo) auto-populates traces with zero manual `memory_observe`.
 
