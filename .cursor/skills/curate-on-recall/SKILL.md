@@ -31,8 +31,14 @@ and the hits show:
 | Meta-envelope noise (`[memory_*] args=…`) | invalidate | `memory_invalidate(observation_id=<id>, reason="meta-envelope noise")` |
 | Garbage (wrong/dup/noise) | invalidate | `memory_invalidate(observation_id=<id>, reason="<why it's garbage>")` |
 | Contradiction — replacement **already exists** | supersede old → new | `memory_invalidate(observation_id=<old>, reason="contradicts <new>; new wins", superseded_by=<new>)` |
-| Contradiction — you save the replacement now | save + supersede | `memory_save(content=<new truth>, supersedes=<old>)` (optionally `session_id=<current>`) |
+| Contradiction — you save the replacement now | save + supersede | `memory_save(content=<new truth>, supersedes=<old>, supersedes_reason="<why>")` (optionally `session_id=<current>`) |
 | Old fact replaced by a newer milestone/version | supersede | same as contradiction — keep the chain, don't destroy history |
+
+**Always write `supersedes_reason`** (the LLM's "why"): it's stored in the old
+unit's audit trail AND shown to future recalls in the marker
+`(superseded: <id> — <reason>)`, so the next agent sees why the fact changed
+without re-deriving it. When omitted, an automatic "superseded by newer save
+<id>" note is used — good enough for audit, but your reason is more useful.
 
 ## Rules (guardrails)
 
@@ -78,7 +84,8 @@ memory_invalidate(observation_id=<meta id>, reason="meta-envelope noise")
 memory_save(
   content="Phase 5A daemon LIVE: HEAD 4b2af77, 73/73 tests, index 387/387",
   session_id=<current>, project="mmem",
-  supersedes=<old milestone id>)
+  supersedes=<old milestone id>,
+  supersedes_reason="HEAD moved fae0df3 -> 4b2af77 (turn dedup + pythonw spawn)")
 ```
 
 After that, `recall("trạng thái mới nhất")` returns the current milestone

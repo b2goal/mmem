@@ -164,6 +164,33 @@ def test_invalid_wins_over_chain(service: MemoryService, retriever: DualViewRetr
     assert retriever.recall("windows driver status gpu", project="demo") == []
 
 
+def test_supersedes_reason_stored_and_shown_in_marker(service: MemoryService,
+                                                      retriever: DualViewRetriever) -> None:
+    a = observe(service.store, content="old plan: use JWT for auth", session_id="s1",
+                project="demo").id
+    b = service.save_memory(content="new plan: use OAuth2 for auth", session_id="s1",
+                            project="demo", supersedes=a,
+                            supersedes_reason="JWT deprecated, OAuth2 adopted")
+    assert service.store.get_status(a)["invalidated_reason"] == "JWT deprecated, OAuth2 adopted"
+    hits = retriever.recall("old JWT", project="demo")
+    assert len(hits) == 1 and hits[0].unit.id == b and hits[0].supersedes == a
+    assert hits[0].supersedes_reason == "JWT deprecated, OAuth2 adopted"
+    # formatter surfaces the reason in the marker
+    from mmem.formatting import format_recall_hits
+
+    text = format_recall_hits(hits, format="compact")
+    assert "JWT deprecated" in text and "superseded:" in text
+
+
+def test_supersedes_reason_fallback_auto(service: MemoryService) -> None:
+    a = observe(service.store, content="old milestone fact", session_id="s1",
+                project="demo").id
+    b = service.save_memory(content="new milestone fact", session_id="s1",
+                            project="demo", supersedes=a)
+    reason = service.store.get_status(a)["invalidated_reason"]
+    assert reason == f"superseded by newer save {b}"
+
+
 def test_smart_search_expand_ids_honours_status(service: MemoryService) -> None:
     a = observe(service.store, content="status of service alpha", session_id="s1", project="demo").id
     b = service.save_memory(content="status of service alpha v2", session_id="s1",
