@@ -271,9 +271,16 @@ class MemoryService:
         if query and isinstance(self.retriever, DualViewRetriever):
             payload["dual_view"] = self.retriever.explain(query, project=project_name).to_dict()
         # Phase 5B: expose curation status so agents can judge index hygiene.
+        # active = total units minus sidecar-inactive (the sidecar itself only
+        # counts units whose status left the default, so its own 'active' row
+        # count is meaningless as a health metric).
         counts = self.store.status_counts(project_name)
-        payload["status"] = counts
-        units = len(self.store.load_units(project=project_name))
         inactive = counts["superseded"] + counts["invalid"]
+        units = len(self.store.load_units(project=project_name))
+        payload["status"] = {
+            "active": max(0, units - inactive),
+            "superseded": counts["superseded"],
+            "invalid": counts["invalid"],
+        }
         payload["invalid_ratio"] = round(inactive / units, 4) if units else 0.0
         return json.dumps(payload, ensure_ascii=False, indent=2)

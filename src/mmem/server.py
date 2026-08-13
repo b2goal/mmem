@@ -250,13 +250,19 @@ class Daemon:
                         for _ in open(f, encoding="utf-8", errors="replace")) if (pdir / "traces").exists() else 0
                 units += n
                 counts = store.status_counts(project)
+                inactive = counts["superseded"] + counts["invalid"]
+                status = {
+                    "active": max(0, n - inactive),
+                    "superseded": counts["superseded"],
+                    "invalid": counts["invalid"],
+                }
                 for key in total_status:
-                    total_status[key] += counts[key]
+                    total_status[key] += status[key]
                 projects[project] = {
                     "units": n,
                     "dense_indexed": _len_ids(pdir / "dense_unit_ids.json"),
                     "dense_backend": _read_meta(pdir / "dense_meta.json"),
-                    "status": counts,
+                    "status": status,
                 }
         inactive_total = total_status["superseded"] + total_status["invalid"]
         return {

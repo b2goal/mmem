@@ -24,10 +24,20 @@ def daemon_env(tmp_path, monkeypatch):
     daemon = Daemon(port=0, idle_minutes=0)
     thread = threading.Thread(target=daemon.start, daemon=True)
     thread.start()
+    # Wait for the EPHEMERAL daemon (port from the locator), not the default
+    # daemon_port(): with MMEM_DAEMON_PORT unset a health() poll on 3122 could
+    # return a real daemon and let tests fire before this in-process daemon is
+    # actually serving (intermittent 401/connection races).
     deadline = time.monotonic() + 15
-    while time.monotonic() < deadline and client.health() is None:
+    while time.monotonic() < deadline:
+        try:
+            loc = json.loads((tmp_path / "daemon.json").read_text(encoding="utf-8"))
+        except Exception:
+            loc = None
+        if loc and client.health(int(loc["port"]), timeout=1.0) is not None:
+            break
         time.sleep(0.1)
-    assert client.health() is not None, "daemon did not come up"
+    assert loc and client.health(int(loc["port"]), timeout=1.0) is not None, "daemon did not come up"
     yield daemon
     daemon.request_shutdown()
     thread.join(timeout=10)

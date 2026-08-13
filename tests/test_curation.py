@@ -206,5 +206,5 @@ def test_explain_exposes_status_counts(service: MemoryService) -> None:
     bad = observe(service.store, content="unit two", session_id="s1", project="demo").id
     service.invalidate(observation_id=bad, reason="noise")
     payload = json.loads(service.explain(query="unit", project="demo"))
-    assert payload["status"]["invalid"] == 1
+    assert payload["status"] == {"active": 1, "superseded": 0, "invalid": 1}
     assert payload["invalid_ratio"] == pytest.approx(0.5)

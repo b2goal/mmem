@@ -131,35 +131,43 @@ def _cmd_invalidate(args: argparse.Namespace) -> int:
     if not args.reason:
         _print("error: --reason is required (audit trail)")
         return 1
-    if _daemon_mode(args):
-        resp = daemon_client.invalidate(
-            observation_id=args.observation_id, reason=args.reason,
-            superseded_by=args.superseded_by or "", session_id=args.session_id,
-        )
-    else:
-        service = MemoryService()
-        service.invalidate(
-            observation_id=args.observation_id, reason=args.reason,
-            superseded_by=args.superseded_by or "", session_id=args.session_id,
-        )
-        resp = {"ok": True}
+    try:
+        if _daemon_mode(args):
+            resp = daemon_client.invalidate(
+                observation_id=args.observation_id, reason=args.reason,
+                superseded_by=args.superseded_by or "", session_id=args.session_id,
+            )
+        else:
+            service = MemoryService()
+            service.invalidate(
+                observation_id=args.observation_id, reason=args.reason,
+                superseded_by=args.superseded_by or "", session_id=args.session_id,
+            )
+            resp = {"ok": True}
+    except (ValueError, daemon_client.DaemonError) as exc:
+        _print(f"error: {exc}")
+        return 1
     _print(json.dumps(resp))
     return 0
 
 
 def _cmd_reactivate(args: argparse.Namespace) -> int:
-    if _daemon_mode(args):
-        resp = daemon_client.reactivate(
-            observation_id=args.observation_id, session_id=args.session_id,
-            reason=args.reason or "reactivated by agent",
-        )
-    else:
-        service = MemoryService()
-        service.reactivate(
-            observation_id=args.observation_id, session_id=args.session_id,
-            reason=args.reason or "reactivated by agent",
-        )
-        resp = {"ok": True}
+    try:
+        if _daemon_mode(args):
+            resp = daemon_client.reactivate(
+                observation_id=args.observation_id, session_id=args.session_id,
+                reason=args.reason or "reactivated by agent",
+            )
+        else:
+            service = MemoryService()
+            service.reactivate(
+                observation_id=args.observation_id, session_id=args.session_id,
+                reason=args.reason or "reactivated by agent",
+            )
+            resp = {"ok": True}
+    except (ValueError, daemon_client.DaemonError) as exc:
+        _print(f"error: {exc}")
+        return 1
     _print(json.dumps(resp))
     return 0
 
