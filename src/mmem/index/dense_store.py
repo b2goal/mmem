@@ -71,10 +71,34 @@ class DenseStore:
         return self._meta_path(project).exists() and self._vectors_path(project).exists()
 
     def _write_vectors(self, project: str, unit_ids: list[str], vectors: list) -> None:
+        """Write ids + .npy vectors atomically (tmp + os.replace).
+
+        Previously np.save wrote the .npy in place — a crash mid-write (e.g. the
+        OpenVINO GPU plugin's uncatchable 0xC0000409 abort during a batch embed)
+        would leave a truncated/corrupt vector file. Both files now land via a
+        temp file on the same volume and are swapped with os.replace (atomic on
+        Windows); vectors go first so the read path (which checks both files
+        exist) never sees a new ids file with an old vector matrix.
+        """
+        import os
+
         import numpy as np
 
-        self._ids_path(project).write_text(json.dumps(unit_ids), encoding="utf-8")
-        np.save(self._vectors_path(project), np.asarray(vectors, dtype=np.float32))
+        ids_path = self._ids_path(project)
+        vec_path = self._vectors_path(project)
+        tmp_ids = ids_path.with_name(ids_path.name + ".tmp")
+        tmp_vec = vec_path.with_name(vec_path.name + ".tmp")
+        try:
+            tmp_ids.write_text(json.dumps(unit_ids), encoding="utf-8")
+            # np.save appends ".npy" when the target name doesn't end in .npy —
+            # pass a binary handle so the .tmp name is written verbatim.
+            with open(tmp_vec, "wb") as fh:
+                np.save(fh, np.asarray(vectors, dtype=np.float32))
+            os.replace(tmp_vec, vec_path)
+            os.replace(tmp_ids, ids_path)
+        finally:
+            tmp_ids.unlink(missing_ok=True)
+            tmp_vec.unlink(missing_ok=True)
 
     def _read_vectors(self, project: str) -> tuple[list[str], list[list[float]]]:
         """Read (unit_ids, vectors). Falls back to the legacy JSON payload and
