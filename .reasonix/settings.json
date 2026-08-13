@@ -1,0 +1,68 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "command": ".venv\\Scripts\\python.exe .reasonix\\hooks\\mmem-reasonix.py",
+        "cwd": "D:\\source\\mmem",
+        "description": "mmem: session start marker",
+        "timeout": 5000
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "command": ".venv\\Scripts\\python.exe .reasonix\\hooks\\mmem-reasonix.py",
+        "cwd": "D:\\source\\mmem",
+        "description": "mmem: record user prompt",
+        "timeout": 5000
+      }
+    ],
+    "PostToolUse": [
+      {
+        "command": ".venv\\Scripts\\python.exe .reasonix\\hooks\\mmem-reasonix.py",
+        "cwd": "D:\\source\\mmem",
+        "description": "mmem: record tool call + result",
+        "timeout": 10000
+      }
+    ],
+    "Stop": [
+      {
+        "command": ".venv\\Scripts\\python.exe .reasonix\\hooks\\mmem-reasonix.py",
+        "cwd": "D:\\source\\mmem",
+        "description": "mmem: record assistant turn",
+        "timeout": 10000
+      }
+    ],
+    "SubagentStop": [
+      {
+        "command": ".venv\\Scripts\\python.exe .reasonix\\hooks\\mmem-reasonix.py",
+        "cwd": "D:\\source\\mmem",
+        "description": "mmem: record subagent result",
+        "timeout": 10000
+      }
+    ],
+    "Notification": [
+      {
+        "command": ".venv\\Scripts\\python.exe .reasonix\\hooks\\mmem-reasonix.py",
+        "cwd": "D:\\source\\mmem",
+        "description": "mmem: record notification",
+        "timeout": 5000
+      }
+    ],
+    "PreCompact": [
+      {
+        "command": ".venv\\Scripts\\python.exe .reasonix\\hooks\\mmem-reasonix.py",
+        "cwd": "D:\\source\\mmem",
+        "description": "mmem: record compaction trigger",
+        "timeout": 10000
+      }
+    ],
+    "SessionEnd": [
+      {
+        "command": ".venv\\Scripts\\python.exe .reasonix\\hooks\\mmem-reasonix.py",
+        "cwd": "D:\\source\\mmem",
+        "description": "mmem: session end marker",
+        "timeout": 10000
+      }
+    ]
+  }
+}

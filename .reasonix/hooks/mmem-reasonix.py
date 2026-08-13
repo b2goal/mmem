@@ -1,0 +1,153 @@
+#!/usr/bin/env python
+"""Reasonix hook bridge -> mmem (Zero-Mem). Reads a Reasonix hook payload (JSON on
+stdin) and appends a trace unit to the mmem store.
+
+Convention mirrors the agentmemory reasonix-bridge.mjs:
+  * session_id = latest Reasonix transcript filename (%APPDATA%\\reasonix\\sessions
+    or ~\\.reasonix\\sessions), so mmem sessions map 1:1 to Reasonix sessions
+    (fallback: reasonix-<YYYYMMDD-HHMMSS>).
+  * project    = git-root basename of the payload cwd.
+
+Events ingested: UserPromptSubmit, PostToolUse, Stop, SubagentStop, Notification,
+PreCompact, SessionStart/SessionEnd (markers). PreToolUse / PostLLMCall are
+skipped (noise). Writes directly to the store (no MCP/tool call) so hooks never
+re-trigger themselves. Exit 0 always (never gates the agent loop).
+"""
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+sys.stdout.reconfigure(encoding="utf-8")
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")  # Windows pipes default to cp1252
+
+SESSIONS_DIRS = [
+    Path(os.environ.get("APPDATA", "")) / "reasonix" / "sessions",
+    Path.home() / ".reasonix" / "sessions",
+]
+
+
+def latest_session_id() -> str | None:
+    best, best_mtime = None, 0.0
+    for d in SESSIONS_DIRS:
+        try:
+            for e in d.iterdir():
+                if not e.name.endswith(".jsonl") or any(
+                    s in e.name for s in (".bak", ".meta", ".events", ".display")
+                ):
+                    continue
+                mtime = e.stat().st_mtime
+                if mtime > best_mtime:
+                    best_mtime, best = mtime, e.stem
+        except OSError:
+            continue
+    return best
+
+
+def session_id() -> str:
+    sid = latest_session_id()
+    if sid:
+        return sid
+    return "reasonix-" + datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def git_root(cwd: str) -> Path:
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=cwd or os.getcwd(),
+            capture_output=True,
+            timeout=1,
+        )
+        if out.returncode == 0:
+            return Path(out.stdout.decode().strip())
+    except Exception:
+        pass
+    return Path(cwd or os.getcwd())
+
+
+def truncate(s, n: int) -> str:
+    s = str(s)
+    return s if len(s) <= n else s[:n] + f"...<truncated {len(s)-n} chars>"
+
+
+def main() -> int:
+    raw = sys.stdin.read()
+    if not raw.strip():
+        return 0
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return 0
+
+    event = payload.get("event")
+    if event not in ("SessionStart", "SessionEnd", "UserPromptSubmit", "PostToolUse",
+                     "Stop", "SubagentStop", "Notification", "PreCompact"):
+        return 0  # PreToolUse / PostLLMCall / unknown -> skip silently
+
+    cwd = payload.get("cwd") or os.getcwd()
+    root = git_root(cwd)
+    if os.environ.get("MMEM_HOOK_DEBUG"):
+        print(f"[mmem-reasonix] event={event} cwd={cwd!r} root={root} sid={session_id()[:24]}", file=sys.stderr)
+    project = root.name or "default"
+    sid = session_id()
+    meta = {"event": event, "cwd": cwd, "turn": payload.get("turn")}
+
+    def emit(hook_type: str, content: str, extra: dict | None = None) -> None:
+        try:
+            from mmem.ingest import observe
+            from mmem.store import TraceStore
+
+            store = TraceStore(root=root / ".mmem-data")
+            observe(
+                store,
+                content=content,
+                session_id=sid,
+                project=project,
+                hook_type=hook_type,
+                metadata={"source": "reasonix-hook", **(extra or {})},
+            )
+        except Exception as exc:  # never break the agent loop over memory
+            print(f"[mmem-reasonix] observe failed: {exc}", file=sys.stderr)
+        else:
+            if os.environ.get("MMEM_HOOK_DEBUG"):
+                print(f"[mmem-reasonix] wrote {hook_type} sid={sid[:24]} project={project} root={root}", file=sys.stderr)
+
+    if event == "UserPromptSubmit":
+        emit("user_prompt", truncate(payload.get("prompt", ""), 4000), meta)
+    elif event == "PostToolUse":
+        args = payload.get("toolArgs")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except Exception:
+                pass
+        args_json = truncate(json.dumps(args, ensure_ascii=False), 800)
+        result = truncate(payload.get("toolResult", ""), 1500)
+        tool = payload.get("toolName", "?")
+        emit(
+            "observation",
+            f"[{tool}] args={args_json}",
+            {**meta, "tool": tool, "args": args_json, "result": result},
+        )
+    elif event == "Stop":
+        emit("assistant_response", truncate(payload.get("lastAssistantText", ""), 4000), meta)
+    elif event == "SubagentStop":
+        emit("assistant_response", truncate(payload.get("lastAssistantText", ""), 4000),
+             {**meta, "subagent": True})
+    elif event == "Notification":
+        emit("observation", truncate(payload.get("message", ""), 1000), meta)
+    elif event == "PreCompact":
+        emit("observation", f"[precompact {payload.get('trigger', '')}]", meta)
+    elif event == "SessionStart":
+        emit("observation", "[reasonix session start]", meta)
+    elif event == "SessionEnd":
+        emit("observation", "[reasonix session end]", meta)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
