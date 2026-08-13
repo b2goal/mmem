@@ -19,7 +19,10 @@ def format_recall_hits(
     if format == "compact":
         lines = []
         for hit in hits:
-            marker = f" (superseded: {hit.supersedes[:8]})" if hit.supersedes else ""
+            marker = ""
+            if hit.supersedes:
+                note = f" — {hit.supersedes_reason[:60]}" if hit.supersedes_reason else ""
+                marker = f" (superseded: {hit.supersedes[:8]}{note})"
             lines.append(
                 f"- [{hit.unit.id[:8]}] score={hit.score:.3f}{marker} {hit.unit.content[:160]}"
             )
@@ -29,9 +32,10 @@ def format_recall_hits(
         parts = []
         for hit in hits:
             if hit.supersedes:
+                note = f" — {hit.supersedes_reason}" if hit.supersedes_reason else ""
                 parts.append(
                     f"From session {hit.unit.session_id} at {hit.unit.timestamp} "
-                    f"(superseded: {hit.supersedes}): {hit.unit.content}"
+                    f"(superseded: {hit.supersedes}{note}): {hit.unit.content}"
                 )
             else:
                 parts.append(
@@ -51,6 +55,7 @@ def format_recall_hits(
             "content": hit.unit.content,
             "metadata": hit.unit.metadata,
             "supersedes": hit.supersedes,
+            "supersedes_reason": hit.supersedes_reason,
         }
         for hit in hits
     ]

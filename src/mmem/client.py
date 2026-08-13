@@ -197,11 +197,11 @@ def observe(*, content: str, session_id: str, project: str,
 
 def save(*, content: str, session_id: str = "manual", project: str = "",
          memory_type: str = "fact", concepts: str = "", files: str = "",
-         supersedes: str = "") -> dict:
+         supersedes: str = "", supersedes_reason: str = "") -> dict:
     return request("POST", "/save", {
         "content": content, "session_id": session_id, "project": project,
         "memory_type": memory_type, "concepts": concepts, "files": files,
-        "supersedes": supersedes,
+        "supersedes": supersedes, "supersedes_reason": supersedes_reason,
     })
 
 

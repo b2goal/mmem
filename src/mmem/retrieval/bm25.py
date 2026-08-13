@@ -24,6 +24,9 @@ class RecallHit:
     # whose id it carries (chain resolution), rendered as a marker by the
     # formatter so agents know they are reading a substituted fact.
     supersedes: str | None = None
+    # Phase 5B: the agent-provided reason the superseded unit was replaced
+    # (sidecar invalidated_reason) — shown next to the marker.
+    supersedes_reason: str | None = None
 
 
 def _overlap_score(query_tokens: list[str], doc_tokens: list[str]) -> float:

@@ -454,7 +454,8 @@ def make_handler(daemon: Daemon):
                         content=body.get("content", ""), session_id=body.get("session_id", "manual"),
                         project=body.get("project", ""), memory_type=body.get("memory_type", "fact"),
                         concepts=body.get("concepts", ""), files=body.get("files", ""),
-                        supersedes=body.get("supersedes", ""))
+                        supersedes=body.get("supersedes", ""),
+                        supersedes_reason=body.get("supersedes_reason", ""))
                     self._send(200, {"observation_id": uid})
                 elif path == "/invalidate":
                     daemon.invalidate(

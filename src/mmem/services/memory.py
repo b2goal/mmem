@@ -96,6 +96,7 @@ class MemoryService:
         concepts: str = "",
         files: str = "",
         supersedes: str = "",
+        supersedes_reason: str = "",
     ) -> str:
         metadata = {
             "memory_type": memory_type,
@@ -113,15 +114,18 @@ class MemoryService:
             metadata=metadata,
         )
         # Phase 5B: this save replaces an older unit — mark it superseded so
-        # recall resolves chains to the newest live fact.
+        # recall resolves chains to the newest live fact. The agent (LLM) can
+        # pass supersedes_reason (shown in the recall marker); fall back to an
+        # automatic note so the audit trail is never empty.
         supersedes = (supersedes or "").strip()
         if supersedes:
+            reason = (supersedes_reason or "").strip() or f"superseded by newer save {unit_id}"
             self.store.set_status(
                 supersedes,
                 project_name,
                 "superseded",
                 superseded_by=unit_id,
-                reason=f"superseded by newer save {unit_id}",
+                reason=reason,
                 invalidated_by=session_id,
             )
         return unit_id
@@ -237,7 +241,8 @@ class MemoryService:
                 if unit.status == "superseded" and not include_invalid:
                     resolved = self.retriever._resolve_superseded(unit.id, unit_map)
                     if resolved is not None:
-                        hits.append(RecallHit(unit=resolved, score=0.0, supersedes=unit.id))
+                        hits.append(RecallHit(unit=resolved, score=0.0, supersedes=unit.id,
+                                              supersedes_reason=unit.invalidated_reason))
                         existing.add(resolved.id)
                         continue
                     raise ValueError(

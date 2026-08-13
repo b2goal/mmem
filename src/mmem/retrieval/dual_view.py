@@ -203,7 +203,8 @@ class DualViewRetriever:
         resolved = self._resolve_superseded(best.unit.id, unit_map)
         if resolved is None:
             return []
-        return [RecallHit(unit=resolved, score=best.score, supersedes=best.unit.id)]
+        return [RecallHit(unit=resolved, score=best.score, supersedes=best.unit.id,
+                          supersedes_reason=best.unit.invalidated_reason)]
 
     def recall(
         self,
@@ -339,7 +340,8 @@ class DualViewRetriever:
                 top = max(superseded_lex, key=lex.get)
                 resolved = self._resolve_superseded(top, unit_map)
                 if resolved is not None:
-                    return [RecallHit(unit=resolved, score=lex[top], supersedes=top)]
+                    return [RecallHit(unit=resolved, score=lex[top], supersedes=top,
+                                      supersedes_reason=unit_map[top].invalidated_reason)]
             return []
         return rank_hits(scored, unit_map, limit=limit)
 

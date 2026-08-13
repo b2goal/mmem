@@ -26,10 +26,11 @@ class DaemonService:
         return resp["observation_id"]
 
     def save_memory(self, *, content, session_id="manual", project="",
-                    memory_type="fact", concepts="", files="", supersedes="") -> str:
+                    memory_type="fact", concepts="", files="", supersedes="",
+                    supersedes_reason="") -> str:
         resp = daemon_client.save(content=content, session_id=session_id, project=project,
                                   memory_type=memory_type, concepts=concepts, files=files,
-                                  supersedes=supersedes)
+                                  supersedes=supersedes, supersedes_reason=supersedes_reason)
         return resp["observation_id"]
 
     def invalidate(self, *, observation_id, reason, superseded_by="",
@@ -107,12 +108,15 @@ def create_server(service=None) -> MCPServer:
         concepts: str = "",
         files: str = "",
         supersedes: str = "",
+        supersedes_reason: str = "",
     ) -> str:
         """Save a curated fact or decision with higher retrieval weight.
 
         Pass `supersedes=<observation_id>` when this save replaces an older
         unit — the old unit becomes superseded and recall resolves chains to
-        the newest live fact.
+        the newest live fact. `supersedes_reason` (why it was replaced) is
+        shown in the recall marker `(superseded: <id> — <reason>)`; when
+        omitted an automatic note is used.
         """
         observation_id = service.save_memory(
             content=content,
@@ -122,6 +126,7 @@ def create_server(service=None) -> MCPServer:
             concepts=concepts,
             files=files,
             supersedes=supersedes,
+            supersedes_reason=supersedes_reason,
         )
         return json.dumps({"observation_id": observation_id})
 
