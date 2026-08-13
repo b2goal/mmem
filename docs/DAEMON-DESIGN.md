@@ -40,8 +40,9 @@ ready (poll /health ≤ 30s) ──► request → response
 | Token | `secrets.token_urlsafe(32)`, sinh lần đầu, lưu locator; header `Authorization: Bearer` |
 | Start | `mmem server start` (foreground) / `--detach` (daemon) / **start-on-demand** qua `ensure()` |
 | Stop | `mmem server stop` → `POST /shutdown` (token); SIGTERM fallback |
-| Idle | `MMEM_DAEMON_IDLE_MINUTES` (default 60) — shutdown tự động sau N phút không request |
-| Crash | `ensure()` respawn khi `/health` fail; GPU abort (0xC0000409, không catch được) ⇒ daemon chết ⇒ respawn ở request kế (đã biết, workaround CPU cho batch dài) |
+| Idle | `MMEM_DAEMON_IDLE_MINUTES` (default **0 = không tự shutdown** trên máy dev — warm quan trọng hơn 1.3GB); nếu bật: **drain queue (`queue.join()`) TRƯỚC khi thoát** (cả idle lẫn `/shutdown`) |
+| Crash | `ensure()` respawn khi `/health` fail / không phải `service=="mmem-daemon"`; **unlink locator stale** trước khi spawn mới; GPU abort (0xC0000409, không catch được) ⇒ daemon chết ⇒ respawn ở request kế (workaround CPU cho batch dài) |
+| ensure() | retry + **exponential backoff**, verify `/health` (service + version) trước khi reuse; chỉ spawn `--detach` sau khi chắc chắn không có instance sống |
 
 ## 3. HTTP API (stdlib `http.server.ThreadingHTTPServer` — zero dep)
 
@@ -49,7 +50,7 @@ Base `http://127.0.0.1:<port>/`, JSON body, header `Authorization: Bearer <token
 
 | Endpoint | Body / params | Trả về | Ghi chú |
 |---|---|---|---|
-| `GET /health` | — | `{status, version, projects, units, uptime_ms}` | không cần token; dùng cho `ensure()` |
+| `GET /health` | — | `{service: "mmem-daemon", version, status, projects, units, uptime_ms}` | không cần token; **client verify `service=="mmem-daemon"`** trước khi tin (tránh gửi token cho app khác chiếm port) |
 | `POST /observe` | `{content, session_id, project, hook_type, source_type, metadata}` | `{observation_id}` | **write duy nhất** → append durable (~ms) + enqueue index; ACK ngay không chờ index |
 | `POST /save` | `{content, session_id, project, memory_type, concepts, files}` | `{observation_id}` | curated fact → như observe (source_type=curated) |
 | `GET /recall` | `query, limit, project, format` | hits (giống CLI) | BM25 luôn tươi; dense có thể lệch ≤ batch window |
@@ -84,20 +85,25 @@ IndexQueue ──► worker thread (daemon, model warm)
 - **Batch trigger** (kết hợp, chạy cái tới trước):
   - `MMEM_INDEX_BATCH_SECONDS` (default **5**): worker chờ tối đa 5s gom thêm units rồi chạy
   - `MMEM_INDEX_BATCH_SIZE` (default **20**): đủ 20 units pending thì chạy ngay
-  - Flush bắt buộc khi `/shutdown` (drain queue trước khi thoát)
+  - **Dedupe theo project**: worker drain toàn bộ queue rồi chạy **1 `update()`/project** (không chạy 1 lần/job)
+  - Flush bắt buộc khi `/shutdown` **và idle timer** (drain queue trước khi thoát)
 - **Backpressure:** queue bounded (default 10k jobs); đầy ⇒ vẫn append trace (không mất data),
-  log warning "index lag". `/stats` expose `queue_depth`, `pending_units`, `last_index_run`.
+  log warning "index lag". `/stats` expose `queue_depth`, `pending_units`, `last_index_run`;
+  **cảnh báo lag khi `queue_depth > 100`** (log + surface qua CLI).
 - **Consistency khi recall:** BM25 tự build on-the-fly từ store (luôn tươi); dense/graph có thể
   lệch ≤ batch window (~5s) — chấp nhận cho dogfood; document trong docstring recall.
 
-### 4.2 Locking
+### 4.2 Locking (2-lock model — không giữ lock trong lúc index)
 
-- **1 `threading.Lock`** cho append path (durable write + enqueue) — SQLite `BEGIN IMMEDIATE`
-  đã serialize cross-process (nếu CLI `--in-process` ghi song song).
-- **Worker** chạy `indexer.update()` độc lập; nếu trùng với request đọc index
-  (recall/explain) → `indexer.update` + `DualViewRetriever` dùng chung state ⇒ v1 cho recall
-  chờ qua cùng lock (đơn giản, dogfood scale OK); tối ưu RW-lock sau (ghi rõ trong code).
-- `keep_dense_backend=True` giữ nguyên — daemon chỉ có 1 embedder nên không bao giờ flip.
+- **`LOCK_APPEND`**: append trace vào SQLite/JSONL + enqueue job (~ms). Observe path **chỉ** giữ lock này → không bao giờ chờ index.
+- **`LOCK_INDEX`**: worker `indexer.update()` + recall/explain đọc dense/graph/BM25 cache. Worker tính embedding **không giữ LOCK_APPEND**; chỉ đụng LOCK_INDEX khi ghi/đọc index (không có "pointer swap" — indexer ghi xuống SQLite + .npy, không có object index trong memory).
+- Recall có thể chờ ≤ ~300ms nếu trùng lúc update đang chạy — chấp nhận (dogfood scale).
+- Cross-process: SQLite `BEGIN IMMEDIATE` giữ nguyên (CLI `--in-process` fallback vẫn an toàn).
+
+### 4.3 Atomic write + count-based reconcile (từ review 1B)
+
+- **Fix `DenseStore._write_vectors`**: ghi `.npy` qua file tạm rồi rename atomic (hiện tại `np.save` ghi thẳng → crash giữa chừng hỏng .npy). Fix 1 lần ở code chung, mọi path hưởng lợi.
+- **Reconcile KHÔNG dùng mtime** (NTFS buffering không tin cậy): so `sessions.observation_count` (SQLite) vs `len(dense_unit_ids)` — thiếu bao nhiêu thì `update()` embed bấy nhiêu. Áp dụng ở startup reconcile lẫn `/stats`.
 
 ## 5. Clients
 
@@ -137,10 +143,11 @@ Daemon là nơi duy nhất đọc config runtime; clients chỉ gửi request:
 ## 8. Tasks (thứ tự triển khai)
 
 1. `mmem/client.py` — HTTP client + `ensure()` (start-on-demand, locator, health poll, respawn)
-2. `mmem/server.py` — ThreadingHTTPServer, handlers, **IndexQueue + worker thread (debounce/count + flush shutdown + startup reconcile)**, write lock, single-instance, idle timer, `--detach`
-3. CLI: `mmem server start|stop|status` + route `observe/recall/sessions/index/explain` → client (+`--in-process`)
-4. MCP server → thin client (giữ tool surface)
-5. Hook bridge → `POST /observe` (bỏ ghi thẳng store) — mở FREEZE
-6. `POST /index/rebuild` 1 lần + verify done-when + tests (server, concurrency, batch, fallback)
+2. `mmem/server.py` — ThreadingHTTPServer, handlers, **IndexQueue + worker thread (debounce/count + dedupe/project + flush shutdown&idle + startup reconcile count-based)**, **2-lock (LOCK_APPEND/LOCK_INDEX)**, single-instance (bind-first), idle timer (default 0), `--detach`
+3. **Fix `DenseStore._write_vectors` atomic (tmp + rename)** — trước hoặc cùng task 2
+4. CLI: `mmem server start|stop|status` + route `observe/recall/sessions/index/explain` → client (+`--in-process`)
+5. MCP server → thin client (giữ tool surface)
+6. Hook bridge → `POST /observe` (bỏ ghi thẳng store) — mở FREEZE
+7. `POST /index/rebuild` 1 lần + verify done-when + tests (server, concurrency, batch, reconcile, fallback)
 
 **Không làm trong v1:** HTTP cho client khác, Unix socket (Windows), TLS, multi-project gateway.
