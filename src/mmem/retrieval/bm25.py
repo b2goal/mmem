@@ -20,6 +20,10 @@ def _tokenize(text: str) -> list[str]:
 class RecallHit:
     unit: TraceUnit
     score: float
+    # Phase 5B: set when this hit is the live replacement of a superseded unit
+    # whose id it carries (chain resolution), rendered as a marker by the
+    # formatter so agents know they are reading a substituted fact.
+    supersedes: str | None = None
 
 
 def _overlap_score(query_tokens: list[str], doc_tokens: list[str]) -> float:
@@ -33,9 +37,11 @@ class Bm25Retriever:
         # BM25Okapi(corpus) construction is O(corpus) and was rebuilt on every
         # recall call. Cache per (project, units-signature): the corpus only
         # changes when a trace file changes, so the index is reusable across
-        # queries within the same corpus state.
+        # queries within the same corpus state. Phase 5B: the sidecar status
+        # version is part of the key too — a status change doesn't alter the
+        # trace signature but must refresh the units carried in the cache.
         self._index_cache: dict[
-            tuple[str | None, tuple[tuple[str, int, int], ...]],
+            tuple[str | None, tuple[tuple[str, int, int], ...], int],
             tuple[list[TraceUnit], BM25Okapi],
         ] = {}
 
@@ -47,7 +53,8 @@ class Bm25Retriever:
         limit: int = 10,
     ) -> list[RecallHit]:
         sig = self.store.units_signature(project)
-        cached = self._index_cache.get((project, sig))
+        cache_key = (project, sig, self.store.status_version())
+        cached = self._index_cache.get(cache_key)
         if cached is None:
             units = self.store.load_units(project=project)
             if not units:

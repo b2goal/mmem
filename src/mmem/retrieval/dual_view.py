@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass
 
 from mmem.config import RetrievalConfig, dense_seed_in_retrieval
@@ -38,6 +39,28 @@ class DualViewExplanation:
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+# Phase 5B: tool-call envelope of the memory tools themselves (the self-
+# referential search loop). Observations whose content is "[memory_*] args=…"
+# are meta-noise — the agent searching for state records its own searches and
+# those records then out-rank the actual facts (observed 2026-08-13). Other
+# tools (bash/edit/task) may be the ONLY evidence of what changed, so they are
+# deliberately NOT filtered here.
+_META_ENVELOPE_RE = re.compile(r"^\[([A-Za-z0-9_]+)\] args=")
+_MEMORY_TOOL_NAMES = frozenset(
+    {
+        "memory_observe",
+        "memory_recall",
+        "memory_save",
+        "memory_sessions",
+        "memory_smart_search",
+        "memory_invalidate",
+        "memory_reactivate",
+        "zeromem_explain",
+    }
+)
+_SUPERSEDE_CHAIN_MAX = 10
 
 
 class DualViewRetriever:
@@ -119,19 +142,90 @@ class DualViewRetriever:
         alignment = self.indexer.entity_vectors.align_mentions(project, mentions)
         return alignment or None
 
+    # ---------------- Phase 5B curation helpers ----------------
+
+    def _is_meta_observation(self, unit: TraceUnit) -> bool:
+        """True for the self-referential memory-tool envelope
+        (``[memory_*] args=…`` / ``[zeromem_explain] args=…``)."""
+        match = _META_ENVELOPE_RE.match(unit.content)
+        if match is None:
+            return False
+        tool = match.group(1).lower().split("__")[-1]  # mcp__mmem__memory_recall -> memory_recall
+        return tool in _MEMORY_TOOL_NAMES
+
+    def _keep(self, unit: TraceUnit, *, include_invalid: bool, include_meta: bool) -> bool:
+        if unit.status != "active" and not include_invalid:
+            return False
+        if not include_meta and self._is_meta_observation(unit):
+            return False
+        return True
+
+    def _resolve_superseded(self, unit_id: str, unit_map: dict[str, TraceUnit]) -> TraceUnit | None:
+        """Follow the ``superseded_by`` chain to the last live (active) unit.
+
+        Depth cap + cycle detection guard against agent mistakes; an invalid
+        unit anywhere in the chain hides the whole chain ("invalid wins").
+        """
+        seen: set[str] = set()
+        current = unit_id
+        for _ in range(_SUPERSEDE_CHAIN_MAX):
+            if current in seen:
+                return None  # cycle (A->B->A) — treat as no replacement
+            seen.add(current)
+            unit = unit_map.get(current)
+            if unit is None:
+                return None
+            if unit.status == "active":
+                return unit
+            if unit.status == "invalid":
+                return None  # invalid wins: never resurrect via a chain
+            if not unit.superseded_by:
+                return None  # superseded with no pointer — hidden
+            current = unit.superseded_by
+        return None
+
+    def _mask_hits(self, hits: list[RecallHit], unit_map: dict[str, TraceUnit],
+                   *, include_invalid: bool, include_meta: bool) -> list[RecallHit]:
+        """Drop inactive / meta units, then slice to the original limit; when a
+        query matched ONLY superseded units, resolve the best chain to its live
+        replacement and return it with the supersedes marker."""
+        kept = [h for h in hits if self._keep(h.unit, include_invalid=include_invalid,
+                                              include_meta=include_meta)]
+        if kept:
+            return kept
+        superseded = [
+            h for h in hits
+            if h.unit.status == "superseded" and not include_invalid
+        ]
+        if not superseded:
+            return []
+        best = max(superseded, key=lambda h: h.score)
+        resolved = self._resolve_superseded(best.unit.id, unit_map)
+        if resolved is None:
+            return []
+        return [RecallHit(unit=resolved, score=best.score, supersedes=best.unit.id)]
+
     def recall(
         self,
         query: str,
         *,
         project: str | None = None,
         limit: int = 10,
+        include_invalid: bool = False,
+        include_meta: bool = False,
     ) -> list[RecallHit]:
         if not project:
-            return self.bm25.recall(query, project=project, limit=limit)
+            unit_map = {u.id: u for u in self.store.load_units(project=None)}
+            hits = self.bm25.recall(query, project=project, limit=max(limit * 2, 10))
+            return self._mask_hits(hits, unit_map, include_invalid=include_invalid,
+                                   include_meta=include_meta)[:limit]
 
         hierarchy = self.indexer.load_hierarchy(project)
         if hierarchy is None:
-            return self.bm25.recall(query, project=project, limit=limit)
+            unit_map = {u.id: u for u in self.store.load_units(project=project)}
+            hits = self.bm25.recall(query, project=project, limit=max(limit * 2, 10))
+            return self._mask_hits(hits, unit_map, include_invalid=include_invalid,
+                                   include_meta=include_meta)[:limit]
 
         _, unit_map, unit_text, unit_timestamp = self._load_context(project)
         if not unit_map:
@@ -217,7 +311,37 @@ class DualViewRetriever:
             unit_map,
             use_weight=self.evidence_weight,
         )
-        return rank_hits(calibrated, unit_map, limit=limit)
+        # Phase 5B: mask inactive + meta-envelope units BEFORE ranking so the
+        # limit stays correct. When the query's LEXICAL matches contain no
+        # active unit (only superseded ones), resolve the best chain to its
+        # live replacement (with marker) instead of returning propagated noise
+        # or nothing — the graph/hierarchy view spreads scores to related
+        # units that are not the query's literal match.
+        if include_invalid:
+            scored = calibrated
+        else:
+            scored = {uid: s for uid, s in calibrated.items()
+                      if unit_map[uid].status == "active"}
+        if not include_meta:
+            scored = {uid: s for uid, s in scored.items()
+                      if not self._is_meta_observation(unit_map[uid])}
+        lex = {hit.unit.id: hit.score for hit in bm25_hits}
+        kept_lex = [uid for uid in lex if self._keep(unit_map[uid],
+                                                     include_invalid=include_invalid,
+                                                     include_meta=include_meta)]
+        if not kept_lex and lex:
+            # Every lexical match is hidden (superseded/invalid/meta). If a
+            # superseded unit is the match, resolve its chain to the live
+            # replacement (with marker); otherwise the query's answer is
+            # intentionally hidden — never return propagated noise instead.
+            superseded_lex = [uid for uid in lex if unit_map[uid].status == "superseded"]
+            if superseded_lex:
+                top = max(superseded_lex, key=lex.get)
+                resolved = self._resolve_superseded(top, unit_map)
+                if resolved is not None:
+                    return [RecallHit(unit=resolved, score=lex[top], supersedes=top)]
+            return []
+        return rank_hits(scored, unit_map, limit=limit)
 
     def explain(
         self,

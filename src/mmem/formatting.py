@@ -17,18 +17,26 @@ def format_recall_hits(
         return "No matching observations found."
 
     if format == "compact":
-        lines = [
-            f"- [{hit.unit.id[:8]}] score={hit.score:.3f} {hit.unit.content[:160]}"
-            for hit in hits
-        ]
+        lines = []
+        for hit in hits:
+            marker = f" (superseded: {hit.supersedes[:8]})" if hit.supersedes else ""
+            lines.append(
+                f"- [{hit.unit.id[:8]}] score={hit.score:.3f}{marker} {hit.unit.content[:160]}"
+            )
         return "\n".join(lines)
 
     if format == "narrative":
         parts = []
         for hit in hits:
-            parts.append(
-                f"From session {hit.unit.session_id} at {hit.unit.timestamp}: {hit.unit.content}"
-            )
+            if hit.supersedes:
+                parts.append(
+                    f"From session {hit.unit.session_id} at {hit.unit.timestamp} "
+                    f"(superseded: {hit.supersedes}): {hit.unit.content}"
+                )
+            else:
+                parts.append(
+                    f"From session {hit.unit.session_id} at {hit.unit.timestamp}: {hit.unit.content}"
+                )
         return "\n\n".join(parts)
 
     payload = [
@@ -42,6 +50,7 @@ def format_recall_hits(
             "source_type": hit.unit.source_type,
             "content": hit.unit.content,
             "metadata": hit.unit.metadata,
+            "supersedes": hit.supersedes,
         }
         for hit in hits
     ]
