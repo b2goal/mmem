@@ -28,6 +28,13 @@ class DenseIndexMeta:
 
 
 class DenseStore:
+    # Vectors are stored as a float32 .npy binary matrix (ids stay as a small
+    # JSON list). JSON text bloat ~5x vs float32 and re-parsing megabytes per
+    # load was the scale bottleneck; np.load is near-instant and memory-mappable.
+    # Legacy JSON-only payloads (dense_vectors.json) are still read on load and
+    # migrated on the next write.
+    _VECTORS_EXT = ".npy"
+
     def __init__(self, root: Path | None = None) -> None:
         self.root = root or data_dir()
         # Cache of parsed vectors per index signature, so a 14K+ unit index
@@ -51,10 +58,44 @@ class DenseStore:
         return self._project_dir(project) / "dense_meta.json"
 
     def _vectors_path(self, project: str) -> Path:
+        return self._project_dir(project) / f"dense_vectors{self._VECTORS_EXT}"
+
+    def _ids_path(self, project: str) -> Path:
+        return self._project_dir(project) / "dense_unit_ids.json"
+
+    def _legacy_vectors_path(self, project: str) -> Path:
+        # pre-.npy format (session <6): {"unit_ids": [...], "vectors": [...]}
         return self._project_dir(project) / "dense_vectors.json"
 
     def has_index(self, project: str) -> bool:
         return self._meta_path(project).exists() and self._vectors_path(project).exists()
+
+    def _write_vectors(self, project: str, unit_ids: list[str], vectors: list) -> None:
+        import numpy as np
+
+        self._ids_path(project).write_text(json.dumps(unit_ids), encoding="utf-8")
+        np.save(self._vectors_path(project), np.asarray(vectors, dtype=np.float32))
+
+    def _read_vectors(self, project: str) -> tuple[list[str], list[list[float]]]:
+        """Read (unit_ids, vectors). Falls back to the legacy JSON payload and
+        migrates it to .npy on the next write."""
+        npy_path = self._vectors_path(project)
+        ids_path = self._ids_path(project)
+        legacy_path = self._legacy_vectors_path(project)
+        if npy_path.exists() and ids_path.exists():
+            import numpy as np
+
+            unit_ids = json.loads(ids_path.read_text(encoding="utf-8"))
+            matrix = np.load(npy_path)
+            return unit_ids, matrix.tolist()
+        if legacy_path.exists():
+            data = json.loads(legacy_path.read_text(encoding="utf-8"))
+            unit_ids = data.get("unit_ids", [])
+            vectors = data.get("vectors", [])
+            if unit_ids and vectors:
+                self._write_vectors(project, unit_ids, vectors)  # migrate now
+            return unit_ids, vectors
+        return [], []
 
     def build(self, project: str, units: list[TraceUnit]) -> DenseIndexMeta:
         if not embed_enabled():
@@ -65,16 +106,12 @@ class DenseStore:
         if not texts:
             meta = DenseIndexMeta(project=project, model="empty", backend="none", dimension=0, vectors=0)
             self._meta_path(project).write_text(json.dumps(meta.to_dict(), indent=2), encoding="utf-8")
-            self._vectors_path(project).write_text(json.dumps({"unit_ids": [], "vectors": []}), encoding="utf-8")
+            self._write_vectors(project, [], [])
             return meta
 
         embedder = get_embedder()
         vectors = embedder.embed(texts)
-        payload = {
-            "unit_ids": [unit.id for unit in ordered],
-            "vectors": vectors,
-        }
-        self._vectors_path(project).write_text(json.dumps(payload), encoding="utf-8")
+        self._write_vectors(project, [unit.id for unit in ordered], vectors)
         meta = DenseIndexMeta(
             project=project,
             model=embedder.model,
@@ -113,8 +150,7 @@ class DenseStore:
         new_vectors = embedder.embed([unit.content for unit in new_units])
         all_ids = existing_ids + [unit.id for unit in new_units]
         all_vectors = existing_vectors + new_vectors
-        payload = {"unit_ids": all_ids, "vectors": all_vectors}
-        self._vectors_path(project).write_text(json.dumps(payload), encoding="utf-8")
+        self._write_vectors(project, all_ids, all_vectors)
         meta = DenseIndexMeta(
             project=project,
             model=embedder.model,
@@ -139,11 +175,7 @@ class DenseStore:
         )
 
     def load_vectors(self, project: str) -> tuple[list[str], list[list[float]]]:
-        path = self._vectors_path(project)
-        if not path.exists():
-            return [], []
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data.get("unit_ids", []), data.get("vectors", [])
+        return self._read_vectors(project)
 
     def score(self, query: str, project: str) -> dict[str, float]:
         if not self.has_index(project):
