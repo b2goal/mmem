@@ -124,3 +124,83 @@ def test_reconcile_enqueues_project_with_missing_index(tmp_path, monkeypatch) ->
     (pdir / "dense_unit_ids.json").write_text('["u1"]', encoding="utf-8")
     d.reconcile_startup()
     assert d.queue.qsize() >= 1
+
+
+# ---------------- Phase 5B: curation over the HTTP surface ----------------
+
+def test_daemon_invalidate_reactivate_roundtrip(daemon_env) -> None:
+    uid = client.observe(content="daemon curatable unit: quux foobar", session_id="curate",
+                         project="demo")["observation_id"]
+    rec = client.recall("quux foobar", limit=5, project="demo")["result"]
+    assert "quux" in rec.lower()
+
+    with pytest.raises(client.DaemonError):  # reason required
+        client.invalidate(observation_id=uid, reason="")
+
+    client.invalidate(observation_id=uid, reason="test garbage")
+    rec = client.recall("quux foobar", limit=5, project="demo")["result"]
+    assert "quux" not in rec.lower()
+    # include_invalid flag surfaces it again (debug/audit)
+    rec = client.recall("quux foobar", limit=5, project="demo", include_invalid=True)["result"]
+    assert "quux" in rec.lower()
+
+    client.reactivate(observation_id=uid, reason="false alarm")
+    rec = client.recall("quux foobar", limit=5, project="demo")["result"]
+    assert "quux" in rec.lower()
+
+
+def test_daemon_save_supersedes_resolves_chain(daemon_env) -> None:
+    a = client.observe(content="daemon chain fact: widget type is legacy", session_id="curate",
+                       project="demo")["observation_id"]
+    c = client.save(content="daemon chain fact: widget type is modern",
+                    session_id="curate", project="demo", supersedes=a)["observation_id"]
+    # wait for the index worker so the dual-view path (not just BM25) is exercised
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        s = client.stats()
+        if s.get("queue_depth", 1) == 0:
+            break
+        time.sleep(0.2)
+    rec = client.recall("legacy", limit=5, project="demo", format="full")["result"]
+    hits = json.loads(rec)
+    assert any(h["observation_id"] == c and h.get("supersedes") == a for h in hits), rec
+
+
+def test_daemon_stats_report_status_counts(daemon_env) -> None:
+    uid = client.observe(content="stats probe unit: zzzz yyyy", session_id="curate",
+                         project="demo")["observation_id"]
+    client.invalidate(observation_id=uid, reason="stats probe")
+    s = client.stats()
+    demo = s["projects"]["demo"]
+    assert demo["status"]["invalid"] == 1
+    assert s["status_counts"]["invalid"] >= 1
+    assert "invalid_ratio" in s
+
+
+def test_reconcile_ignores_inactive_units(tmp_path, monkeypatch) -> None:
+    """Phase 5B: reconcile must not treat inactive (invalidated/superseded)
+    units as missing index work — expected = ACTIVE units vs ACTIVE dense ids."""
+    from mmem.server import Daemon as D
+
+    monkeypatch.setenv("MMEM_DATA_DIR", str(tmp_path))
+    projects = tmp_path / "projects"
+    pdir = projects / "demo"
+    (pdir / "traces").mkdir(parents=True)
+    # 2 traces, one of them invalidated via the sidecar
+    (pdir / "traces" / "s.jsonl").write_text(
+        '{"id":"u1","session_id":"s","project":"demo","timestamp":"t","content":"x","hook_type":"o"}\n'
+        '{"id":"u2","session_id":"s","project":"demo","timestamp":"t","content":"y","hook_type":"o"}\n',
+        encoding="utf-8",
+    )
+    (pdir / "dense_meta.json").write_text('{"model":"hash"}', encoding="utf-8")
+    # dense holds u1 (active) + u2 (inactive, v1 keeps the vector)
+    (pdir / "dense_unit_ids.json").write_text('["u1","u2"]', encoding="utf-8")
+    d = D(port=0, idle_minutes=0)
+    d.service.store.set_status("u2", "demo", "invalid", reason="test garbage")
+    d.reconcile_startup()
+    assert d.queue.qsize() == 0  # active=1, active_in_dense=1 -> nothing to do
+
+    # a genuinely missing active unit must still be enqueued
+    (pdir / "dense_unit_ids.json").write_text('["u2"]', encoding="utf-8")
+    d.reconcile_startup()
+    assert d.queue.qsize() >= 1
