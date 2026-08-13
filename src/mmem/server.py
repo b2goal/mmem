@@ -68,6 +68,12 @@ class Daemon:
         self._token = os.environ.get("MMEM_DAEMON_TOKEN") or secrets.token_urlsafe(32)
         self._batch_seconds = _env_int("MMEM_INDEX_BATCH_SECONDS", BATCH_SECONDS_DEFAULT)
         self._batch_size = _env_int("MMEM_INDEX_BATCH_SIZE", BATCH_SIZE_DEFAULT)
+        # Turn-level dedup: map dedup_key -> (monotonic_ts, observation_id). Keyed
+        # by (session, turn, hook_type, content-hash) ONLY when a turn is present,
+        # so Stop+StopFailure (same turn, same text) collapse to one unit while
+        # repeated tool calls (no turn) and identical prompts in later turns stay.
+        self._seen: dict[str, tuple[float, str]] = {}
+        self._dedup_window_s = 300.0
         self.worker = threading.Thread(target=self._worker_loop, name="mmem-index-worker", daemon=True)
         self.httpd: ThreadingHTTPServer | None = None
 
@@ -81,12 +87,37 @@ class Daemon:
     def append_and_enqueue(self, *, content: str, session_id: str, project: str,
                            hook_type: str = "observation", source_type: str = "observation",
                            metadata: dict | None = None) -> str:
-        """Durable append under LOCK_APPEND (~ms) + enqueue index job. Never blocks on the model."""
+        """Durable append under LOCK_APPEND (~ms) + enqueue index job. Never blocks on the model.
+
+        Turn-level dedup (idempotent observe): an identical (session, turn, hook_type,
+        content-hash) within the dedup window returns the already-stored id instead of
+        appending a second unit — collapses Stop+StopFailure firing twice for the same
+        turn (Reasonix emits both). Turn-less events (e.g. PostToolUse) are never
+        deduped, so legitimately repeated tool calls and repeated prompts in later
+        turns are kept."""
+        import hashlib
+
+        turn = (metadata or {}).get("turn")
         with self.lock_append:
-            unit_id = self.service.observe_trace(
-                content=content, session_id=session_id, project=project,
-                hook_type=hook_type, source_type=source_type, metadata=metadata or {},
-            )
+            if turn is not None:
+                key = hashlib.sha256(
+                    f"{session_id}|{turn}|{hook_type}|{content}".encode()).hexdigest()
+                now = time.monotonic()
+                if len(self._seen) > 4096:  # prune stale entries
+                    self._seen = {k: v for k, v in self._seen.items()
+                                  if now - v[0] <= self._dedup_window_s}
+                if key in self._seen and now - self._seen[key][0] <= self._dedup_window_s:
+                    return self._seen[key][1]  # idempotent: same turn already recorded
+                unit_id = self.service.observe_trace(
+                    content=content, session_id=session_id, project=project,
+                    hook_type=hook_type, source_type=source_type, metadata=metadata or {},
+                )
+                self._seen[key] = (now, unit_id)
+            else:
+                unit_id = self.service.observe_trace(
+                    content=content, session_id=session_id, project=project,
+                    hook_type=hook_type, source_type=source_type, metadata=metadata or {},
+                )
             self._enqueue(project)
         self.last_activity = time.monotonic()
         return unit_id

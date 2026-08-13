@@ -67,6 +67,39 @@ def test_daemon_health_service_marker(daemon_env) -> None:
     assert "version" in h and "port" in h
 
 
+def test_daemon_turn_dedup(daemon_env) -> None:
+    """Stop+StopFailure fire twice for the same turn with identical text -> one unit.
+    Same text in a later turn -> kept. Turn-less events (PostToolUse) -> kept."""
+    meta_sf = {"event": "StopFailure", "cwd": r"D:\source\mmem", "turn": 7}
+    meta_st = {"event": "Stop", "cwd": r"D:\source\mmem", "turn": 7}
+    id1 = client.observe(content="dedup same turn reply", session_id="dedup-t",
+                         project="demo", hook_type="assistant_response", metadata=meta_sf)["observation_id"]
+    id2 = client.observe(content="dedup same turn reply", session_id="dedup-t",
+                         project="demo", hook_type="assistant_response", metadata=meta_st)["observation_id"]
+    assert id1 == id2, "same turn + same content must collapse to one unit"
+
+    id3 = client.observe(content="dedup same turn reply", session_id="dedup-t",
+                         project="demo", hook_type="assistant_response",
+                         metadata={"event": "Stop", "turn": 8})["observation_id"]
+    assert id3 != id1, "same content in a later turn must be kept"
+
+    id4 = client.observe(content="[bash] rerun", session_id="dedup-t",
+                         project="demo", hook_type="observation",
+                         metadata={"event": "PostToolUse"})["observation_id"]
+    id5 = client.observe(content="[bash] rerun", session_id="dedup-t",
+                         project="demo", hook_type="observation",
+                         metadata={"event": "PostToolUse"})["observation_id"]
+    assert id4 != id5, "turn-less repeated tool calls must be kept"
+
+    from mmem.store import TraceStore
+
+    import os as _os
+
+    store = TraceStore(root=Path(_os.environ["MMEM_DATA_DIR"]))
+    units = [u for u in store.load_units(project="demo") if u.session_id == "dedup-t"]
+    assert len(units) == 4  # 1 (turn 7) + 1 (turn 8) + 2 tool calls
+
+
 def test_reconcile_enqueues_project_with_missing_index(tmp_path, monkeypatch) -> None:
     """Count-based reconcile: a project with traces but no dense index is skipped
     (nothing persistent to reconcile); with dense_meta and fewer indexed ids it
