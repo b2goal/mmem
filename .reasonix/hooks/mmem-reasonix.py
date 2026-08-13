@@ -110,6 +110,17 @@ def inspect_log(payload: dict) -> None:
         pass
 
 
+def _ensure_env(root: Path) -> None:
+    """Pin the same embedder config as the MCP server so hook-appended units are
+    indexed with the exact same backend (OpenVINO INT4 on GPU) and cache.
+    `setdefault` keeps explicit user overrides working."""
+    os.environ.setdefault("MMEM_DATA_DIR", str(root / ".mmem-data"))
+    os.environ.setdefault("MMEM_EMBED_BACKEND", "openvino")
+    os.environ.setdefault("MMEM_OV_DEVICE", "GPU")
+    os.environ.setdefault("MMEM_OV_INT4", "1")
+    os.environ.setdefault("MMEM_OV_CACHE", str(root / ".cache" / "ov"))
+
+
 def main() -> int:
     raw = sys.stdin.read()
     if not raw.strip():
@@ -132,6 +143,7 @@ def main() -> int:
 
     cwd = payload.get("cwd") or os.getcwd()
     root = git_root(cwd)
+    _ensure_env(root)
     if os.environ.get("MMEM_HOOK_DEBUG"):
         print(f"[mmem-reasonix] event={event} cwd={cwd!r} root={root} sid={session_id()[:24]}", file=sys.stderr)
     project = root.name or "default"
