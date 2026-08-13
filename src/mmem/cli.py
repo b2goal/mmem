@@ -5,6 +5,7 @@ import json
 import sys
 from pathlib import Path
 
+from mmem import client as daemon_client
 from mmem.config import project_slug
 from mmem.eval import (
     compare_to_baseline,
@@ -27,7 +28,15 @@ def _print(text: str) -> None:
     print(text)
 
 
+def _daemon_mode(args: argparse.Namespace) -> bool:
+    if getattr(args, "in_process", False):
+        return False
+    return os.environ.get("MMEM_DAEMON_OFF", "").strip().lower() not in {"1", "true", "yes"}
+
+
 def _cmd_observe(args: argparse.Namespace) -> int:
+    if _daemon_mode(args):
+        return _cmd_observe_daemon(args)
     store = TraceStore()
     if args.stdin:
         payload = json.load(sys.stdin)
@@ -57,6 +66,28 @@ def _cmd_observe(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_observe_daemon(args: argparse.Namespace) -> int:
+    if args.stdin:
+        payload = json.load(sys.stdin)
+        content = payload.get("content") or payload.get("data", {}).get("tool_output") or ""
+        session_id = payload.get("session_id") or payload.get("sessionId") or "unknown"
+        project = payload.get("project") or project_slug(None)
+        hook_type = payload.get("hook_type") or payload.get("hookType") or "observation"
+        metadata = payload.get("metadata") or payload.get("data") or {}
+        if not isinstance(metadata, dict):
+            metadata = {"raw": metadata}
+    else:
+        content = args.content
+        session_id = args.session_id
+        project = args.project
+        hook_type = args.hook_type
+        metadata = json.loads(args.metadata_json) if args.metadata_json else {}
+    resp = daemon_client.observe(content=content, session_id=session_id, project=project,
+                                 hook_type=hook_type, metadata=metadata)
+    _print(json.dumps({"observation_id": resp["observation_id"]}))
+    return 0
+
+
 def _cmd_import_transcripts(args: argparse.Namespace) -> int:
     store = TraceStore()
     transcripts_dir = Path(args.dir).expanduser().resolve()
@@ -67,12 +98,19 @@ def _cmd_import_transcripts(args: argparse.Namespace) -> int:
 
 
 def _cmd_sessions(args: argparse.Namespace) -> int:
+    if _daemon_mode(args):
+        _print(daemon_client.sessions(project=args.project or "")["result"])
+        return 0
     service = MemoryService()
     _print(service.list_sessions(project=args.project or ""))
     return 0
 
 
 def _cmd_recall(args: argparse.Namespace) -> int:
+    if _daemon_mode(args):
+        _print(daemon_client.recall(args.query, limit=args.limit, project=args.project or "",
+                                   format=args.format)["result"])
+        return 0
     service = MemoryService()
     _print(
         service.recall(
@@ -86,12 +124,18 @@ def _cmd_recall(args: argparse.Namespace) -> int:
 
 
 def _cmd_index_rebuild(args: argparse.Namespace) -> int:
+    if _daemon_mode(args):
+        _print(daemon_client.index_rebuild(project=args.project or "")["result"])
+        return 0
     service = MemoryService()
     _print(service.rebuild_index(project=args.project or ""))
     return 0
 
 
 def _cmd_explain(args: argparse.Namespace) -> int:
+    if _daemon_mode(args):
+        _print(daemon_client.explain(query=args.query or "", project=args.project or "")["result"])
+        return 0
     service = MemoryService()
     _print(service.explain(query=args.query or "", project=args.project or ""))
     return 0
@@ -139,6 +183,46 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     return 0
 
 
+
+def _cmd_server_start(args: argparse.Namespace) -> int:
+    """Run the daemon in the foreground (Ctrl-C stops it). The client's ensure()
+    spawns a detached copy on demand; this command is for manual supervision."""
+    from mmem.server import main as server_main
+
+    argv: list[str] = []
+    if args.port:
+        argv += ["--port", str(args.port)]
+    if args.idle_minutes:
+        argv += ["--idle-minutes", str(args.idle_minutes)]
+    return server_main(argv)
+
+
+def _cmd_server_stop(args: argparse.Namespace) -> int:
+    try:
+        resp = daemon_client.shutdown()
+        _print(json.dumps(resp))
+        return 0
+    except daemon_client.DaemonError as exc:
+        _print(f"daemon not running: {exc}")
+        return 1
+
+
+def _cmd_server_status(args: argparse.Namespace) -> int:
+    h = daemon_client.health()
+    if not h:
+        _print("mmem daemon: not running")
+        return 1
+    try:
+        s = daemon_client.stats()
+        _print(json.dumps({**h, "queue_depth": s.get("queue_depth"),
+                           "pending_units": s.get("pending_units"),
+                           "last_index_run": s.get("last_index_run"),
+                           "total_units": s.get("total_units")}, ensure_ascii=False, indent=2))
+    except daemon_client.DaemonError:
+        _print(json.dumps(h, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="mmem")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -150,6 +234,7 @@ def main(argv: list[str] | None = None) -> int:
     observe_parser.add_argument("--project", default="")
     observe_parser.add_argument("--hook-type", default="observation")
     observe_parser.add_argument("--metadata-json", default="")
+    observe_parser.add_argument("--in-process", action="store_true", help="Write directly, bypass the daemon")
     observe_parser.set_defaults(func=_cmd_observe)
 
     import_parser = subparsers.add_parser("import-transcripts", help="Import Cursor agent transcripts")
@@ -159,6 +244,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sessions_parser = subparsers.add_parser("sessions", help="List stored sessions")
     sessions_parser.add_argument("--project", default="")
+    sessions_parser.add_argument("--in-process", action="store_true", help="Bypass the daemon")
     sessions_parser.set_defaults(func=_cmd_sessions)
 
     recall_parser = subparsers.add_parser("recall", help="Search stored traces")
@@ -166,18 +252,33 @@ def main(argv: list[str] | None = None) -> int:
     recall_parser.add_argument("--project", default="")
     recall_parser.add_argument("--limit", type=int, default=5)
     recall_parser.add_argument("--format", choices=["full", "compact", "narrative"], default="compact")
+    recall_parser.add_argument("--in-process", action="store_true", help="Bypass the daemon")
     recall_parser.set_defaults(func=_cmd_recall)
 
     index_parser = subparsers.add_parser("index", help="Index operations")
     index_sub = index_parser.add_subparsers(dest="index_command", required=True)
     rebuild_parser = index_sub.add_parser("rebuild", help="Rebuild graph and hierarchy")
     rebuild_parser.add_argument("--project", default="")
+    rebuild_parser.add_argument("--in-process", action="store_true", help="Bypass the daemon")
     rebuild_parser.set_defaults(func=_cmd_index_rebuild)
 
     explain_parser = subparsers.add_parser("explain", help="Show index stats")
     explain_parser.add_argument("query", nargs="?", default="")
     explain_parser.add_argument("--project", default="")
+    explain_parser.add_argument("--in-process", action="store_true", help="Bypass the daemon")
     explain_parser.set_defaults(func=_cmd_explain)
+
+
+    server_parser = subparsers.add_parser("server", help="Manage the mmem daemon (Phase 5A)")
+    server_sub = server_parser.add_subparsers(dest="server_command", required=True)
+    start_p = server_sub.add_parser("start", help="Run the daemon (foreground); --port overrides")
+    start_p.add_argument("--port", type=int, default=0)
+    start_p.add_argument("--idle-minutes", type=int, default=0)
+    start_p.set_defaults(func=_cmd_server_start)
+    stop_p = server_sub.add_parser("stop", help="Stop a running daemon")
+    stop_p.set_defaults(func=_cmd_server_stop)
+    status_p = server_sub.add_parser("status", help="Show daemon health / stats")
+    status_p.set_defaults(func=_cmd_server_status)
 
     eval_parser = subparsers.add_parser(
         "eval",

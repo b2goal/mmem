@@ -1,0 +1,210 @@
+"""Thin HTTP client for the mmem daemon (Phase 5A).
+
+`ensure()` is the single entry point: it locates the running daemon (locator
+file ``<data_dir>/daemon.json``), verifies ``/health`` returns
+``service == "mmem-daemon"``, and otherwise spawns a detached daemon and polls
+until ready. All write/read operations then go through the daemon so the
+memory pipeline (warm INT4-GPU embedder + incremental index) lives in exactly
+one process.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from mmem.config import data_dir
+
+SERVICE = "mmem-daemon"
+DEFAULT_PORT = 3122
+_START_TIMEOUT_S = 30.0
+
+
+class DaemonError(RuntimeError):
+    """Raised when the daemon is unreachable or answers with a non-mmem signature."""
+
+
+def daemon_port() -> int:
+    try:
+        return int(os.environ.get("MMEM_DAEMON_PORT", str(DEFAULT_PORT)))
+    except ValueError:
+        return DEFAULT_PORT
+
+
+def locator_path() -> Path:
+    return data_dir() / "daemon.json"
+
+
+def _version() -> str:
+    try:
+        from importlib.metadata import version
+
+        return version("mmem")
+    except Exception:
+        return "0.0.0"
+
+
+def _read_locator() -> dict | None:
+    try:
+        return json.loads(locator_path().read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _write_locator(port: int, token: str) -> None:
+    data_dir().mkdir(parents=True, exist_ok=True)
+    locator_path().write_text(
+        json.dumps(
+            {
+                "service": SERVICE,
+                "version": _version(),
+                "port": port,
+                "token": token,
+                "pid": os.getpid(),
+                "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _unlink_locator() -> None:
+    try:
+        locator_path().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _http(port: int, method: str, path: str, token: str | None = None,
+          payload: dict | None = None, timeout: float = 20.0) -> dict:
+    url = f"http://127.0.0.1:{port}{path}"
+    headers = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8")
+            return json.loads(body) if body else {}
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:300]
+        raise DaemonError(f"daemon HTTP {exc.code} on {path}: {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise DaemonError(f"daemon unreachable on {path}: {exc.reason}") from exc
+    except json.JSONDecodeError as exc:  # pragma: no cover - defensive
+        raise DaemonError(f"daemon returned non-JSON on {path}") from exc
+
+
+def health(port: int | None = None, timeout: float = 3.0) -> dict | None:
+    """Return the daemon health payload, or None when unreachable / wrong service."""
+    port = port or daemon_port()
+    try:
+        body = _http(port, "GET", "/health", timeout=timeout)
+    except DaemonError:
+        return None
+    if body.get("service") != SERVICE:
+        return None
+    return body
+
+
+def ensure(timeout: float = _START_TIMEOUT_S) -> tuple[int, str]:
+    """Return (port, token) of a running daemon, starting one on demand."""
+    loc = _read_locator()
+    if loc and loc.get("service") == SERVICE:
+        h = health(int(loc["port"]))
+        if h:
+            return int(loc["port"]), str(loc["token"])
+
+    _unlink_locator()  # stale locator (dead daemon or foreign service on the port)
+    spawn_daemon()
+    deadline = time.monotonic() + timeout
+    delay = 0.2
+    while time.monotonic() < deadline:
+        time.sleep(delay)
+        delay = min(delay * 2, 1.5)
+        loc = _read_locator()
+        if loc and loc.get("service") == SERVICE:
+            h = health(int(loc["port"]))
+            if h:
+                return int(loc["port"]), str(loc["token"])
+    raise DaemonError(f"mmem daemon did not become ready within {timeout:.0f}s "
+                      f"(log: {data_dir() / 'daemon.log'})")
+
+
+def spawn_daemon() -> None:
+    """Start a detached daemon process; the server writes the locator when bound."""
+    data_dir().mkdir(parents=True, exist_ok=True)
+    log_path = data_dir() / "daemon.log"
+    kwargs = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+    with log_path.open("ab") as logf:
+        subprocess.Popen(
+            [sys.executable, "-m", "mmem.server", "--detach"],
+            cwd=os.getcwd(),
+            stdin=subprocess.DEVNULL,
+            stdout=logf,
+            stderr=logf,
+            **kwargs,
+        )
+
+
+def request(method: str, path: str, payload: dict | None = None,
+            timeout: float = 60.0) -> dict:
+    port, token = ensure()
+    return _http(port, method, path, token=token, payload=payload, timeout=timeout)
+
+
+def observe(*, content: str, session_id: str, project: str,
+            hook_type: str = "observation", source_type: str = "observation",
+            metadata: dict | None = None, timeout: float = 20.0) -> dict:
+    return request("POST", "/observe", {
+        "content": content, "session_id": session_id, "project": project,
+        "hook_type": hook_type, "source_type": source_type,
+        "metadata": metadata or {},
+    }, timeout=timeout)
+
+
+def save(*, content: str, session_id: str = "manual", project: str = "",
+         memory_type: str = "fact", concepts: str = "", files: str = "") -> dict:
+    return request("POST", "/save", {
+        "content": content, "session_id": session_id, "project": project,
+        "memory_type": memory_type, "concepts": concepts, "files": files,
+    })
+
+
+def recall(query: str, *, limit: int = 5, project: str = "",
+           format: str = "compact") -> dict:
+    return request("GET", "/recall", {"query": query, "limit": limit,
+                                      "project": project, "format": format})
+
+
+def sessions(project: str = "") -> dict:
+    return request("GET", "/sessions", {"project": project})
+
+
+def explain(query: str = "", project: str = "") -> dict:
+    return request("GET", "/explain", {"query": query, "project": project})
+
+
+def stats() -> dict:
+    return request("GET", "/stats")
+
+
+def index_rebuild(project: str = "") -> dict:
+    return request("POST", "/index/rebuild", {"project": project}, timeout=600)
+
+
+def shutdown() -> dict:
+    return request("POST", "/shutdown", timeout=10)
+
+
+def is_running() -> bool:
+    return health() is not None
