@@ -317,6 +317,43 @@ regenerate baseline on the grown corpus
 
 ---
 
+## Phase 9 — Packaging & distribution
+
+**Goal:** mmem installable từ wheel/sdist (`pip install mmem`), version nhất quán, CI verify trên
+Windows + Linux — không chỉ chạy dưới dạng editable checkout của repo này.
+
+**Hiện trạng (2026-08-13):** `pyproject.toml` đã có (src layout, console script `mmem`, extras
+`dev`/`full`/`openvino`, `requires-python >= 3.11`); nhưng version hardcode 2 nơi
+(`pyproject.toml` + `src/mmem/__init__.py` — dễ drift), chưa build wheel/sdist trong CI, README chỉ
+hướng dẫn `pip install -e`, chưa có release process; daemon spawn (pythonw.exe + CREATE_NO_WINDOW)
+mới chỉ được verify trên editable install.
+
+### Tasks
+
+1. **Single version source** — version đọc từ 1 nơi (dynamic trong pyproject từ `src/mmem/__init__.py`,
+   hoặc `importlib.metadata` ở runtime); xóa hardcode trùng; `mmem --version` khớp package version
+2. **Build artifacts** — `python -m build` → wheel + sdist; thêm `build`/`twine` vào extra `dev`
+3. **CI packaging job** — build wheel, cài vào venv **sạch (không editable)**, chạy full test suite trên
+   wheel; matrix Windows + Linux + Python 3.11/3.13
+4. **Daemon spawn từ wheel** — verify `ensure()` spawn detached (pythonw.exe, CREATE_NO_WINDOW,
+   daemon.log, locator) hoạt động khi cài từ wheel chứ không chỉ editable
+5. **Publish** — workflow release: tag `v*` → build → publish lên PyPI (hoặc index nội bộ); gated bằng
+   tay (workflow_dispatch) — không tự động publish khi push
+6. **README install guide** — `pip install "mmem[full]"` / `"mmem[openvino]"`; hướng dẫn MCP config khi
+   cài từ PyPI (entry point `mmem` thay vì đường dẫn `.venv/Scripts/python.exe`); migration guide
+   agentmemory (liên kết Phase 6.1)
+7. **(Stretch) Standalone binary** — PyInstaller bundle (daemon + MCP server trong 1 exe) cho máy không
+   có Python; chỉ làm khi có nhu cầu thật
+
+### Done when
+
+- `pip install mmem` từ PyPI (hoặc index nội bộ) vào venv sạch → `mmem server start` + MCP stdio chạy
+  được, toàn bộ test suite pass trên wheel
+- Version 1 nguồn duy nhất; `mmem --version` khớp `pyproject`
+- CI: job packaging chạy xanh trên Windows + Linux; workflow publish chạy được trên tag
+
+---
+
 ## Milestone checklist
 
 | Milestone | Phase | Verification |
@@ -326,9 +363,16 @@ regenerate baseline on the grown corpus
 | M6: agentmemory replaced | 6 | tool parity + README migration guide |
 | M7: Paper-aligned retrieval | 7 | ✅ done — Eq. 8–9/15 implemented; `brainstorm` canary flipped miss→hit@4 (BGE-M3); dogfood eval 100.0/0.815 ≥ hash baseline 92.9/0.81 |
 | M8: Dogfood loop live | 8 | weekly eval cadence; canaries tracked; baseline regenerated on real corpus |
+| M9: Packaged | 9 | wheel/sdist trên PyPI; full test suite pass khi cài từ wheel trên Windows + Linux; version 1 nguồn |
 
 ---
 
 ## Next action
 
-Start **Phase 5** — implement `mmem session start/end`, hook scripts + `.cursor/hooks.json`, and wire dogfooding into this repo so the first real dev traces land in `.mmem-data` and the Phase 8 loop can begin. Phase 7 (paper alignment) is complete; the dogfood eval with BGE-M3 is now 100.0 recall / 0.815 mrr with the cross-lingual canary flipped.
+**Phase 5A (daemon singleton) + Phase 5B (agent-in-the-loop curation) đã live** (73→95 tests); hook
+bridge Reasonix đã mở freeze qua daemon. Ưu tiên tiếp theo:
+1. **Phase 5** — Cursor hooks / `mmem session start|end` + dogfood wiring để vòng lặp Phase 8 bắt đầu;
+   kèm dogfood hướng dẫn curation mới (skill `curate-on-recall`).
+2. **Phase 9 (song song)** — packaging: single version source + CI wheel build trước, publish sau khi
+   có nhu cầu cài ngoài repo.
+3. **Phase 8 loop** — eval định kỳ trên dogfood corpus (canary đã flip với BGE-M3: 100.0 recall / 0.815 mrr).
