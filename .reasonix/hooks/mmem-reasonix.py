@@ -24,20 +24,37 @@ sys.stdout.reconfigure(encoding="utf-8")
 if hasattr(sys.stdin, "reconfigure"):
     sys.stdin.reconfigure(encoding="utf-8", errors="replace")  # Windows pipes default to cp1252
 
-SESSIONS_DIRS = [
-    Path(os.environ.get("APPDATA", "")) / "reasonix" / "sessions",
-    Path.home() / ".reasonix" / "sessions",
-]
+def _session_dirs() -> list[Path]:
+    """Reasonix transcript dirs: legacy (CLI/ACP + Desktop) + project-scoped ones.
+
+    Project-scoped sessions live under %APPDATA%\\reasonix\\projects\\<slug>\\sessions
+    (each project dir has its own; subagent transcripts sit in a subagents/ subdir
+    which we intentionally do not scan — session id must be the parent session's).
+    """
+    dirs = [
+        Path(os.environ.get("APPDATA", "")) / "reasonix" / "sessions",
+        Path.home() / ".reasonix" / "sessions",
+    ]
+    projects = Path(os.environ.get("APPDATA", "")) / "reasonix" / "projects"
+    try:
+        for p in projects.iterdir():
+            s = p / "sessions"
+            if s.is_dir():
+                dirs.append(s)
+    except OSError:
+        pass
+    return dirs
 
 
 def latest_session_id() -> str | None:
     best, best_mtime = None, 0.0
-    for d in SESSIONS_DIRS:
+    for d in _session_dirs():
         try:
             for e in d.iterdir():
-                if not e.name.endswith(".jsonl") or any(
-                    s in e.name for s in (".bak", ".meta", ".events", ".display")
-                ):
+                name = e.name
+                if not e.is_file() or not name.endswith(".jsonl"):
+                    continue
+                if name.startswith("sa_") or any(s in name for s in (".bak", ".meta", ".events", ".display")):
                     continue
                 mtime = e.stat().st_mtime
                 if mtime > best_mtime:
