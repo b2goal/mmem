@@ -123,6 +123,39 @@ CLI ─────────────┘        │            (single inp
 
 ---
 
+## Phase 5B — Agent-in-the-loop memory curation (invalidate/prune)
+
+**Động lực (bằng chứng probe 2026-08-13):** query MCP "trạng thái mới nhất project mmem
+hiện tại" → hit #1 là **meta-observation tự tham chiếu** (observation về việc gọi tool
+search), fact thật (BOMEROI, daemon live 387/387) không vào top 5; milestone cũ (`fae0df3`)
+át 2 commit mới (`b22e9b3`, `4b2af77`) vì ranking không ưu tiên recency. Heuristic chống
+rác (boost recency, filter meta bằng rule) giòn và tốn công duy trì → thay bằng **agent
+là người chấm node**: agent đọc kết quả recall → nhìn rác rõ nhất → gọi `memory_invalidate`
+→ node inactive, hết pollute. Phản hồi tường minh (tool call), soft flag (hồi được),
+reason bắt buộc + audit. Hybrid: 1 filter deterministic chặn meta-observation (feedback
+reactive — chặn trước khi pollute), agent lo phần còn lại.
+
+**Thiết kế chi tiết:** `docs/DAEMON-DESIGN.md` §9.
+
+### Tasks
+
+1. Sidecar SQLite `unit_status` (status/superseded_by/invalidated_at/reason/invalidated_by) + merge vào load path — JSONL giữ nguyên, backward-compatible
+2. `POST /invalidate` + `POST /reactivate` (daemon, LOCK_APPEND, reason required)
+3. MCP tools `memory_invalidate` / `memory_reactivate` + CLI `mmem invalidate|reactivate`
+4. Recall/smart_search filter `status != active` (v1: mask query-time) + `include_invalid` cho debug
+5. Filter deterministic meta-observation ở recall
+6. Tests: invalidate → hết recall; reactivate → hồi; superseded chain; concurrent; JSONL cũ không regression
+7. (sau dogfood, optional) v2: gỡ hẳn khỏi dense/entity/graph
+
+### Done when
+
+- Recall không trả node đã invalidate (kể cả query đích danh observation_id)
+- Query chung "trạng thái mới nhất" không bị meta-observation chiếm top
+- `zeromem_explain` expose active/invalid; audit đầy đủ (ai/khi nào/lý do)
+- JSONL cũ load + recall y hệt trước đây — không regression
+
+---
+
 ## Phase 5 — Cursor hooks (auto-ingest; dogfooding enabler)
 
 > **Reasonix edition (freeze 2026-08-13 — chờ Phase 5A daemon):** kế hoạch + trạng thái
