@@ -104,20 +104,15 @@ CLI ─────────────┘        │            (single inp
                           └─ DualViewRetriever (recall / smart_search / explain)
 ```
 
-### Tasks
+### Tasks (đồng bộ DAEMON-DESIGN.md)
 
-- [ ] `mmem server start` — bind 127.0.0.1 (port cố định hoặc random + token trong file
-  localhost-only), single-instance guard (port bind / PID file), start-on-demand từ
-  hook/CLI/MCP khi chưa chạy, `mmem server stop`, idle-shutdown tùy chọn
-- [ ] Endpoints tối thiểu: `POST /observe` (single input → `observe_trace` + incremental
-  index), `GET /recall`, `GET /sessions`, `GET /explain`; auth bằng token
-- [ ] Hook bridge đổi từ "ghi thẳng store" → `POST /observe` (append nhanh, model warm
-  trong daemon — bỏ hẳn vấn đề cold load + index stale)
-- [ ] MCP server thành **thin client** → daemon (stdio server giữ nguyên tool surface,
-  chỉ forward; `MemoryService` dời vào daemon)
-- [ ] CLI `observe/recall/sessions/index/explain` → gọi daemon nếu đang chạy, fallback
-  in-process (không break khi daemon tắt)
-- [ ] Rebuild index 1 lần (daemon hoặc CLI) để gom 273 units hiện tại (index đang stale 10:23)
+1. `mmem/client.py` — HTTP client + `ensure()` (start-on-demand, locator, `/health` service verify, retry/backoff, unlink locator stale)
+2. `mmem/server.py` — ThreadingHTTPServer, handlers, IndexQueue + worker (debounce/count + dedupe/project + flush shutdown&idle + startup reconcile count-based), 2-lock (LOCK_APPEND/LOCK_INDEX), single-instance (bind-first), idle timer (default 0), `--detach`
+3. Fix `DenseStore._write_vectors` atomic (tmp + rename) — trước hoặc cùng task 2
+4. CLI: `mmem server start|stop|status` + route `observe/recall/sessions/index/explain` → client (+`--in-process` fallback)
+5. MCP server → thin client (giữ tool surface)
+6. Hook bridge → `POST /observe` (bỏ ghi thẳng store) — mở FREEZE
+7. `POST /index/rebuild` 1 lần + verify done-when + tests (server, concurrency, batch, reconcile, fallback)
 
 ### Done when
 
