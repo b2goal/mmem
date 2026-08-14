@@ -51,7 +51,7 @@ class MemoryService:
         self,
         *,
         content: str,
-        session_id: str,
+        session_id: str = "",
         project: str,
         hook_type: str = "observation",
         source_type: str = "observation",

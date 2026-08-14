@@ -110,6 +110,34 @@ def test_daemon_turn_dedup(daemon_env) -> None:
     assert len(units) == 4  # 1 (turn 7) + 1 (turn 8) + 2 tool calls
 
 
+def test_observe_without_session_is_honest(daemon_env) -> None:
+    """A caller with no session identity (hook bridge) omits session_id; the
+    daemon stores the unit without a session — no fabricated value, no fake
+    session row, no misleading provenance."""
+    pid = client.observe(content="session-less hook unit banana", project="demo",
+                         metadata={"turn": 5})["observation_id"]
+    assert isinstance(pid, str) and len(pid) > 8
+
+    from mmem.store import TraceStore
+
+    import os as _os
+
+    store = TraceStore(root=Path(_os.environ["MMEM_DATA_DIR"]))
+    units = store.load_units(project="demo")
+    assert any(u.id == pid and u.session_id == "" for u in units), "unit must be stored session-less"
+    assert (Path(_os.environ["MMEM_DATA_DIR"]) / "projects" / "demo" / "traces" / "no-session.jsonl").exists()
+
+    # The internal seq-counting row (session_id='') must never surface as a session.
+    sessions = store.list_sessions(project="demo")
+    assert all(s.session_id != "" for s in sessions)
+
+    # Dedup scope includes project: identical content at the same turn in a
+    # DIFFERENT project must not be collapsed (old key without project would).
+    id2 = client.observe(content="session-less hook unit banana", project="other",
+                         metadata={"turn": 5})["observation_id"]
+    assert id2 != pid
+
+
 def test_reconcile_enqueues_project_with_missing_index(tmp_path, monkeypatch) -> None:
     """Count-based reconcile: a project with traces but no dense index is skipped
     (nothing persistent to reconcile); with dense_meta and fewer indexed ids it

@@ -2,11 +2,15 @@
 """Reasonix hook bridge -> mmem (Zero-Mem). Reads a Reasonix hook payload (JSON on
 stdin) and appends a trace unit to the mmem store.
 
-Convention mirrors the agentmemory reasonix-bridge.mjs:
+Convention:
   * session_id = latest Reasonix transcript filename (%APPDATA%\\reasonix\\sessions
-    or ~\\.reasonix\\sessions), so mmem sessions map 1:1 to Reasonix sessions
-    (fallback: reasonix-<YYYYMMDD-HHMMSS>).
-  * project    = git-root basename of the payload cwd.
+    or ~\\.reasonix\\sessions), so mmem sessions map 1:1 to Reasonix sessions.
+    Resolved ONCE per session (SessionStart/SessionEnd or TTL) and cached per
+    project in .temp/hook-session-cache.json — at any time there is at most one
+    active session per project, so the cache is safe. On resolution failure the
+    field is omitted entirely (honest "no session", never a fabricated value).
+  * project    = git-root basename of the payload cwd (also cached with the
+    session, refreshed when the event cwd leaves the cached root).
 
 Events ingested: UserPromptSubmit, PostToolUse, Stop, SubagentStop, Notification,
 PreCompact, SessionStart/SessionEnd (markers). PreToolUse / PostLLMCall are
@@ -18,7 +22,6 @@ import os
 import subprocess
 import sys
 import time
-from datetime import datetime
 from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8")
@@ -63,13 +66,6 @@ def latest_session_id() -> str | None:
         except OSError:
             continue
     return best
-
-
-def session_id() -> str:
-    sid = latest_session_id()
-    if sid:
-        return sid
-    return "reasonix-" + datetime.now().strftime("%Y%m%d-%H%M%S")
 
 
 def git_root(cwd: str) -> Path:
@@ -149,6 +145,77 @@ def _ensure_env(root: Path) -> None:
     os.environ.setdefault("MMEM_OV_CACHE", str(_store_root() / ".cache" / "ov"))
 
 
+# ---------------------------------------------------------------------------
+# Per-project session/root cache
+#
+# The hook runs as a FRESH process per event, so the "dict" lives in a small
+# JSON file under the repo's gitignored .temp/. At any time there is at most
+# ONE active Reasonix session per project, so a per-project cache is safe (no
+# concurrent-session ambiguity). Session + git root are resolved ONCE per
+# session — on SessionStart/SessionEnd or TTL expiry (~62ms scan + ~39ms git
+# subprocess) — and every other event reads the cache (~0ms). When resolution
+# fails, session_id is OMITTED from the request (honest absence, never a
+# fabricated value).
+# ---------------------------------------------------------------------------
+SESSION_TTL_S = 4 * 3600
+
+
+def _cache_path() -> Path:
+    return _store_root() / ".temp" / "hook-session-cache.json"
+
+
+def _load_cache() -> dict:
+    try:
+        return json.loads(_cache_path().read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _save_cache(cache: dict) -> None:
+    try:
+        _cache_path().parent.mkdir(parents=True, exist_ok=True)
+        _cache_path().write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass  # cache is an optimization — never let it break the agent loop
+
+
+def _is_under(path: str, root: str) -> bool:
+    p = os.path.normcase(os.path.abspath(path))
+    r = os.path.normcase(os.path.abspath(root))
+    return p == r or p.startswith(r + os.sep)
+
+
+def _resolve_entry(cache: dict, cwd: str, event: str) -> tuple[Path, str | None, bool]:
+    """Return (root, session_id_or_None, reused).
+
+    Reuses the cached entry when the event's cwd is still inside the cached
+    root and the entry is fresh (and the event is not a session boundary).
+    Otherwise resolves git root + latest session once and updates the cache.
+    """
+    now = time.time()
+    entry = next(
+        (e for e in cache.values() if _is_under(cwd, e.get("root", ""))),
+        None,
+    )
+    fresh = (
+        entry is not None
+        and event not in ("SessionStart", "SessionEnd")
+        and now - (entry.get("ts") or 0) < SESSION_TTL_S
+    )
+    if fresh:
+        return Path(entry["root"]), (entry.get("session_id") or None), True
+
+    root = git_root(cwd)
+    sid = latest_session_id()  # may be None (no transcript found)
+    cache[root.name or "default"] = {
+        "root": str(root),
+        "session_id": sid or "",
+        "ts": now,
+    }
+    _save_cache(cache)
+    return root, sid, False
+
+
 def main() -> int:
     t_start = time.perf_counter()
     raw = sys.stdin.read()
@@ -171,12 +238,15 @@ def main() -> int:
         return 0  # PreToolUse / PostLLMCall / unknown -> inspect-only, no ingest
 
     cwd = payload.get("cwd") or os.getcwd()
-    root = git_root(cwd)
+    root, sid, reused = _resolve_entry(_load_cache(), cwd, event)
     _ensure_env(root)
     if os.environ.get("MMEM_HOOK_DEBUG"):
-        print(f"[mmem-reasonix] event={event} cwd={cwd!r} root={root} sid={session_id()[:24]}", file=sys.stderr)
+        print(
+            f"[mmem-reasonix] event={event} cwd={cwd!r} root={root} "
+            f"sid={sid[:24] if sid else '(none)'} cache={'hit' if reused else 'resolve'}",
+            file=sys.stderr,
+        )
     project = root.name or "default"
-    sid = session_id()
     meta = {"event": event, "cwd": cwd, "turn": payload.get("turn")}
 
     def emit(hook_type: str, content: str, extra: dict | None = None) -> None:
@@ -185,13 +255,16 @@ def main() -> int:
         try:
             from mmem.client import observe as daemon_observe
 
-            daemon_observe(
+            kwargs = dict(
                 content=content,
-                session_id=sid,
                 project=project,
                 hook_type=hook_type,
                 metadata={"source": "reasonix-hook", **(extra or {})},
+                caller="mmem-hook",
             )
+            if sid:
+                kwargs["session_id"] = sid  # absent -> honest "no session"
+            daemon_observe(**kwargs)
             ok = True
         except Exception as exc:  # never break the agent loop over memory
             print(f"[mmem-reasonix] observe via daemon failed: {exc}", file=sys.stderr)

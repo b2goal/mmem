@@ -32,6 +32,21 @@ def test_trace_store_append_and_list_sessions(store: TraceStore) -> None:
     assert loaded[0].seq == 0
 
 
+def test_session_less_append_never_surfaces_as_session(store: TraceStore) -> None:
+    """Units appended without a session (session_id="") land in the per-project
+    no-session file, keep a working seq, and are hidden from list_sessions."""
+    a = observe(store, content="session-less unit one", session_id="", project="demo")
+    b = observe(store, content="session-less unit two", session_id="", project="demo")
+    assert (store.root / "projects" / "demo" / "traces" / "no-session.jsonl").exists()
+
+    loaded = [u for u in store.load_units(project="demo") if u.session_id == ""]
+    assert {u.id for u in loaded} == {a.id, b.id}
+    assert [u.seq for u in loaded] == [0, 1], "seq must keep incrementing per project"
+
+    sessions = store.list_sessions(project="demo")
+    assert sessions == [], "session-less bookkeeping row must not surface"
+
+
 def test_path_traversal_in_project_and_session_is_neutralized(store: TraceStore) -> None:
     # Bug 1: raw project/session values must never escape the data root.
     observe(

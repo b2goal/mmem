@@ -22,7 +22,8 @@ class DaemonService:
     def observe_trace(self, *, content, session_id, project, hook_type="observation",
                       source_type="observation", metadata=None) -> str:
         resp = daemon_client.observe(content=content, session_id=session_id,
-                                     project=project, hook_type=hook_type, metadata=metadata)
+                                     project=project, hook_type=hook_type, metadata=metadata,
+                                     caller="mmem-mcp")
         return resp["observation_id"]
 
     def save_memory(self, *, content, session_id="manual", project="",
@@ -30,19 +31,21 @@ class DaemonService:
                     supersedes_reason="") -> str:
         resp = daemon_client.save(content=content, session_id=session_id, project=project,
                                   memory_type=memory_type, concepts=concepts, files=files,
-                                  supersedes=supersedes, supersedes_reason=supersedes_reason)
+                                  supersedes=supersedes, supersedes_reason=supersedes_reason,
+                                  caller="mmem-mcp")
         return resp["observation_id"]
 
     def invalidate(self, *, observation_id, reason, superseded_by="",
                    session_id="manual") -> str:
         resp = daemon_client.invalidate(observation_id=observation_id, reason=reason,
-                                        superseded_by=superseded_by, session_id=session_id)
+                                        superseded_by=superseded_by, session_id=session_id,
+                                        caller="mmem-mcp")
         return json.dumps(resp)
 
     def reactivate(self, *, observation_id, session_id="manual",
                    reason="reactivated by agent") -> str:
         resp = daemon_client.reactivate(observation_id=observation_id, session_id=session_id,
-                                        reason=reason)
+                                        reason=reason, caller="mmem-mcp")
         return json.dumps(resp)
 
     def list_sessions(self, project: str = "") -> str:
@@ -77,12 +80,18 @@ def create_server(service=None) -> MCPServer:
     @server.tool(name="memory_observe")
     def memory_observe(
         content: str,
-        session_id: str,
         project: str,
+        session_id: str = "",
         hook_type: str = "observation",
         metadata_json: str = "{}",
     ) -> str:
-        """Record an interaction trace unit for later retrieval."""
+        """Record an interaction trace unit for later retrieval.
+
+        `session_id` is optional: omit it when the calling agent has no real
+        session identity (the daemon stores the unit without a session rather
+        than a fabricated value); pass it when you do (e.g. the current
+        transcript / conversation id).
+        """
         try:
             metadata = json.loads(metadata_json) if metadata_json else {}
             if not isinstance(metadata, dict):

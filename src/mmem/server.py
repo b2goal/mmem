@@ -84,24 +84,26 @@ class Daemon:
         _write_locator(self.port, self._token)
 
     # ---------------- write path ----------------
-    def append_and_enqueue(self, *, content: str, session_id: str, project: str,
+    def append_and_enqueue(self, *, content: str, session_id: str = "", project: str,
                            hook_type: str = "observation", source_type: str = "observation",
                            metadata: dict | None = None) -> str:
         """Durable append under LOCK_APPEND (~ms) + enqueue index job. Never blocks on the model.
 
-        Turn-level dedup (idempotent observe): an identical (session, turn, hook_type,
-        content-hash) within the dedup window returns the already-stored id instead of
-        appending a second unit — collapses Stop+StopFailure firing twice for the same
-        turn (Reasonix emits both). Turn-less events (e.g. PostToolUse) are never
-        deduped, so legitimately repeated tool calls and repeated prompts in later
-        turns are kept."""
+        Turn-level dedup (idempotent observe): an identical (project, session, turn,
+        hook_type, content-hash) within the dedup window returns the already-stored id
+        instead of appending a second unit — collapses Stop+StopFailure firing twice
+        for the same turn (Reasonix emits both). Turn-less events (e.g. PostToolUse)
+        are never deduped, so legitimately repeated tool calls and repeated prompts in
+        later turns are kept. `session_id` is optional: "" means "no session" (callers
+        like the hook bridge that have no session identity omit it — never a fabricated
+        value)."""
         import hashlib
 
         turn = (metadata or {}).get("turn")
         with self.lock_append:
             if turn is not None:
                 key = hashlib.sha256(
-                    f"{session_id}|{turn}|{hook_type}|{content}".encode()).hexdigest()
+                    f"{project}|{session_id}|{turn}|{hook_type}|{content}".encode()).hexdigest()
                 now = time.monotonic()
                 if len(self._seen) > 4096:  # prune stale entries
                     self._seen = {k: v for k, v in self._seen.items()
@@ -397,6 +399,28 @@ def make_handler(daemon: Daemon):
             expected = f"Bearer {daemon._token}"
             return hmac.compare_digest(auth, expected)
 
+        def _log_write(self, path: str, body: dict, result: str) -> None:
+            """One INFO line per write request so daemon.log shows exactly who
+            wrote what and from where: endpoint, client address, caller (User-Agent),
+            project, session ('' = honest "no session"), hook/memory type and a
+            truncated content preview. Full content/metadata stay at DEBUG."""
+            preview = (body.get("content") or "").replace("\n", " ")[:120]
+            logger.info(
+                "POST %s from %s:%s ua=%s project=%s session=%s type=%s -> %s content=%r",
+                path,
+                self.client_address[0],
+                self.client_address[1],
+                self.headers.get("User-Agent", "-"),
+                body.get("project", ""),
+                body.get("session_id", ""),
+                body.get("hook_type", "") or body.get("memory_type", "") or "-",
+                result,
+                preview,
+            )
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug("POST %s full body: %s", path,
+                             json.dumps(body, ensure_ascii=False)[:2000])
+
         def do_GET(self):  # noqa: N802
             daemon.last_activity = time.monotonic()
             if self.path.split("?")[0] in ("/health",):
@@ -454,10 +478,11 @@ def make_handler(daemon: Daemon):
             try:
                 if path == "/observe":
                     uid = daemon.append_and_enqueue(
-                        content=body.get("content", ""), session_id=body.get("session_id", "unknown"),
+                        content=body.get("content", ""), session_id=body.get("session_id", ""),
                         project=body.get("project", ""), hook_type=body.get("hook_type", "observation"),
                         source_type=body.get("source_type", "observation"), metadata=body.get("metadata"),
                     )
+                    self._log_write(path, body, uid)
                     self._send(200, {"observation_id": uid})
                 elif path == "/save":
                     uid = daemon.save_and_enqueue(
@@ -466,6 +491,7 @@ def make_handler(daemon: Daemon):
                         concepts=body.get("concepts", ""), files=body.get("files", ""),
                         supersedes=body.get("supersedes", ""),
                         supersedes_reason=body.get("supersedes_reason", ""))
+                    self._log_write(path, body, uid)
                     self._send(200, {"observation_id": uid})
                 elif path == "/invalidate":
                     daemon.invalidate(
@@ -473,12 +499,14 @@ def make_handler(daemon: Daemon):
                         reason=body.get("reason", ""),
                         superseded_by=body.get("superseded_by", ""),
                         session_id=body.get("session_id", "manual"))
+                    self._log_write(path, body, body.get("observation_id", ""))
                     self._send(200, {"ok": True})
                 elif path == "/reactivate":
                     daemon.reactivate(
                         observation_id=body.get("observation_id", ""),
                         session_id=body.get("session_id", "manual"),
                         reason=body.get("reason", "reactivated by agent"))
+                    self._log_write(path, body, body.get("observation_id", ""))
                     self._send(200, {"ok": True})
                 elif path == "/index/rebuild":
                     with daemon.lock_index:

@@ -94,7 +94,11 @@ class TraceStore:
         return path
 
     def _trace_path(self, project: str, session_id: str) -> Path:
-        return self._project_dir(project) / f"{safe_component(session_id)}.jsonl"
+        # Session-less units (callers that honestly omit session_id, e.g. the
+        # hook bridge on cache miss) share one clearly-named file per project
+        # instead of falling into safe_component's generic "default" name.
+        component = safe_component(session_id) if session_id else "no-session"
+        return self._project_dir(project) / f"{component}.jsonl"
 
     def ensure_session(self, session_id: str, project: str) -> None:
         with sqlite3.connect(self._db_path) as conn:
@@ -266,11 +270,15 @@ class TraceStore:
             return {row[0] for row in conn.execute(query, params)}
 
     def list_sessions(self, project: str | None = None) -> list[SessionInfo]:
+        # Session-less units keep an internal (session_id='') row only for seq
+        # counting; it is not a real session and must never surface here.
         query = "SELECT session_id, project, started_at, ended_at, observation_count FROM sessions"
         params: tuple[str, ...] = ()
         if project:
-            query += " WHERE project = ?"
+            query += " WHERE project = ? AND session_id != ''"
             params = (project,)
+        else:
+            query += " WHERE session_id != ''"
         query += " ORDER BY started_at DESC"
         with sqlite3.connect(self._db_path) as conn:
             rows = conn.execute(query, params).fetchall()

@@ -8,6 +8,12 @@ from mmem.retrieval import RecallHit
 from mmem.store import SessionInfo
 
 
+def _session_prefix(unit: TraceUnit) -> str:
+    """'From session <id> at ' when the unit belongs to a real session;
+    '' for session-less units (honest absence, nothing to misattribute)."""
+    return f"From session {unit.session_id} at " if unit.session_id else ""
+
+
 def format_recall_hits(
     hits: list[RecallHit],
     *,
@@ -34,13 +40,13 @@ def format_recall_hits(
             if hit.supersedes:
                 note = f" — {hit.supersedes_reason}" if hit.supersedes_reason else ""
                 parts.append(
-                    f"From session {hit.unit.session_id} at {hit.unit.timestamp} "
+                    f"{_session_prefix(hit.unit)}{hit.unit.timestamp} "
                     f"(observation_id: {hit.unit.id}) "
                     f"(superseded: {hit.supersedes}{note}): {hit.unit.content}"
                 )
             else:
                 parts.append(
-                    f"From session {hit.unit.session_id} at {hit.unit.timestamp} "
+                    f"{_session_prefix(hit.unit)}{hit.unit.timestamp} "
                     f"(observation_id: {hit.unit.id}): {hit.unit.content}"
                 )
         return "\n\n".join(parts)

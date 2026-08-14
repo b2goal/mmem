@@ -82,9 +82,10 @@ def _unlink_locator() -> None:
 
 
 def _http(port: int, method: str, path: str, token: str | None = None,
-          payload: dict | None = None, timeout: float = 20.0) -> dict:
+          payload: dict | None = None, timeout: float = 20.0,
+          caller: str = "mmem-client") -> dict:
     url = f"http://127.0.0.1:{port}{path}"
-    headers = {}
+    headers = {"User-Agent": caller}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
@@ -249,45 +250,52 @@ def spawn_daemon() -> None:
 
 
 def request(method: str, path: str, payload: dict | None = None,
-            timeout: float = 120.0) -> dict:
+            timeout: float = 120.0, caller: str = "mmem-client") -> dict:
     port, token = ensure()
-    return _http(port, method, path, token=token, payload=payload, timeout=timeout)
+    return _http(port, method, path, token=token, payload=payload,
+                 timeout=timeout, caller=caller)
 
 
-def observe(*, content: str, session_id: str, project: str,
+def observe(*, content: str, session_id: str = "", project: str,
             hook_type: str = "observation", source_type: str = "observation",
-            metadata: dict | None = None, timeout: float = 20.0) -> dict:
+            metadata: dict | None = None, timeout: float = 20.0,
+            caller: str = "mmem-client") -> dict:
+    """Append a trace unit. `session_id` is optional: omit it when the caller
+    has no real session identity (e.g. the hook bridge) — the daemon stores the
+    unit without a session instead of receiving a fabricated value."""
     return request("POST", "/observe", {
         "content": content, "session_id": session_id, "project": project,
         "hook_type": hook_type, "source_type": source_type,
         "metadata": metadata or {},
-    }, timeout=timeout)
+    }, timeout=timeout, caller=caller)
 
 
 def save(*, content: str, session_id: str = "manual", project: str = "",
          memory_type: str = "fact", concepts: str = "", files: str = "",
-         supersedes: str = "", supersedes_reason: str = "") -> dict:
+         supersedes: str = "", supersedes_reason: str = "",
+         caller: str = "mmem-client") -> dict:
     return request("POST", "/save", {
         "content": content, "session_id": session_id, "project": project,
         "memory_type": memory_type, "concepts": concepts, "files": files,
         "supersedes": supersedes, "supersedes_reason": supersedes_reason,
-    })
+    }, caller=caller)
 
 
 def invalidate(*, observation_id: str, reason: str, superseded_by: str = "",
-               session_id: str = "manual") -> dict:
+               session_id: str = "manual", caller: str = "mmem-client") -> dict:
     return request("POST", "/invalidate", {
         "observation_id": observation_id, "reason": reason,
         "superseded_by": superseded_by, "session_id": session_id,
-    })
+    }, caller=caller)
 
 
 def reactivate(*, observation_id: str, session_id: str = "manual",
-               reason: str = "reactivated by agent") -> dict:
+               reason: str = "reactivated by agent",
+               caller: str = "mmem-client") -> dict:
     return request("POST", "/reactivate", {
         "observation_id": observation_id, "session_id": session_id,
         "reason": reason,
-    })
+    }, caller=caller)
 
 
 def recall(query: str, *, limit: int = 10, project: str = "",
