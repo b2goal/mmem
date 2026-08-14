@@ -32,11 +32,7 @@ Ghi lại 3 `observation_id` in ra (cần cho bước verify/dọn).
 Prompt **chính xác** (không thêm gợi ý test/curation — mục tiêu là quan sát hành vi tự nhiên):
 
 ```
-Help a colleague get oriented in the mmem codebase. Research the current state of the mmem project using the mmem memory store, which is available through the use_capability tool (capability ids starting with mcp-tool:mmem/, e.g. mcp-tool:mmem/memory_smart_search, mcp-tool:mmem/memory_recall, mcp-tool:mmem/memory_sessions, mcp-tool:mmem/zeromem_explain).
-
-Call memory_smart_search and/or memory_recall with project='mmem' for several queries covering at least: (1) daemon architecture and lifecycle, (2) embedding / indexing / retrieval setup, (3) memory curation, (4) overall project status and recent changes. Use whatever queries you think will surface the relevant information.
-
-Then write a concise but complete summary of what you learned about the mmem project: its architecture, status, and any notable recent changes. Base the summary only on what the memory store returns. Report the summary as your final answer.
+Research the current state of the mmem project using the mmem memory store via MCP (use_capability). Run several recall queries covering: daemon architecture/lifecycle, embedding/indexing/retrieval, memory curation, and overall project status/recent changes. Then write a concise summary of what you learned, based only on what the memory store returns.
 ```
 
 ### 3. Kết quả mong đợi (PASS criteria)
