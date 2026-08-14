@@ -34,6 +34,13 @@ class GraphStore:
         # paths); cache per (project, db mtime) since graph.db only changes on
         # rebuild/import.
         self._snapshot_cache: dict[tuple[str, int], GraphSnapshot] = {}
+        # In-process snapshot patched incrementally by append_units() so the
+        # observe path's load_snapshot() doesn't re-read the whole graph from
+        # sqlite after every write. Valid only while the db mtime matches the
+        # one we patched at; external writers (another process) fall back to
+        # the mtime-keyed reload.
+        self._live_snapshot: dict[str, GraphSnapshot] = {}
+        self._live_snapshot_mtime: dict[str, int] = {}
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self._db_path)
@@ -71,6 +78,8 @@ class GraphStore:
             conn.execute("DELETE FROM entity_context_edges WHERE project = ?", (project,))
             conn.execute("DELETE FROM context_adjacency WHERE project = ?", (project,))
             conn.commit()
+        self._live_snapshot.pop(project, None)
+        self._live_snapshot_mtime.pop(project, None)
 
     def build_from_units(self, project: str, units: list[TraceUnit]) -> GraphStats:
         self.clear_project(project)
@@ -175,6 +184,12 @@ class GraphStore:
         new_ids = {unit.id for unit in ordered if unit.id not in known_context_ids}
         entity_edges = 0
         adjacency_edges = 0
+        # Delta accumulated during the db write, replayed onto the in-memory
+        # snapshot afterwards so update()'s load_snapshot() avoids a full
+        # graph re-read on the observe path.
+        new_entity_ids: dict[str, str] = {}
+        new_edges: list[tuple[str, str, float]] = []
+        new_adjacency: list[tuple[str, str]] = []
         with self._connect() as conn:
             for index, unit in enumerate(ordered):
                 if unit.id not in new_ids:
@@ -201,6 +216,8 @@ class GraphStore:
                         (project, entity_id, unit.id, weight),
                     )
                     entity_edges += 1
+                    new_entity_ids[normalized] = entity_id
+                    new_edges.append((unit.id, entity_id, weight))
                 if index > 0:
                     prev = ordered[index - 1]
                     if prev.session_id == unit.session_id:
@@ -213,8 +230,38 @@ class GraphStore:
                             (project, prev.id, unit.id),
                         )
                         adjacency_edges += 1
+                        new_adjacency.append((prev.id, unit.id))
             conn.commit()
+        self._patch_live_snapshot(project, new_entity_ids, new_edges, new_adjacency)
         return self.stats(project)
+
+    def _patch_live_snapshot(
+        self,
+        project: str,
+        new_entity_ids: dict[str, str],
+        new_edges: list[tuple[str, str, float]],
+        new_adjacency: list[tuple[str, str]],
+    ) -> None:
+        """Replay an append_units() delta onto the in-memory snapshot (if any).
+
+        Mirrors exactly what was written to sqlite so the observe path's
+        load_snapshot() returns the patched copy without re-reading the whole
+        graph. Idempotent: entities/edges are keyed, and a context id is only
+        ever written once per append (new unit ids).
+        """
+        live = self._live_snapshot.get(project)
+        if live is None:
+            return
+        for normalized, entity_id in new_entity_ids.items():
+            live.entities.setdefault(entity_id, normalized)
+        for context_id, entity_id, weight in new_edges:
+            live.entity_context.setdefault(context_id, {})[entity_id] = weight
+        for from_id, to_id in new_adjacency:
+            live.adjacency.setdefault(from_id, []).append(to_id)
+        try:
+            self._live_snapshot_mtime[project] = self._db_path.stat().st_mtime_ns
+        except OSError:
+            pass
 
     def stats(self, project: str) -> GraphStats:
         with self._connect() as conn:
@@ -282,6 +329,9 @@ class GraphStore:
             db_mtime = self._db_path.stat().st_mtime_ns
         except OSError:
             db_mtime = 0
+        live = self._live_snapshot.get(project)
+        if live is not None and self._live_snapshot_mtime.get(project) == db_mtime:
+            return live
         cached = self._snapshot_cache.get((project, db_mtime))
         if cached is not None:
             return cached
@@ -310,4 +360,8 @@ class GraphStore:
             ):
                 snapshot.adjacency.setdefault(from_id, []).append(to_id)
         self._snapshot_cache[(project, db_mtime)] = snapshot
+        # Establish the in-process snapshot so a subsequent append_units()
+        # can patch it instead of forcing a full re-read.
+        self._live_snapshot[project] = snapshot
+        self._live_snapshot_mtime[project] = db_mtime
         return snapshot

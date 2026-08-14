@@ -155,8 +155,63 @@ def test_cross_project_rebuild_does_not_collide_entity_ids(tmp_path, monkeypatch
     assert stats_append.entities >= 1
 
 
-def test_same_timestamp_units_keep_insertion_order_not_uuid_order(tmp_path, monkeypatch) -> None:
-    # Bug 3: units with identical timestamps (transcript imports) were sorted by
+def test_append_units_patches_live_snapshot_without_reload(tmp_path, monkeypatch) -> None:
+    # Phase 5B perf: after append_units(), load_snapshot must return the same
+    # in-memory object (patched) — no full graph re-read from sqlite — and the
+    # patched snapshot must agree with what a fresh process would read.
+    monkeypatch.setenv("MMEM_DATA_DIR", str(tmp_path))
+    store = TraceStore(root=tmp_path)
+    observe(store, content="Zero-Mem uses PageRank in auth.py", session_id="s1", project="demo", hook_type="user_prompt")
+    graph = GraphStore(root=tmp_path)
+    graph.build_from_units("demo", store.load_units(project="demo"))
+    snap_before = graph.load_snapshot("demo")  # establishes the live snapshot
+    known = set(snap_before.entity_context)
+
+    observe(store, content="GammaDelta propagates through graph.py", session_id="s1", project="demo", hook_type="assistant_response")
+    graph.append_units("demo", store.load_units(project="demo"), known_context_ids=known)
+
+    snap_after = graph.load_snapshot("demo")
+    assert snap_after is snap_before, "append_units must patch, not reload, the snapshot"
+    units = store.load_units(project="demo")
+    assert any("gammadelta" in entity_id for entity_id in snap_after.entities)
+    assert units[-1].id in snap_after.entity_context
+    assert units[-1].id in snap_after.adjacency.get(units[-2].id, [])
+
+    # A fresh process (new GraphStore) reads the same state from sqlite.
+    fresh = GraphStore(root=tmp_path)
+    fresh_snap = fresh.load_snapshot("demo")
+    assert fresh_snap.entities == snap_after.entities
+    assert set(fresh_snap.entity_context) == set(snap_after.entity_context)
+    assert fresh_snap.adjacency == snap_after.adjacency
+
+
+def test_build_from_units_invalidates_live_snapshot(tmp_path, monkeypatch) -> None:
+    # A full rebuild changes the graph wholesale; the next load_snapshot must
+    # re-read from sqlite instead of returning a stale patched copy.
+    monkeypatch.setenv("MMEM_DATA_DIR", str(tmp_path))
+    store = TraceStore(root=tmp_path)
+    observe(store, content="AlphaBeta in module_a.py", session_id="s1", project="demo", hook_type="user_prompt")
+    graph = GraphStore(root=tmp_path)
+    graph.build_from_units("demo", store.load_units(project="demo"))
+    first = graph.load_snapshot("demo")
+
+    store.append(TraceUnit.create(session_id="s1", project="demo", content="GammaDelta replaced module_a.py"))
+    graph.append_units("demo", store.load_units(project="demo"), known_context_ids=set(first.entity_context))
+    patched = graph.load_snapshot("demo")
+    assert patched is first
+
+    graph.build_from_units("demo", store.load_units(project="demo"))
+    rebuilt = graph.load_snapshot("demo")
+    assert rebuilt is not first, "full rebuild must invalidate the patched snapshot"
+    assert rebuilt is not patched
+    # The rebuild re-reads the whole corpus: the new unit's entity is there and
+    # a fresh process sees the identical state from sqlite.
+    assert any("gammadelta" in entity_id for entity_id in rebuilt.entities)
+    fresh = GraphStore(root=tmp_path)
+    assert fresh.load_snapshot("demo").entities == rebuilt.entities
+
+
+def test_same_timestamp_units_keep_insertion_order_not_uuid_order(tmp_path, monkeypatch) -> None:    # Bug 3: units with identical timestamps (transcript imports) were sorted by
     # uuid4 hex, scrambling turn/episode/adjacency order. The per-session
     # ordinal must win.
     monkeypatch.setenv("MMEM_DATA_DIR", str(tmp_path))
