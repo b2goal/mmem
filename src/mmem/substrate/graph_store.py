@@ -93,7 +93,7 @@ class GraphStore:
                 for normalized, count in counts.items():
                     entity_id = entity_ids.get(normalized)
                     if not entity_id:
-                        entity_id = f"ent:{normalized}"
+                        entity_id = f"ent:{project}:{normalized}"
                         entity_ids[normalized] = entity_id
                         conn.execute(
                             "INSERT INTO entities (id, project, name, normalized) VALUES (?, ?, ?, ?)",
@@ -163,8 +163,9 @@ class GraphStore:
         Same per-unit logic as build_from_units() but WITHOUT clearing the
         graph: NER per unit is corpus-independent (extract_entities is
         deterministic per text; weights are count/total within the unit;
-        entity ids are name-derived), so the entities / entity_context_edges
-        produced here are identical to a full rebuild.
+        entity ids are project-scoped name-derived, so they never collide
+        across projects), so the entities / entity_context_edges produced
+        here are identical to a full rebuild.
 
         SAFE ONLY when new units are appended at the end of their session
         (the observe path). Mid-session insertion would need to rewire the
@@ -185,7 +186,7 @@ class GraphStore:
                     counts[normalized] = counts.get(normalized, 0) + 1
                 total = sum(counts.values()) or 1
                 for normalized, count in counts.items():
-                    entity_id = f"ent:{normalized}"
+                    entity_id = f"ent:{project}:{normalized}"
                     conn.execute(
                         "INSERT OR IGNORE INTO entities (id, project, name, normalized) VALUES (?, ?, ?, ?)",
                         (entity_id, project, normalized, normalized),

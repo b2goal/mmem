@@ -117,6 +117,44 @@ def test_project_indexer_builds_graph_and_hierarchy_file(tmp_path, monkeypatch) 
     assert explain["hierarchy"]["turns"] >= 1
 
 
+def test_cross_project_rebuild_does_not_collide_entity_ids(tmp_path, monkeypatch) -> None:
+    # Bug: entity ids were name-derived (`ent:{normalized}`) with a global PK,
+    # so rebuilding a second project that shares entity names with an already
+    # indexed one raised "UNIQUE constraint failed: entities.id" (e.g. clims
+    # vs mmem both extracting bash-command fragments). Ids must be
+    # project-scoped: `ent:{project}:{normalized}`.
+    monkeypatch.setenv("MMEM_DATA_DIR", str(tmp_path))
+    store = TraceStore(root=tmp_path)
+    shared = "CLIMS migration plan uses PageRank in auth.py"
+    observe(store, content=shared, session_id="s1", project="alpha", hook_type="user_prompt")
+    observe(store, content=shared, session_id="s1", project="beta", hook_type="user_prompt")
+
+    graph = GraphStore(root=tmp_path)
+    alpha_units = store.load_units(project="alpha")
+    beta_units = store.load_units(project="beta")
+
+    stats_alpha = graph.build_from_units("alpha", alpha_units)  # must not raise
+    stats_beta = graph.build_from_units("beta", beta_units)  # must not raise (was: IntegrityError)
+
+    assert stats_alpha.entities >= 1
+    assert stats_beta.entities >= 1
+
+    # Each project keeps its own entities; ids are project-scoped.
+    alpha_snapshot = graph.load_snapshot("alpha")
+    beta_snapshot = graph.load_snapshot("beta")
+    alpha_names = set(alpha_snapshot.entities.values())
+    beta_names = set(beta_snapshot.entities.values())
+    assert alpha_names == beta_names  # same entity names extracted from identical content
+    assert all(entity_id.startswith("ent:alpha:") for entity_id in alpha_snapshot.entities)
+    assert all(entity_id.startswith("ent:beta:") for entity_id in beta_snapshot.entities)
+    assert set(alpha_snapshot.entities).isdisjoint(set(beta_snapshot.entities))
+
+    # Incremental append after a foreign project indexed the same names must
+    # also be idempotent and collision-free.
+    stats_append = graph.append_units("alpha", alpha_units, known_context_ids=set(alpha_snapshot.adjacency.keys()))
+    assert stats_append.entities >= 1
+
+
 def test_same_timestamp_units_keep_insertion_order_not_uuid_order(tmp_path, monkeypatch) -> None:
     # Bug 3: units with identical timestamps (transcript imports) were sorted by
     # uuid4 hex, scrambling turn/episode/adjacency order. The per-session
