@@ -127,14 +127,83 @@ def _kill_pid(pid: int) -> None:
     time.sleep(0.5)
 
 
+def _pid_alive(pid: int) -> bool:
+    """True when an OS process with this pid actually exists (Windows-safe).
+
+    The locator's pid is the ground truth for "is the daemon process still
+    alive". A missing pid means the daemon is really gone. On Windows
+    `os.kill(pid, 0)` is not a liveness probe, so use OpenProcess with
+    PROCESS_QUERY_LIMITED_INFORMATION instead.
+    """
+    if not pid or pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = ctypes.windll.kernel32.OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid)
+        )
+        if not handle:
+            return False
+        ctypes.windll.kernel32.CloseHandle(handle)
+        return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _health_poll(port: int, attempts: int = 3, timeout: float = 3.0) -> dict | None:
+    """Retry /health a few times before declaring the daemon dead.
+
+    A single probe can miss while the daemon is warming up (bound but not yet
+    serving / embedder loading). One miss must not be mistaken for a dead
+    daemon, or `ensure()` would kill a healthy daemon and start a respawn loop.
+    """
+    for _ in range(attempts):
+        h = health(port, timeout=timeout)
+        if h:
+            return h
+        time.sleep(0.3)
+    return None
+
+
 def ensure(timeout: float = _START_TIMEOUT_S) -> tuple[int, str]:
-    """Return (port, token) of a running daemon, starting one on demand."""
+    """Return (port, token) of a running daemon, starting one on demand.
+
+    A daemon whose process is alive but not yet healthy (still warming) is
+    *waited for*, never killed — killing it would make every concurrent client
+    respawn it and re-enter the warm-up window (the hook bridge, MCP server and
+    CLI all call `ensure()` independently).
+    """
     loc = _read_locator()
     if loc and loc.get("service") == SERVICE:
-        h = health(int(loc["port"]))
-        if h:
-            return int(loc["port"]), str(loc["token"])
-        _kill_pid(int(loc.get("pid") or 0))  # stale daemon may still hold the port
+        port = int(loc["port"])
+        pid = int(loc.get("pid") or 0)
+        if _pid_alive(pid):
+            h = _health_poll(port)
+            if h:
+                return port, str(loc["token"])
+            # Process alive but not healthy yet (warming): wait, don't kill.
+            deadline = time.monotonic() + timeout
+            delay = 0.5
+            while time.monotonic() < deadline:
+                time.sleep(delay)
+                delay = min(delay * 2, 3.0)
+                if not _pid_alive(pid):
+                    break  # daemon actually died -> respawn below
+                h = health(port)
+                if h:
+                    return port, str(loc["token"])
+            if _pid_alive(pid):
+                raise DaemonError(
+                    f"mmem daemon (pid {pid}) alive but unhealthy within {timeout:.0f}s "
+                    f"(log: {data_dir() / 'daemon.log'})"
+                )
+        # Process is really gone: kill the stale pid and respawn below.
+        _kill_pid(pid)
 
     _unlink_locator()  # stale locator (dead daemon or foreign service on the port)
     spawn_daemon()
@@ -145,7 +214,7 @@ def ensure(timeout: float = _START_TIMEOUT_S) -> tuple[int, str]:
         delay = min(delay * 2, 1.5)
         loc = _read_locator()
         if loc and loc.get("service") == SERVICE:
-            h = health(int(loc["port"]))
+            h = _health_poll(int(loc["port"]))
             if h:
                 return int(loc["port"]), str(loc["token"])
     raise DaemonError(f"mmem daemon did not become ready within {timeout:.0f}s "

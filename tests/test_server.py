@@ -214,3 +214,121 @@ def test_reconcile_ignores_inactive_units(tmp_path, monkeypatch) -> None:
     (pdir / "dense_unit_ids.json").write_text('["u2"]', encoding="utf-8")
     d.reconcile_startup()
     assert d.queue.qsize() >= 1
+
+
+def test_health_answers_during_embedder_warmup(tmp_path, monkeypatch) -> None:
+    """Regression: /health must respond as soon as the port binds, while the
+    embedder is still warming in the background. Before the fix the daemon
+    warmed in the main thread *before* serve_forever(), so clients saw a
+    bound-but-silent port and killed-and-respawned the daemon (warm-up loop)."""
+    monkeypatch.setenv("MMEM_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("MMEM_EMBED_BACKEND", "hash")
+    monkeypatch.setenv("MMEM_DENSE_SEED", "0")
+    monkeypatch.delenv("MMEM_DAEMON_TOKEN", raising=False)
+
+    # Simulate a slow embedder so the warm window is observable.
+    import mmem.embed.factory as ef
+
+    slow_created = {"n": 0}
+    orig_create = ef.create_embedder
+
+    def slow_create():
+        slow_created["n"] += 1
+        time.sleep(0.8)  # warm takes ~0.8s; health must answer during it
+        return orig_create()
+
+    monkeypatch.setattr(ef, "create_embedder", slow_create)
+    monkeypatch.setattr(ef, "_embedder", None)
+
+    daemon = Daemon(port=0, idle_minutes=0)
+    thread = threading.Thread(target=daemon.start, daemon=True)
+    thread.start()
+    try:
+        # Wait for locator (written right after bind, before warm completes)
+        loc = None
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                loc = json.loads((tmp_path / "daemon.json").read_text(encoding="utf-8"))
+            except Exception:
+                loc = None
+            if loc:
+                break
+            time.sleep(0.05)
+        assert loc is not None, "locator not written"
+
+        # health must answer while the (slow) embedder is still warming
+        h = None
+        for _ in range(20):
+            h = client.health(int(loc["port"]), timeout=1.0)
+            if h is not None:
+                break
+            time.sleep(0.05)
+        assert h is not None, "/health did not answer during embedder warm-up"
+        assert h["service"] == "mmem-daemon"
+        assert slow_created["n"] >= 1, "slow embedder was actually used"
+    finally:
+        daemon.request_shutdown()
+        thread.join(timeout=10)
+
+
+def test_pid_alive(tmp_path) -> None:
+    assert client._pid_alive(0) is False
+    assert client._pid_alive(-1) is False
+    assert client._pid_alive(2 ** 31) is False  # implausibly large pid
+    import os
+
+    assert client._pid_alive(os.getpid()) is True
+
+
+def test_ensure_waits_for_warming_daemon(tmp_path, monkeypatch) -> None:
+    """ensure() must wait for (not kill) a daemon whose process is alive but
+    still warming — killing it is the respawn-loop root cause."""
+    monkeypatch.setenv("MMEM_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("MMEM_DAEMON_PORT", "3122")
+    client._write_locator(3122, "tok-warm")
+    killed = {"n": 0}
+    monkeypatch.setattr(client, "_kill_pid", lambda pid: killed.__setitem__("n", killed["n"] + 1))
+    spawned = {"n": 0}
+    monkeypatch.setattr(client, "spawn_daemon", lambda: spawned.__setitem__("n", spawned["n"] + 1))
+    calls = {"n": 0}
+
+    def warm_health(port, timeout=3.0):
+        calls["n"] += 1
+        if calls["n"] < 4:  # first few probes miss (warming), then healthy
+            return None
+        return {"service": client.SERVICE, "port": port}
+
+    monkeypatch.setattr(client, "health", warm_health)
+    port, token = client.ensure(timeout=10)
+    assert killed["n"] == 0, "warming daemon must not be killed"
+    assert spawned["n"] == 0, "warming daemon must not be respawned"
+    assert port == 3122 and token == "tok-warm"
+
+
+def test_ensure_kills_only_dead_daemon(tmp_path, monkeypatch) -> None:
+    """A locator whose pid is dead must lead to exactly one respawn."""
+    monkeypatch.setenv("MMEM_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("MMEM_DAEMON_PORT", "3122")
+    client._write_locator(3122, "tok-stale")
+    monkeypatch.setattr(client, "_pid_alive", lambda pid: False)  # pid gone
+    killed = {"n": 0}
+    monkeypatch.setattr(client, "_kill_pid", lambda pid: killed.__setitem__("n", killed["n"] + 1))
+    spawned = {"n": 0}
+
+    def fake_spawn():
+        spawned["n"] += 1
+        client._write_locator(3122, "tok-fresh")
+
+    monkeypatch.setattr(client, "spawn_daemon", fake_spawn)
+
+    def fresh_health(port, timeout=3.0):
+        if spawned["n"] >= 1:
+            return {"service": client.SERVICE, "port": port}
+        return None
+
+    monkeypatch.setattr(client, "health", fresh_health)
+    port, token = client.ensure(timeout=10)
+    assert spawned["n"] == 1, "dead-pid daemon must be spawned exactly once"
+    assert killed["n"] == 1
+    assert port == 3122 and token == "tok-fresh"

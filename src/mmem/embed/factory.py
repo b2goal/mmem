@@ -1,15 +1,28 @@
 from __future__ import annotations
 
+import threading
+
 from mmem.config import embed_backend, embed_model, use_openvino
 from mmem.embed.base import EmbeddingBackend, HashEmbeddingBackend
 
 _embedder: EmbeddingBackend | None = None
+_embedder_lock = threading.Lock()
 
 
 def get_embedder() -> EmbeddingBackend:
+    """Return the process-wide embedder, creating it on first use.
+
+    Thread-safe: the daemon warms the embedder in a background thread while
+    serving requests, and the index worker / recall can call this concurrently
+    — without the lock two threads could both build the (expensive) OpenVINO
+    backend.
+    """
     global _embedder
-    if _embedder is None:
-        _embedder = create_embedder()
+    if _embedder is not None:
+        return _embedder
+    with _embedder_lock:
+        if _embedder is None:
+            _embedder = create_embedder()
     return _embedder
 
 

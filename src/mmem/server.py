@@ -292,17 +292,27 @@ class Daemon:
         if self.idle_minutes > 0:
             threading.Thread(target=self._idle_loop, name="mmem-idle", daemon=True).start()
         self.write_locator()
-        # Warm the embedder before serving: index updates then run in ~100-500ms
-        # instead of stalling recall behind a 10-15s cold model load.
-        try:
-            from mmem.embed import get_embedder
+        # Serve immediately: /health must answer while the embedder is warming
+        # up, otherwise clients (hook bridge, MCP, CLI) see a bound-but-silent
+        # port, time out, and kill-and-respawn the daemon -> warm-up loop.
+        serve_thread = threading.Thread(target=self.httpd.serve_forever, name="mmem-http",
+                                        daemon=True)
+        serve_thread.start()
+        # Warm the embedder in the background: index updates then run in
+        # ~100-500ms instead of stalling the first recall behind a 10-20s cold
+        # model load. Serving already started, so health stays responsive.
+        def _warm() -> None:
+            try:
+                from mmem.embed import get_embedder
 
-            logger.info("warming embedder (%s)...", get_embedder())
-        except Exception as exc:
-            logger.warning("embedder warm-up failed: %s", exc)
-        logger.info("mmem daemon listening on 127.0.0.1:%s (pid=%s)", self.port, os.getpid())
+                logger.info("warming embedder (%s)...", get_embedder())
+            except Exception as exc:
+                logger.warning("embedder warm-up failed: %s", exc)
+            logger.info("mmem daemon listening on 127.0.0.1:%s (pid=%s)", self.port, os.getpid())
+
+        threading.Thread(target=_warm, name="mmem-warm", daemon=True).start()
         try:
-            self.httpd.serve_forever()
+            serve_thread.join()
         finally:
             self._drain_and_close()
 
