@@ -17,6 +17,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -98,14 +99,26 @@ def inspect_log(payload: dict) -> None:
     if os.environ.get("MMEM_HOOK_INSPECT") not in ("1", "true", "yes"):
         return
     try:
-        import time
-
         line = json.dumps(
             {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "raw": payload},
             ensure_ascii=False,
         )
         with open(".temp/reasonix-hook-inspect.jsonl", "a", encoding="utf-8") as f:
             f.write(line + "\n")
+    except Exception:
+        pass
+
+
+def timing_log(record: dict) -> None:
+    """Append a timing record to a gitignored JSONL.
+
+    The hook process runs synchronously under Reasonix (the client waits for
+    it), so `total_ms` == how long the agent loop was blocked by this hook.
+    `observe_ms` isolates the mmem daemon call inside it. Never raises.
+    """
+    try:
+        with open(".temp/reasonix-hook-timing.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
     except Exception:
         pass
 
@@ -137,6 +150,7 @@ def _ensure_env(root: Path) -> None:
 
 
 def main() -> int:
+    t_start = time.perf_counter()
     raw = sys.stdin.read()
     if not raw.strip():
         return 0
@@ -166,6 +180,8 @@ def main() -> int:
     meta = {"event": event, "cwd": cwd, "turn": payload.get("turn")}
 
     def emit(hook_type: str, content: str, extra: dict | None = None) -> None:
+        t0 = time.perf_counter()
+        ok = False
         try:
             from mmem.client import observe as daemon_observe
 
@@ -176,11 +192,22 @@ def main() -> int:
                 hook_type=hook_type,
                 metadata={"source": "reasonix-hook", **(extra or {})},
             )
+            ok = True
         except Exception as exc:  # never break the agent loop over memory
             print(f"[mmem-reasonix] observe via daemon failed: {exc}", file=sys.stderr)
         else:
             if os.environ.get("MMEM_HOOK_DEBUG"):
                 print(f"[mmem-reasonix] wrote {hook_type} sid={sid[:24]} project={project} root={root}", file=sys.stderr)
+        finally:
+            timing_log({
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "event": event,
+                "hook_type": hook_type,
+                "total_ms": round((time.perf_counter() - t_start) * 1000, 1),
+                "observe_ms": round((time.perf_counter() - t0) * 1000, 1),
+                "ok": ok,
+                "project": project,
+            })
 
     if event == "UserPromptSubmit":
         emit("user_prompt", truncate(payload.get("prompt", ""), 4000), meta)
