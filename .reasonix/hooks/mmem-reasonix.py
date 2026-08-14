@@ -110,15 +110,30 @@ def inspect_log(payload: dict) -> None:
         pass
 
 
+def _store_root() -> Path:
+    """Central store root: the mmem repo this bridge ships from.
+
+    Hooks are installed globally (all workspaces) but must write into ONE
+    store — the same `D:/source/mmem/.mmem-data` the global MCP config points
+    at — with the `project` field distinguishing workspaces. Deriving the root
+    from this file's location (repo-relative) keeps it correct even when the
+    hook fires from another workspace's cwd. `MMEM_DATA_DIR` env still wins.
+    """
+    return Path(__file__).resolve().parents[2]
+
+
 def _ensure_env(root: Path) -> None:
     """Pin the same embedder config as the MCP server so hook-appended units are
     indexed with the exact same backend (OpenVINO INT4 on GPU) and cache.
-    `setdefault` keeps explicit user overrides working."""
-    os.environ.setdefault("MMEM_DATA_DIR", str(root / ".mmem-data"))
+    `setdefault` keeps explicit user overrides working. Data dir defaults to the
+    central store (repo of this bridge), NOT the per-workspace git root, so a
+    hook fired from any project lands in the shared store.
+    """
+    os.environ.setdefault("MMEM_DATA_DIR", str(_store_root() / ".mmem-data"))
     os.environ.setdefault("MMEM_EMBED_BACKEND", "openvino")
     os.environ.setdefault("MMEM_OV_DEVICE", "GPU")
     os.environ.setdefault("MMEM_OV_INT4", "1")
-    os.environ.setdefault("MMEM_OV_CACHE", str(root / ".cache" / "ov"))
+    os.environ.setdefault("MMEM_OV_CACHE", str(_store_root() / ".cache" / "ov"))
 
 
 def main() -> int:
