@@ -110,3 +110,4 @@ to the new one with the `(superseded: …)` marker.
 - Mechanics: `docs/DAEMON-DESIGN.md` §9 (design, locked decisions)
 - Plan/tasks: `docs/PLAN.md` Phase 5B
 - Tests: `tests/test_curation.py`, `tests/test_server.py` (Phase 5B suite)
+- Live test (subagent → parent report): `docs/JIT-CURATION-LIVE-TEST.md` + `tests/manual/jit_curation_probe.py`
