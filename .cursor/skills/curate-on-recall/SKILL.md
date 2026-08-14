@@ -7,7 +7,7 @@ description: Guide the agent to curate the mmem memory store while recalling —
 
 > **Cơ chế chính đã chuyển sang JIT prompt (2026-08-13):** với recall qua **MCP**
 > (`memory_recall` / `memory_smart_search`), bảng quyết định dưới đây được server
-> tự đính kèm trong response dạng `<curation_jit>...</curation_jit>` mỗi khi có hits —
+> tự đính kèm trong response dạng `<action_instructions>...</action_instructions>` mỗi khi có hits —
 > agent **không cần load skill này**. Skill còn lại là **full reference** cho:
 > `mmem recall` qua CLI (không có JIT prompt), case hiếm, và giải thích cơ chế
 > (marker `(superseded: …)`, chain resolution, `include_invalid`).

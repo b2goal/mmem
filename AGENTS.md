@@ -8,7 +8,7 @@
 ## Curation khi recall (JIT prompt — không cần load skill qua MCP)
 
 - Recall qua MCP (`memory_recall` / `memory_smart_search`): response **tự kèm prompt
-  `<curation_jit>...</curation_jit>`** mỗi khi có hits — làm theo prompt đó:
+  `<action_instructions>...</action_instructions>`** mỗi khi có hits — làm theo prompt đó:
   - **meta-envelope noise** (`[memory_*] args=…`) / **rác** → `memory_invalidate(observation_id=<id>, reason="...")`
   - **fact cũ/mâu thuẫn** mà bản thay thế ĐÃ tồn tại → `memory_invalidate(observation_id=<id cũ>, superseded_by=<id mới>, reason="...")`
   - cần lưu bản mới → `memory_save(content=<bản mới>, supersedes=<id cũ>, supersedes_reason="...")`

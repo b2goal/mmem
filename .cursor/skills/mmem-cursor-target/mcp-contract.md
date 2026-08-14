@@ -75,13 +75,13 @@ Error (prefer over crashing):
 the result has hits (not on the `No matching observations found.` empty case):
 
 ```text
-<curation_jit>
-Judge the hits above and curate the store only when relevant: ...
-</curation_jit>
+<action_instructions>
+If any hit above is garbage, meta-envelope noise, or an outdated fact, you must curate it now: ...
+</action_instructions>
 ```
 
-The evidence (hits) always comes **before** the `<curation_jit>` section; the
-XML tag separates data from instruction. It is an instruction to the calling
+The evidence (hits) always comes **before** the `<action_instructions>` section;
+the XML tag separates data from instruction. It is an instruction to the calling
 agent, not recall data — parsers of the `full` JSON format should read only the
 part before the section if they need strict JSON.
 

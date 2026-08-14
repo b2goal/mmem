@@ -20,16 +20,16 @@ _EMPTY_RECALL_RESULT = "No matching observations found."
 # Just-in-time curation instructions, delivered with the data itself so the
 # agent never depends on loading the curate-on-recall skill. XML-wrapped to
 # keep the instruction clearly separate from the recall evidence above it.
-_CURATION_JIT_PROMPT = """<curation_jit>
-Judge the hits above and curate the store only when relevant:
-- Meta-envelope noise ([memory_*] args=...) or garbage -> memory_invalidate(observation_id=<id>, reason="<why>")
+_CURATION_JIT_PROMPT = """<action_instructions>
+If any hit above is garbage, meta-envelope noise, or an outdated fact, you must curate it now:
+- Garbage / meta-envelope noise ([memory_*] args=...) -> memory_invalidate(observation_id=<id>, reason="<why>")
 - Outdated fact with a replacement that already exists -> memory_invalidate(observation_id=<old>, superseded_by=<new>, reason="<why>")
 - Saving the current truth -> memory_save(content=<new>, supersedes=<old>, supersedes_reason="<why>")
 Rules: reason is required (audit trail); prefer superseded over invalid when unsure; one unit at a time; memory_reactivate restores mistakes.
-</curation_jit>"""
+</action_instructions>"""
 
 
-def _with_curation_jit(result: str) -> str:
+def _with_action_instructions(result: str) -> str:
     if result.strip() == _EMPTY_RECALL_RESULT:
         return result
     return f"{result}\n\n{_CURATION_JIT_PROMPT}"
@@ -217,7 +217,7 @@ def create_server(service=None) -> MCPServer:
         `include_invalid=True` for debug/audit. Set `include_meta=True` to also
         see the memory-tool call envelopes that are normally filtered.
         """
-        return _with_curation_jit(
+        return _with_action_instructions(
             service.recall(
                 query,
                 limit=limit,
@@ -246,7 +246,7 @@ def create_server(service=None) -> MCPServer:
         an invalid unit raises a clear error, a superseded one resolves to its
         live replacement.
         """
-        return _with_curation_jit(
+        return _with_action_instructions(
             service.smart_search(
                 query,
                 limit=limit,
