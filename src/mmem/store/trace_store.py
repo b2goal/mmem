@@ -130,8 +130,9 @@ class TraceStore:
                 (unit.session_id, unit.project),
             ).fetchone()
             unit.seq = int(row[0]) if row is not None else 0
+            payload = json.dumps(unit.to_dict(), ensure_ascii=False) + "\n"
             with trace_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(unit.to_dict(), ensure_ascii=False) + "\n")
+                fh.write(payload)
             conn.execute(
                 """
                 UPDATE sessions
@@ -143,7 +144,56 @@ class TraceStore:
             conn.commit()
         finally:
             conn.close()
+        # Keep the in-memory units cache current so the observe path's
+        # load_units() doesn't re-parse the whole corpus after every append.
+        self._patch_units_cache(unit, trace_path, payload)
         return unit
+
+    def _patch_units_cache(self, unit: TraceUnit, trace_path: Path, payload: str) -> None:
+        """Incrementally update the units cache after an append (observe path).
+
+        The cache stores per-file unit lists, so an append only needs to
+        extend one list — no corpus re-parse. The patch is applied ONLY when
+        the trace-file signature differs from the cached one by exactly this
+        append: the appended file's tail must be our payload (newline-agnostic,
+        so text-mode CRLF translation on Windows is tolerated) and every other
+        file must be untouched. Any external change (another process appending
+        to any trace file) drops the cache entry instead, falling back to the
+        normal signature-miss full re-parse — the cache can never be poisoned.
+        """
+        try:
+            size = trace_path.stat().st_size
+            window = len(payload.encode("utf-8")) + 4
+            with trace_path.open("rb") as fh:
+                fh.seek(max(0, size - window))
+                tail = fh.read().decode("utf-8", errors="replace")
+            tail_ok = tail.replace("\r\n", "\n").endswith(payload)
+        except OSError:
+            tail_ok = False
+        path_key = str(trace_path)  # units_signature stores paths as str
+        for key in (unit.project, None):
+            cached = self._units_cache.get(key)
+            if cached is None:
+                continue
+            old_sig, files = cached
+            old_entries = {path: (mtime, size) for path, mtime, size in old_sig}
+            current_sig = self.units_signature(key)
+            current_entries = {path: (mtime, size) for path, mtime, size in current_sig}
+            safe = tail_ok
+            if safe:
+                for path, mtime, size in current_sig:
+                    if path == path_key:
+                        continue
+                    if old_entries.get(path) != (mtime, size):
+                        safe = False  # another file changed externally
+                        break
+            if safe and set(current_entries) - {path_key} != set(old_entries) - {path_key}:
+                safe = False  # a file appeared/disappeared
+            if safe:
+                files.setdefault(trace_path, []).append(unit)
+                self._units_cache[key] = (current_sig, files)
+                continue
+            self._units_cache.pop(key, None)
 
     def set_status(
         self,
@@ -297,12 +347,16 @@ class TraceStore:
         sig = self.units_signature(project)
         cached = self._units_cache.get(project)
         if cached is not None and cached[0] == sig:
-            return cached[1]
+            # Cache holds per-file unit lists so append() can patch it
+            # incrementally; the returned order matches a fresh parse
+            # (files sorted by path, units in line order within each file).
+            return [unit for path in sorted(cached[1]) for unit in cached[1][path]]
 
         projects_root = self.root / "projects"
         if not projects_root.exists():
             return []
         units: list[TraceUnit] = []
+        files: dict[Path, list[TraceUnit]] = {}
         project_dirs = [projects_root / safe_component(project)] if project else projects_root.iterdir()
         # Backfill ordinals from trace-file line order for legacy records whose
         # JSON lacks a seq field (same-timestamp imports would otherwise sort
@@ -315,6 +369,7 @@ class TraceStore:
             if not traces_dir.exists():
                 continue
             for trace_file in sorted(traces_dir.glob("*.jsonl")):
+                file_units: list[TraceUnit] = []
                 with trace_file.open(encoding="utf-8") as fh:
                     for line in fh:
                         line = line.strip()
@@ -325,7 +380,10 @@ class TraceStore:
                         if unit.seq is None:
                             unit.seq = seq_counter.get(key, 0)
                         seq_counter[key] = seq_counter.get(key, 0) + 1
-                        units.append(unit)
+                        file_units.append(unit)
+                if file_units:
+                    files[trace_file] = file_units
+        units = [unit for path in sorted(files) for unit in files[path]]
         # Phase 5B: merge sidecar status (active/superseded/invalid) onto units.
         # The JSONL never carries status — unit_status is the single source of
         # truth; a unit without a sidecar row is implicitly active.
@@ -339,7 +397,7 @@ class TraceStore:
             unit.invalidated_at = status["invalidated_at"]
             unit.invalidated_reason = status["invalidated_reason"]
             unit.invalidated_by = status["invalidated_by"]
-        self._units_cache[project] = (sig, units)
+        self._units_cache[project] = (sig, files)
         return units
 
     def _status_rows(self, project: str | None) -> dict[str, dict]:

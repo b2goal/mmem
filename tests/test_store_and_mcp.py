@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from mmem.ingest import observe
+from mmem.models import TraceUnit
 from mmem.retrieval import Bm25Retriever
 from mmem.services import MemoryService, TOOL_NAMES
 from mmem.store import TraceStore
@@ -45,6 +46,50 @@ def test_session_less_append_never_surfaces_as_session(store: TraceStore) -> Non
 
     sessions = store.list_sessions(project="demo")
     assert sessions == [], "session-less bookkeeping row must not surface"
+
+
+def test_append_patches_units_cache_without_reparse(store: TraceStore, monkeypatch) -> None:
+    # Phase 5B perf: after the first load populates the cache, an append must
+    # patch the cache instead of forcing load_units to re-parse the corpus.
+    store.append(TraceUnit.create(session_id="s1", project="demo", content="first"))
+    store.load_units(project="demo")
+
+    def boom(*args, **kwargs):
+        raise AssertionError("load_units re-parsed trace files after append")
+
+    monkeypatch.setattr(TraceUnit, "from_dict", staticmethod(boom))
+
+    store.append(TraceUnit.create(session_id="s1", project="demo", content="second"))
+    units = store.load_units(project="demo")
+    assert [u.content for u in units] == ["first", "second"]
+
+
+def test_units_cache_keeps_file_sorted_order_across_new_sessions(store: TraceStore) -> None:
+    # A new session file that sorts BEFORE existing ones must still be returned
+    # in file-sorted order (not blindly appended at the end of the list).
+    store.append(TraceUnit.create(session_id="z-session", project="demo", content="z"))
+    store.load_units(project="demo")
+    store.append(TraceUnit.create(session_id="a-session", project="demo", content="a"))
+    assert [u.content for u in store.load_units(project="demo")] == ["a", "z"]
+
+
+def test_units_cache_reparses_on_external_file_change(store: TraceStore, tmp_path) -> None:
+    # Another process appends straight to the trace file (bypassing this
+    # store's API): the cached signature no longer matches, so load_units must
+    # fall back to a full re-parse and see the external unit — never a stale
+    # or poisoned cache.
+    store.append(TraceUnit.create(session_id="s1", project="demo", content="first"))
+    store.load_units(project="demo")
+    trace = tmp_path / "projects" / "demo" / "traces" / "s1.jsonl"
+    with trace.open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                TraceUnit.create(session_id="s1", project="demo", content="external").to_dict(),
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
+    assert [u.content for u in store.load_units(project="demo")] == ["first", "external"]
 
 
 def test_path_traversal_in_project_and_session_is_neutralized(store: TraceStore) -> None:
