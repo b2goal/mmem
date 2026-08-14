@@ -211,6 +211,67 @@ def test_build_from_units_invalidates_live_snapshot(tmp_path, monkeypatch) -> No
     assert fresh.load_snapshot("demo").entities == rebuilt.entities
 
 
+def test_graph_excludes_tool_envelopes_and_session_events(tmp_path, monkeypatch) -> None:
+    # Tool-call envelopes ("[bash] args=...", "[bash] FAILED args=...") and
+    # session bookkeeping are noise for the graph: no NER, no context nodes,
+    # and adjacency skips them (conversation turns stay connected).
+    monkeypatch.setenv("MMEM_DATA_DIR", str(tmp_path))
+    store = TraceStore(root=tmp_path)
+    observe(store, content="Zero-Mem PageRank in auth.py", session_id="s1", project="demo", hook_type="user_prompt")
+    observe(store, content='[bash] args={"command": "taskkill //pid 12345"}', session_id="s1", project="demo")
+    observe(store, content="PageRank refinement in graph.py", session_id="s1", project="demo", hook_type="assistant_response")
+    observe(store, content="[bash] FAILED args={\"command\": \"rm -rf /tmp/x\"}", session_id="s1", project="demo")
+    observe(store, content="[reasonix session start]", session_id="s1", project="demo")
+
+    graph = GraphStore(root=tmp_path)
+    graph.build_from_units("demo", store.load_units(project="demo"))
+    snap = graph.load_snapshot("demo")
+    units = store.load_units(project="demo")
+    conv = [u for u in units if not u.content.startswith("[")]
+    noise = [u for u in units if u.content.startswith("[")]
+    assert len(conv) == 2 and len(noise) == 3
+
+    # conversation-only contexts; no entities born from envelope/session text
+    assert {u.id for u in conv} == set(snap.entity_context)
+    for u in noise:
+        assert u.id not in snap.entity_context
+        assert u.id not in snap.adjacency
+    assert not any("taskkill" in eid or "pid12345" in eid or "rm -rf" in eid for eid in snap.entities)
+    # adjacency connects the two conversation turns directly (envelope skipped)
+    assert conv[1].id in snap.adjacency.get(conv[0].id, [])
+
+
+def test_graph_filter_append_units_matches_build(tmp_path, monkeypatch) -> None:
+    # Incremental append_units applies the same filter as build_from_units and
+    # stays byte-identical to what a fresh process reads from sqlite.
+    monkeypatch.setenv("MMEM_DATA_DIR", str(tmp_path))
+    store = TraceStore(root=tmp_path)
+    observe(store, content="OpenVINO uses PageRank in auth.py", session_id="s1", project="demo", hook_type="user_prompt")
+    graph = GraphStore(root=tmp_path)
+    graph.build_from_units("demo", store.load_units(project="demo"))
+    snap = graph.load_snapshot("demo")
+    known = set(snap.entity_context)
+
+    observe(store, content='[edit_file] args={"path": "D:/x.py"}', session_id="s1", project="demo")
+    observe(store, content="GammaDelta inference on GPU", session_id="s1", project="demo", hook_type="assistant_response")
+    graph.append_units("demo", store.load_units(project="demo"), known_context_ids=known)
+
+    snap2 = graph.load_snapshot("demo")
+    units = store.load_units(project="demo")
+    conv = [u for u in units if not u.content.startswith("[")]
+    env = [u for u in units if u.content.startswith("[")]
+    assert {u.id for u in conv} == set(snap2.entity_context)
+    assert env[0].id not in snap2.entity_context
+    assert any("gammadelta" in eid for eid in snap2.entities)
+    assert conv[-1].id in snap2.adjacency.get(conv[-2].id, [])
+
+    fresh = GraphStore(root=tmp_path)
+    fresh_snap = fresh.load_snapshot("demo")
+    assert fresh_snap.entities == snap2.entities
+    assert fresh_snap.entity_context == snap2.entity_context
+    assert fresh_snap.adjacency == snap2.adjacency
+
+
 def test_same_timestamp_units_keep_insertion_order_not_uuid_order(tmp_path, monkeypatch) -> None:    # Bug 3: units with identical timestamps (transcript imports) were sorted by
     # uuid4 hex, scrambling turn/episode/adjacency order. The per-session
     # ordinal must win.

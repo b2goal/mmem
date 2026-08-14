@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -7,6 +8,31 @@ from pathlib import Path
 from mmem.config import data_dir
 from mmem.models import TraceUnit, unit_order_key
 from mmem.substrate.ner import extract_entities, normalize_entity
+
+# Tool-call envelopes observed by the hook bridge ("[bash] args=...",
+# "[edit_file] FAILED args=...") and session bookkeeping units
+# ("[reasonix session start/end]") are noise for the entity-context graph —
+# they dominate the entity store (bash paths/flags extracted as "entities")
+# and the entity-embedding cost, while adding no conversational signal.
+# They stay in the trace store for recall (BM25 / turn context) but are
+# excluded from NER / graph adjacency. Conversation turns (assistant
+# responses, user prompts), curated facts (memory_save) and direct
+# observations (e.g. `mmem observe --content "decided to use JWT"`) remain.
+_TOOL_ENVELOPE_RE = re.compile(r"^\[[A-Za-z0-9_]+\](?: FAILED)? args=")
+_SESSION_EVENT_PREFIX = "[reasonix session "
+
+
+def is_graph_unit(unit: TraceUnit) -> bool:
+    """True when a unit should feed the entity-context graph (NER + adjacency).
+
+    Excludes tool-call envelopes and session start/end bookkeeping — the
+    observed noise sources. Everything else (conversation turns, curated
+    facts, direct observations) stays.
+    """
+    content = unit.content or ""
+    if content.startswith(_SESSION_EVENT_PREFIX):
+        return False
+    return not _TOOL_ENVELOPE_RE.match(content)
 
 
 @dataclass
@@ -89,8 +115,11 @@ class GraphStore:
         adjacency_edges = 0
 
         ordered = sorted(units, key=unit_order_key)
+        last_included: TraceUnit | None = None
         with self._connect() as conn:
-            for index, unit in enumerate(ordered):
+            for unit in ordered:
+                if not is_graph_unit(unit):
+                    continue  # tool envelopes / session events: no NER, no adjacency
                 context_nodes += 1
                 entities = extract_entities(unit.content)
                 counts: dict[str, int] = {}
@@ -119,18 +148,17 @@ class GraphStore:
                     )
                     entity_edges += 1
 
-                if index > 0:
-                    prev = ordered[index - 1]
-                    if prev.session_id == unit.session_id:
-                        conn.execute(
-                            """
-                            INSERT OR REPLACE INTO context_adjacency
-                            (project, from_context_id, to_context_id)
-                            VALUES (?, ?, ?)
-                            """,
-                            (project, prev.id, unit.id),
-                        )
-                        adjacency_edges += 1
+                if last_included is not None and last_included.session_id == unit.session_id:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO context_adjacency
+                        (project, from_context_id, to_context_id)
+                        VALUES (?, ?, ?)
+                        """,
+                        (project, last_included.id, unit.id),
+                    )
+                    adjacency_edges += 1
+                last_included = unit
             conn.commit()
 
         return GraphStats(
@@ -190,47 +218,53 @@ class GraphStore:
         new_entity_ids: dict[str, str] = {}
         new_edges: list[tuple[str, str, float]] = []
         new_adjacency: list[tuple[str, str]] = []
+        last_included: TraceUnit | None = None
         with self._connect() as conn:
-            for index, unit in enumerate(ordered):
-                if unit.id not in new_ids:
-                    continue
-                entities = extract_entities(unit.content)
-                counts: dict[str, int] = {}
-                for entity in entities:
-                    normalized = normalize_entity(entity)
-                    counts[normalized] = counts.get(normalized, 0) + 1
-                total = sum(counts.values()) or 1
-                for normalized, count in counts.items():
-                    entity_id = f"ent:{project}:{normalized}"
-                    conn.execute(
-                        "INSERT OR IGNORE INTO entities (id, project, name, normalized) VALUES (?, ?, ?, ?)",
-                        (entity_id, project, normalized, normalized),
-                    )
-                    weight = count / total
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO entity_context_edges
-                        (project, entity_id, context_id, weight)
-                        VALUES (?, ?, ?, ?)
-                        """,
-                        (project, entity_id, unit.id, weight),
-                    )
-                    entity_edges += 1
-                    new_entity_ids[normalized] = entity_id
-                    new_edges.append((unit.id, entity_id, weight))
-                if index > 0:
-                    prev = ordered[index - 1]
-                    if prev.session_id == unit.session_id:
+            for unit in ordered:
+                if not is_graph_unit(unit):
+                    continue  # tool envelopes / session events: no NER, no adjacency
+                is_new = unit.id in new_ids
+                if is_new:
+                    entities = extract_entities(unit.content)
+                    counts: dict[str, int] = {}
+                    for entity in entities:
+                        normalized = normalize_entity(entity)
+                        counts[normalized] = counts.get(normalized, 0) + 1
+                    total = sum(counts.values()) or 1
+                    for normalized, count in counts.items():
+                        entity_id = f"ent:{project}:{normalized}"
+                        conn.execute(
+                            "INSERT OR IGNORE INTO entities (id, project, name, normalized) VALUES (?, ?, ?, ?)",
+                            (entity_id, project, normalized, normalized),
+                        )
+                        weight = count / total
                         conn.execute(
                             """
-                            INSERT OR REPLACE INTO context_adjacency
-                            (project, from_context_id, to_context_id)
-                            VALUES (?, ?, ?)
+                            INSERT OR REPLACE INTO entity_context_edges
+                            (project, entity_id, context_id, weight)
+                            VALUES (?, ?, ?, ?)
                             """,
-                            (project, prev.id, unit.id),
+                            (project, entity_id, unit.id, weight),
                         )
-                        adjacency_edges += 1
-                        new_adjacency.append((prev.id, unit.id))
+                        entity_edges += 1
+                        new_entity_ids[normalized] = entity_id
+                        new_edges.append((unit.id, entity_id, weight))
+                if (
+                    is_new
+                    and last_included is not None
+                    and last_included.session_id == unit.session_id
+                ):
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO context_adjacency
+                        (project, from_context_id, to_context_id)
+                        VALUES (?, ?, ?)
+                        """,
+                        (project, last_included.id, unit.id),
+                    )
+                    adjacency_edges += 1
+                    new_adjacency.append((last_included.id, unit.id))
+                last_included = unit
             conn.commit()
         self._patch_live_snapshot(project, new_entity_ids, new_edges, new_adjacency)
         return self.stats(project)
