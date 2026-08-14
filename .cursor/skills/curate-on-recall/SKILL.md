@@ -56,6 +56,10 @@ without re-deriving it. When omitted, an automatic "superseded by newer save
   keeps the trace and recall resolves chains to the live unit.
 - **`reason` is REQUIRED** for every invalidation — be specific, it's the audit
   trail (`invalidated_by` = your `session_id`).
+- **Subagent / read-only tasks:** if you are not going to write (e.g. a research
+  subagent), do NOT skip silently — report the curation-worthy `observation_id`s
+  and the needed action (invalidate / supersede / save) in your final answer so
+  the parent agent can curate.
 - **One unit at a time.** Never mass-invalidate in a loop; if >~5 garbage units
   appear, fix the top ones and note the rest for a maintenance pass.
 - **Don't invalidate your own search envelope mid-flight** — the meta filter

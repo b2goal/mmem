@@ -14,6 +14,8 @@
   - cần lưu bản mới → `memory_save(content=<bản mới>, supersedes=<id cũ>, supersedes_reason="...")`
 - Luật: `reason` bắt buộc (audit); ưu tiên `superseded` hơn `invalid` khi nghi ngờ; không invalidate hàng
   loạt; mọi thứ hồi được bằng `memory_reactivate`.
+- **Subagent/read-only:** nếu bạn là subagent làm task read-only (research) — **không bỏ qua im lặng**: liệt kê
+  `observation_id` cần curation + hành động cần làm vào final answer để parent agent dọn.
 - Full playbook + ví dụ (cho CLI `mmem recall` và case hiếm): `.cursor/skills/curate-on-recall/SKILL.md`.
 
 ## Repo conventions

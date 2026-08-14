@@ -26,6 +26,7 @@ If any hit above is garbage, meta-envelope noise, or an outdated fact, you must 
 - Outdated fact with a replacement that already exists -> memory_invalidate(observation_id=<old>, superseded_by=<new>, reason="<why>")
 - Saving the current truth -> memory_save(content=<new>, supersedes=<old>, supersedes_reason="<why>")
 Rules: reason is required (audit trail); prefer superseded over invalid when unsure; one unit at a time; memory_reactivate restores mistakes.
+Read-only task (e.g. a research subagent)? Do not skip silently — list the curation-worthy observation_ids and the needed action in your final answer so the parent agent can curate.
 </action_instructions>"""
 
 

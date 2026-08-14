@@ -83,7 +83,10 @@ If any hit above is garbage, meta-envelope noise, or an outdated fact, you must 
 The evidence (hits) always comes **before** the `<action_instructions>` section;
 the XML tag separates data from instruction. It is an instruction to the calling
 agent, not recall data — parsers of the `full` JSON format should read only the
-part before the section if they need strict JSON.
+part before the section if they need strict JSON. The final line asks
+**read-only agents (e.g. research subagents) not to skip silently**: they must
+list curation-worthy `observation_id`s and the needed action in their final
+answer so the parent agent can curate.
 
 ### Content types
 

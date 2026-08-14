@@ -209,6 +209,7 @@ def test_mcp_recall_jit_prompt_attached_when_hits_exist(store: TraceStore) -> No
     assert "<action_instructions>" in text
     assert "memory_invalidate" in text
     assert "memory_save" in text
+    assert "Read-only task" in text  # read-only agents must flag curation-worthy ids to the parent
     assert text.index("JWT auth rotates keys") < text.index("<action_instructions>")  # data first, instruction after
 
 
