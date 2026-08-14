@@ -123,9 +123,9 @@ def _kill_pid(pid: int) -> None:
         import signal
 
         os.kill(pid, signal.SIGTERM)
+        time.sleep(0.5)  # give the process a moment to release the port
     except (OSError, PermissionError):
-        pass
-    time.sleep(0.5)
+        pass  # already dead — don't pay the sleep for a corpse
 
 
 def _pid_alive(pid: int) -> bool:
@@ -156,14 +156,19 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
-def _health_poll(port: int, attempts: int = 3, timeout: float = 3.0) -> dict | None:
+def _health_poll(port: int, attempts: int = 3, timeout: float = 3.0,
+                 deadline: float | None = None) -> dict | None:
     """Retry /health a few times before declaring the daemon dead.
 
     A single probe can miss while the daemon is warming up (bound but not yet
     serving / embedder loading). One miss must not be mistaken for a dead
     daemon, or `ensure()` would kill a healthy daemon and start a respawn loop.
+    When `deadline` (monotonic) is given, the poll stops early instead of
+    running a full extra probe past the caller's total budget.
     """
     for _ in range(attempts):
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
         h = health(port, timeout=timeout)
         if h:
             return h
@@ -178,24 +183,33 @@ def ensure(timeout: float = _START_TIMEOUT_S) -> tuple[int, str]:
     *waited for*, never killed — killing it would make every concurrent client
     respawn it and re-enter the warm-up window (the hook bridge, MCP server and
     CLI all call `ensure()` independently).
+
+    `timeout` is the *total* budget for this call, shared across the warm-wait
+    and respawn phases, so callers that must not block the agent loop (the hook
+    bridge) can pass a small value (e.g. 3s) and get a fast `DaemonError`
+    instead of waiting out a respawn+warm-up. Every health probe inside is
+    scaled to the remaining budget so a single probe cannot overshoot it.
     """
+    deadline = time.monotonic() + timeout
+
+    def _probe_timeout() -> float:
+        """Scale a single /health probe to the remaining budget."""
+        return min(3.0, max(0.5, max(0.1, deadline - time.monotonic()) / 3.0))
+
     loc = _read_locator()
     if loc and loc.get("service") == SERVICE:
         port = int(loc["port"])
         pid = int(loc.get("pid") or 0)
         if _pid_alive(pid):
-            h = _health_poll(port)
+            h = _health_poll(port, attempts=3, timeout=_probe_timeout(), deadline=deadline)
             if h:
                 return port, str(loc["token"])
             # Process alive but not healthy yet (warming): wait, don't kill.
-            deadline = time.monotonic() + timeout
-            delay = 0.5
             while time.monotonic() < deadline:
-                time.sleep(delay)
-                delay = min(delay * 2, 3.0)
+                time.sleep(0.3)
                 if not _pid_alive(pid):
                     break  # daemon actually died -> respawn below
-                h = health(port)
+                h = health(port, timeout=_probe_timeout())
                 if h:
                     return port, str(loc["token"])
             if _pid_alive(pid):
@@ -208,14 +222,12 @@ def ensure(timeout: float = _START_TIMEOUT_S) -> tuple[int, str]:
 
     _unlink_locator()  # stale locator (dead daemon or foreign service on the port)
     spawn_daemon()
-    deadline = time.monotonic() + timeout
-    delay = 0.2
     while time.monotonic() < deadline:
-        time.sleep(delay)
-        delay = min(delay * 2, 1.5)
+        time.sleep(0.2)
         loc = _read_locator()
         if loc and loc.get("service") == SERVICE:
-            h = _health_poll(int(loc["port"]))
+            h = _health_poll(int(loc["port"]), attempts=3, timeout=_probe_timeout(),
+                             deadline=deadline)
             if h:
                 return int(loc["port"]), str(loc["token"])
     raise DaemonError(f"mmem daemon did not become ready within {timeout:.0f}s "
@@ -250,8 +262,9 @@ def spawn_daemon() -> None:
 
 
 def request(method: str, path: str, payload: dict | None = None,
-            timeout: float = 120.0, caller: str = "mmem-client") -> dict:
-    port, token = ensure()
+            timeout: float = 120.0, caller: str = "mmem-client",
+            start_timeout: float | None = None) -> dict:
+    port, token = ensure(timeout=start_timeout if start_timeout is not None else _START_TIMEOUT_S)
     return _http(port, method, path, token=token, payload=payload,
                  timeout=timeout, caller=caller)
 
@@ -259,15 +272,20 @@ def request(method: str, path: str, payload: dict | None = None,
 def observe(*, content: str, session_id: str = "", project: str,
             hook_type: str = "observation", source_type: str = "observation",
             metadata: dict | None = None, timeout: float = 20.0,
-            caller: str = "mmem-client") -> dict:
+            caller: str = "mmem-client", start_timeout: float | None = None) -> dict:
     """Append a trace unit. `session_id` is optional: omit it when the caller
     has no real session identity (e.g. the hook bridge) — the daemon stores the
-    unit without a session instead of receiving a fabricated value."""
+    unit without a session instead of receiving a fabricated value.
+
+    `start_timeout` bounds the daemon *startup* wait (ensure()): the hook
+    bridge passes a small value so a dead/respawning daemon fails fast and the
+    record can be queued to a dead-letter file instead of blocking the agent
+    loop."""
     return request("POST", "/observe", {
         "content": content, "session_id": session_id, "project": project,
         "hook_type": hook_type, "source_type": source_type,
         "metadata": metadata or {},
-    }, timeout=timeout, caller=caller)
+    }, timeout=timeout, caller=caller, start_timeout=start_timeout)
 
 
 def save(*, content: str, session_id: str = "manual", project: str = "",

@@ -216,6 +216,58 @@ def _resolve_entry(cache: dict, cwd: str, event: str) -> tuple[Path, str | None,
     return root, sid, False
 
 
+def _dlq_root() -> Path:
+    return _store_root()
+
+
+def _dlq_append(kwargs: dict) -> bool:
+    """Queue a failed-observe record to the dead-letter file (best-effort).
+    Returns True only when the record was actually queued."""
+    try:
+        from mmem import hook_dlq
+
+        record = {**kwargs, "queued_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        return hook_dlq.append(_dlq_root(), record)
+    except Exception:
+        return False
+
+
+def _dlq_drain() -> None:
+    """Replay queued records now that the daemon is healthy (best-effort)."""
+    try:
+        from mmem import hook_dlq
+        from mmem.client import observe as daemon_observe
+
+        def replay(**record: dict) -> None:
+            kwargs = {k: v for k, v in record.items() if k != "queued_at"}
+            daemon_observe(
+                **kwargs,
+                start_timeout=HOOK_START_TIMEOUT_S,
+                timeout=HOOK_OBSERVE_TIMEOUT_S,
+            )
+
+        n = hook_dlq.drain(_dlq_root(), replay)
+        if n:
+            print(f"[mmem-reasonix] replayed {n} queued DLQ record(s)", file=sys.stderr)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Dead-letter queue (DLQ)
+#
+# When the daemon is down (e.g. killed when Reasonix tears down a session's
+# process tree on switch), a synchronous observe() would block the agent loop
+# for the full ensure() wait. The hook instead: probes health fast (~0.5s),
+# observes with a SHORT start timeout, and on failure appends the record to
+# `.temp/reasonix-hook-dlq.jsonl` (gitignored) via `mmem.hook_dlq`; the next
+# successful event drains the queue (daemon is healthy again). Never raises —
+# the DLQ is best-effort bookkeeping, not a gate on the agent loop.
+# ---------------------------------------------------------------------------
+HOOK_START_TIMEOUT_S = 3.0   # bound ensure() so a dead daemon fails fast
+HOOK_OBSERVE_TIMEOUT_S = 10.0
+
+
 def main() -> int:
     t_start = time.perf_counter()
     raw = sys.stdin.read()
@@ -252,6 +304,8 @@ def main() -> int:
     def emit(hook_type: str, content: str, extra: dict | None = None) -> None:
         t0 = time.perf_counter()
         ok = False
+        queued = False
+        kwargs: dict = {}
         try:
             from mmem.client import observe as daemon_observe
 
@@ -264,13 +318,26 @@ def main() -> int:
             )
             if sid:
                 kwargs["session_id"] = sid  # absent -> honest "no session"
-            daemon_observe(**kwargs)
+            # Always bound the startup wait: when the daemon is healthy ensure()
+            # returns in ms, and if it dies between the probe and the call we
+            # fail fast and queue instead of blocking the agent loop.
+            daemon_observe(
+                **kwargs,
+                timeout=HOOK_OBSERVE_TIMEOUT_S,
+                start_timeout=HOOK_START_TIMEOUT_S,
+            )
             ok = True
         except Exception as exc:  # never break the agent loop over memory
-            print(f"[mmem-reasonix] observe via daemon failed: {exc}", file=sys.stderr)
+            queued = _dlq_append(kwargs)
+            print(
+                f"[mmem-reasonix] observe via daemon failed: {exc}"
+                f"{' (queued to DLQ)' if queued else ''}",
+                file=sys.stderr,
+            )
         else:
             if os.environ.get("MMEM_HOOK_DEBUG"):
                 print(f"[mmem-reasonix] wrote {hook_type} sid={sid[:24]} project={project} root={root}", file=sys.stderr)
+            _dlq_drain()  # daemon is healthy now -> replay queued records
         finally:
             timing_log({
                 "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -279,6 +346,7 @@ def main() -> int:
                 "total_ms": round((time.perf_counter() - t_start) * 1000, 1),
                 "observe_ms": round((time.perf_counter() - t0) * 1000, 1),
                 "ok": ok,
+                "queued": queued,
                 "project": project,
             })
 

@@ -5,6 +5,7 @@ auth, the IndexQueue worker, and the count-based reconcile.
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -360,3 +361,208 @@ def test_ensure_kills_only_dead_daemon(tmp_path, monkeypatch) -> None:
     assert spawned["n"] == 1, "dead-pid daemon must be spawned exactly once"
     assert killed["n"] == 1
     assert port == 3122 and token == "tok-fresh"
+
+
+# ---------------------------------------------------------------------------
+# Hook dead-letter queue + bounded startup (Phase 5A regression)
+# ---------------------------------------------------------------------------
+
+
+def test_observe_start_timeout_fails_fast_when_daemon_down(tmp_path, monkeypatch) -> None:
+    """Regression: the hook bridge must not block the agent loop for the full
+    30s ensure() wait when the daemon is down (killed on session switch).
+    `start_timeout` bounds the startup wait; observe raises quickly."""
+    monkeypatch.setenv("MMEM_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("MMEM_DAEMON_PORT", "3199")
+    monkeypatch.delenv("MMEM_DAEMON_TOKEN", raising=False)
+    # No locator + pid check always False -> ensure() tries to spawn; make the
+    # spawn succeed instantly but never become healthy so we can measure the
+    # bound without a real daemon.
+    monkeypatch.setattr(client, "_pid_alive", lambda pid: False)
+    spawned = {"n": 0}
+
+    def fake_spawn():
+        spawned["n"] += 1
+        client._write_locator(3199, "tok-fresh")
+
+    monkeypatch.setattr(client, "spawn_daemon", fake_spawn)
+    monkeypatch.setattr(client, "health", lambda port, timeout=3.0: None)
+
+    t0 = time.monotonic()
+    with pytest.raises(client.DaemonError):
+        client.observe(content="x", project="p", start_timeout=0.5)
+    elapsed = time.monotonic() - t0
+    assert spawned["n"] == 1
+    assert elapsed < 5.0, f"observe blocked {elapsed:.1f}s — start_timeout not honored"
+
+
+def test_dlq_append_and_drain_roundtrip(tmp_path) -> None:
+    """Queued records are replayed through observe_fn once the daemon is back;
+    successful replays leave the queue empty."""
+    from mmem import hook_dlq
+
+    root = tmp_path
+    hook_dlq.append(root, {"content": "a", "project": "p", "hook_type": "observation"})
+    hook_dlq.append(root, {"content": "b", "project": "p", "hook_type": "observation"})
+    assert hook_dlq.dlq_path(root).exists()
+
+    seen = []
+
+    def fake_observe(**kwargs):
+        seen.append(kwargs["content"])
+
+    assert hook_dlq.drain(root, fake_observe) == 2
+    assert seen == ["a", "b"]
+    assert not hook_dlq.dlq_path(root).exists()
+
+
+def test_dlq_keeps_failures_for_next_drain(tmp_path) -> None:
+    """A record that still fails (daemon still down) stays queued; the next
+    drain retries only the survivors."""
+    from mmem import hook_dlq
+
+    root = tmp_path
+    hook_dlq.append(root, {"content": "good", "project": "p"})
+    hook_dlq.append(root, {"content": "bad", "project": "p"})
+
+    def flaky(**kwargs):
+        if kwargs["content"] == "bad":
+            raise RuntimeError("daemon down")
+
+    assert hook_dlq.drain(root, flaky) == 1
+    # bad stays queued
+    lines = hook_dlq.dlq_path(root).read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1 and "bad" in lines[0]
+
+    seen = []
+
+    def ok(**kwargs):
+        seen.append(kwargs["content"])
+
+    assert hook_dlq.drain(root, ok) == 1
+    assert seen == ["bad"]
+    assert not hook_dlq.dlq_path(root).exists()
+
+
+def test_dlq_corrupt_line_dropped_not_fatal(tmp_path) -> None:
+    """A corrupt JSON line must not kill the drain; valid records still replay."""
+    from mmem import hook_dlq
+
+    root = tmp_path
+    path = hook_dlq.dlq_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("not-json\n" + '{"content": "ok", "project": "p"}\n', encoding="utf-8")
+
+    seen = []
+    assert hook_dlq.drain(root, lambda **kw: seen.append(kw["content"])) == 1
+    assert seen == ["ok"]
+
+
+def test_dlq_lock_contention_drops_append(tmp_path) -> None:
+    """When another process holds the lock, append must return False (caller
+    must not claim success), never block or raise."""
+    from mmem import hook_dlq
+
+    root = tmp_path
+    # Hold the lock ourselves (simulate a concurrent drainer).
+    assert hook_dlq._acquire_lock(root, timeout=1.0) is True
+    try:
+        assert hook_dlq.append(root, {"content": "x", "project": "p"}) is False
+        assert not hook_dlq.dlq_path(root).exists()
+    finally:
+        hook_dlq._release_lock(root)
+    # After release the same append succeeds.
+    assert hook_dlq.append(root, {"content": "x", "project": "p"}) is True
+
+
+def test_dlq_stale_lock_broken_only_when_owner_dead(tmp_path) -> None:
+    """A lock whose owner is alive must not be stolen; a dead owner's lock is
+    broken so the queue stays usable."""
+    from mmem import hook_dlq
+
+    root = tmp_path
+    lock = hook_dlq._lock_path(root)
+    lock.parent.mkdir(parents=True, exist_ok=True)
+
+    # Owner = this process (alive) -> cannot acquire.
+    lock.write_text(str(os.getpid()), encoding="utf-8")
+    assert hook_dlq._acquire_lock(root, timeout=0.3) is False
+
+    # Owner = an impossible pid -> broken and acquired.
+    lock.write_text("999999999", encoding="utf-8")
+    assert hook_dlq._acquire_lock(root, timeout=1.0) is True
+    hook_dlq._release_lock(root)
+
+
+def test_dlq_drain_stops_after_first_failure_and_keeps_rest(tmp_path) -> None:
+    """If the daemon dies mid-drain, the drain stops (respecting its role as a
+    bounded op), keeps the failing record AND all remaining ones queued."""
+    from mmem import hook_dlq
+
+    root = tmp_path
+    for i in range(4):
+        hook_dlq.append(root, {"content": f"c{i}", "project": "p"})
+
+    calls = []
+    attempt = {"n": 0}
+
+    def flaky(**kwargs):
+        calls.append(kwargs["content"])
+        attempt["n"] += 1
+        if attempt["n"] == 2:  # daemon dies on the 2nd replay
+            raise RuntimeError("daemon down")
+
+    assert hook_dlq.drain(root, flaky, timeout=5.0) == 1
+    assert calls == ["c0", "c1"]  # stopped after the failure
+    kept = hook_dlq.dlq_path(root).read_text(encoding="utf-8").splitlines()
+    assert len(kept) == 3  # c1 (failed) + c2 + c3 stay queued
+    for i, line in enumerate(kept):
+        assert f"c{i+1}" in line
+
+
+def test_dlq_drops_record_after_max_attempts(tmp_path) -> None:
+    """A record that always fails must not wedge the queue forever: after
+    _MAX_DLQ_ATTEMPTS failed replays it is dropped."""
+    from mmem import hook_dlq
+
+    root = tmp_path
+    hook_dlq.append(root, {"content": "doomed", "project": "p"})
+
+    def always_fail(**kwargs):
+        raise RuntimeError("daemon down")
+
+    for _ in range(hook_dlq._MAX_DLQ_ATTEMPTS):
+        assert hook_dlq.drain(root, always_fail, timeout=5.0) == 0
+        assert hook_dlq.dlq_path(root).exists()
+
+    # The next drain finds the record past the cap and drops it.
+    assert hook_dlq.drain(root, always_fail, timeout=5.0) == 0
+    assert not hook_dlq.dlq_path(root).exists()
+
+
+def test_dlq_append_succeeds_during_drain_replay(tmp_path) -> None:
+    """Regression: drain must NOT hold the lock while replaying (each replay
+    can take seconds). A concurrent hook process failing an observe must still
+    be able to append during that window — otherwise events are silently
+    dropped in exactly the multi-session scenario the DLQ exists for."""
+    from mmem import hook_dlq
+
+    root = tmp_path
+    hook_dlq.append(root, {"content": "first", "project": "p"})
+
+    appended_during_replay = {"ok": False}
+
+    def slow_observe(**kwargs):
+        # Simulate a long daemon call; meanwhile another "hook process"
+        # appends to the queue.
+        appended_during_replay["ok"] = hook_dlq.append(
+            root, {"content": "second", "project": "p"}
+        )
+
+    assert hook_dlq.drain(root, slow_observe, timeout=5.0) == 1
+    assert appended_during_replay["ok"] is True, (
+        "append during drain replay was dropped — drain holds the lock"
+    )
+    # The concurrent append must survive the drain's rewrite.
+    kept = hook_dlq.dlq_path(root).read_text(encoding="utf-8").splitlines()
+    assert len(kept) == 1 and "second" in kept[0]
