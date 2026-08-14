@@ -180,3 +180,65 @@ def test_mcp_create_server_injects_service() -> None:
     assert "memory_recall" in tool_names
     assert "zeromem_explain" in tool_names
     assert calls == []  # no module-level service was constructed at import
+
+
+# ---------------- JIT curation prompt (replaces curate-on-recall skill) ----------------
+
+def _call_tool_text(server, name: str, arguments: dict) -> str:
+    """Invoke an MCP tool through the real call path and return its text."""
+    import asyncio
+
+    result = asyncio.run(server.call_tool(name, arguments))
+    return result.content[0].text
+
+
+def _make_mcp_server(store: TraceStore):
+    from mmem.mcp.server import create_server
+
+    return create_server(MemoryService(store))
+
+
+def test_mcp_recall_jit_prompt_attached_when_hits_exist(store: TraceStore) -> None:
+    service = MemoryService(store)
+    service.observe_trace(content="JWT auth rotates keys in auth.py", session_id="s1",
+                          project="demo")
+    server = _make_mcp_server(store)
+
+    text = _call_tool_text(server, "memory_recall", {"query": "JWT auth", "project": "demo"})
+    assert "JWT auth rotates keys" in text  # evidence intact
+    assert "<curation_jit>" in text
+    assert "memory_invalidate" in text
+    assert "memory_save" in text
+    assert text.index("JWT auth rotates keys") < text.index("<curation_jit>")  # data first, instruction after
+
+
+def test_mcp_recall_jit_prompt_absent_on_empty_result(store: TraceStore) -> None:
+    server = _make_mcp_server(store)
+    text = _call_tool_text(server, "memory_recall", {"query": "nothing here", "project": "demo"})
+    assert text == "No matching observations found."
+    assert "<curation_jit>" not in text
+
+
+def test_mcp_smart_search_jit_prompt_attached_when_hits_exist(store: TraceStore) -> None:
+    service = MemoryService(store)
+    service.observe_trace(content="API endpoint login rate limit 429", session_id="s1",
+                          project="demo")
+    server = _make_mcp_server(store)
+
+    text = _call_tool_text(server, "memory_smart_search",
+                           {"query": "rate limit", "project": "demo"})
+    assert "API endpoint login rate limit" in text
+    assert "<curation_jit>" in text
+
+
+def test_mcp_recall_jit_prompt_covers_all_formats_with_hits(store: TraceStore) -> None:
+    service = MemoryService(store)
+    service.observe_trace(content="deploy pipeline green on main", session_id="s1",
+                          project="demo")
+    server = _make_mcp_server(store)
+
+    for fmt in ("full", "compact", "narrative"):
+        text = _call_tool_text(server, "memory_recall",
+                               {"query": "deploy", "project": "demo", "format": fmt})
+        assert "deploy pipeline green" in text, fmt
+        assert "<curation_jit>" in text, fmt

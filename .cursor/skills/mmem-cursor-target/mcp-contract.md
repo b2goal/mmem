@@ -69,6 +69,22 @@ Error (prefer over crashing):
 }
 ```
 
+### Curation JIT prompt in recall responses
+
+`memory_recall` / `memory_smart_search` append an XML section to the text when
+the result has hits (not on the `No matching observations found.` empty case):
+
+```text
+<curation_jit>
+Judge the hits above and curate the store only when relevant: ...
+</curation_jit>
+```
+
+The evidence (hits) always comes **before** the `<curation_jit>` section; the
+XML tag separates data from instruction. It is an instruction to the calling
+agent, not recall data — parsers of the `full` JSON format should read only the
+part before the section if they need strict JSON.
+
 ### Content types
 
 | type | Use in mmem |

@@ -13,6 +13,27 @@ from mmem.services import TOOL_NAMES
 logging.basicConfig(stream=sys.stderr, level=logging.INFO)
 logger = logging.getLogger("mmem.mcp")
 
+# format_recall_hits returns this exact sentinel for an empty result — the JIT
+# curation prompt is only attached when the response actually carries hits.
+_EMPTY_RECALL_RESULT = "No matching observations found."
+
+# Just-in-time curation instructions, delivered with the data itself so the
+# agent never depends on loading the curate-on-recall skill. XML-wrapped to
+# keep the instruction clearly separate from the recall evidence above it.
+_CURATION_JIT_PROMPT = """<curation_jit>
+Judge the hits above and curate the store only when relevant:
+- Meta-envelope noise ([memory_*] args=...) or garbage -> memory_invalidate(observation_id=<id>, reason="<why>")
+- Outdated fact with a replacement that already exists -> memory_invalidate(observation_id=<old>, superseded_by=<new>, reason="<why>")
+- Saving the current truth -> memory_save(content=<new>, supersedes=<old>, supersedes_reason="<why>")
+Rules: reason is required (audit trail); prefer superseded over invalid when unsure; one unit at a time; memory_reactivate restores mistakes.
+</curation_jit>"""
+
+
+def _with_curation_jit(result: str) -> str:
+    if result.strip() == _EMPTY_RECALL_RESULT:
+        return result
+    return f"{result}\n\n{_CURATION_JIT_PROMPT}"
+
 
 class DaemonService:
     """Thin adapter: same surface as MemoryService, but every call goes to the
@@ -196,14 +217,16 @@ def create_server(service=None) -> MCPServer:
         `include_invalid=True` for debug/audit. Set `include_meta=True` to also
         see the memory-tool call envelopes that are normally filtered.
         """
-        return service.recall(
-            query,
-            limit=limit,
-            project=project,
-            token_budget=token_budget,
-            format=format,
-            include_invalid=include_invalid,
-            include_meta=include_meta,
+        return _with_curation_jit(
+            service.recall(
+                query,
+                limit=limit,
+                project=project,
+                token_budget=token_budget,
+                format=format,
+                include_invalid=include_invalid,
+                include_meta=include_meta,
+            )
         )
 
     @server.tool(name="memory_smart_search")
@@ -223,15 +246,17 @@ def create_server(service=None) -> MCPServer:
         an invalid unit raises a clear error, a superseded one resolves to its
         live replacement.
         """
-        return service.smart_search(
-            query,
-            limit=limit,
-            project=project,
-            expand_ids=expand_ids,
-            token_budget=token_budget,
-            format=format,
-            include_invalid=include_invalid,
-            include_meta=include_meta,
+        return _with_curation_jit(
+            service.smart_search(
+                query,
+                limit=limit,
+                project=project,
+                expand_ids=expand_ids,
+                token_budget=token_budget,
+                format=format,
+                include_invalid=include_invalid,
+                include_meta=include_meta,
+            )
         )
 
     @server.tool(name="zeromem_explain")

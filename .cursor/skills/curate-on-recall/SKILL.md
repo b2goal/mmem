@@ -5,6 +5,13 @@ description: Guide the agent to curate the mmem memory store while recalling —
 
 # Curate on Recall (mmem Phase 5B)
 
+> **Cơ chế chính đã chuyển sang JIT prompt (2026-08-13):** với recall qua **MCP**
+> (`memory_recall` / `memory_smart_search`), bảng quyết định dưới đây được server
+> tự đính kèm trong response dạng `<curation_jit>...</curation_jit>` mỗi khi có hits —
+> agent **không cần load skill này**. Skill còn lại là **full reference** cho:
+> `mmem recall` qua CLI (không có JIT prompt), case hiếm, và giải thích cơ chế
+> (marker `(superseded: …)`, chain resolution, `include_invalid`).
+
 **The agent that reads recall results is the judge.** When a recall surfaces
 garbage or conflicts, the agent curates the store on the spot with the
 feedback tools — no brittle heuristics, soft flags only (everything is
@@ -12,8 +19,10 @@ reversible via `memory_reactivate`).
 
 ## When to apply
 
-Whenever you call `memory_recall` / `memory_smart_search` (or `mmem recall`)
-and the hits show:
+Whenever a recall result shows curation-worthy hits — the **JIT prompt in the
+MCP response already tells you the actions**, this skill is the deeper
+reference. For CLI `mmem recall` (no JIT prompt) or when the MCP prompt is too
+terse, apply the table below. Recall (MCP hoặc CLI) đưa ra:
 
 1. **Meta-envelope noise** — hits whose content is `[memory_*] args=…` /
    `[zeromem_explain] args=…` (the agent's own search calls recorded as
