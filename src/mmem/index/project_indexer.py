@@ -10,6 +10,7 @@ from mmem.config import data_dir, safe_component
 from mmem.embed import get_embedder
 from mmem.hierarchy import EpisodeNode, Hierarchy, TurnNode, WindowNode, build_hierarchy
 from mmem.index.dense_store import DenseIndexMeta, DenseStore
+from mmem.substrate.graph_store import is_graph_unit
 from mmem.index.entity_vectors import EntityVectorMeta, EntityVectorStore
 from mmem.models import TraceUnit, unit_order_key
 from mmem.store import TraceStore
@@ -177,6 +178,12 @@ class ProjectIndexer:
             new_unit_ids = existing_units - known_contexts
             for unit in units:
                 if unit.id not in new_unit_ids:
+                    continue
+                # Tool-call envelopes / session events are never graph units
+                # (is_graph_unit) — they contribute no NER or adjacency, so
+                # their position can't require adjacency rewiring. Only graph
+                # units can be mid-session inserts.
+                if not is_graph_unit(unit):
                     continue
                 session_units = [u for u in units if u.session_id == unit.session_id]
                 max_known_key = max(

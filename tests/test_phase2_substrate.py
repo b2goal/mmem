@@ -272,6 +272,33 @@ def test_graph_filter_append_units_matches_build(tmp_path, monkeypatch) -> None:
     assert fresh_snap.adjacency == snap2.adjacency
 
 
+def test_envelope_between_known_units_stays_incremental(tmp_path, monkeypatch) -> None:
+    # Regression: with the graph filter, envelopes never join known_contexts,
+    # so a stale envelope sorting between known conversation units used to trip
+    # the mid-session check -> full graph rebuild on EVERY update (~5s/batch).
+    # Envelopes are not graph units, so they must be skipped by that check.
+    monkeypatch.setenv("MMEM_DATA_DIR", str(tmp_path))
+    store = TraceStore(root=tmp_path)
+    indexer = ProjectIndexer(store=store, graph_store=GraphStore(root=tmp_path))
+    observe(store, content="OpenVINO uses PageRank in auth.py", session_id="s1", project="demo", hook_type="user_prompt")
+    indexer.update("demo", keep_dense_backend=True)
+
+    observe(store, content='[bash] args={"command": "cd /tmp && ls"}', session_id="s1", project="demo")
+    observe(store, content="GammaDelta refined in graph.py", session_id="s1", project="demo", hook_type="assistant_response")
+
+    def boom(*args, **kwargs):
+        raise AssertionError("update() fell back to a full graph rebuild")
+
+    monkeypatch.setattr(GraphStore, "build_from_units", boom)
+    indexer.update("demo", keep_dense_backend=True)
+
+    snap = indexer.graph_store.load_snapshot("demo")
+    units = store.load_units(project="demo")
+    conv = [u for u in units if not u.content.startswith("[")]
+    assert {u.id for u in conv} == set(snap.entity_context)
+    assert conv[-1].id in snap.adjacency.get(conv[-2].id, [])
+
+
 def test_same_timestamp_units_keep_insertion_order_not_uuid_order(tmp_path, monkeypatch) -> None:    # Bug 3: units with identical timestamps (transcript imports) were sorted by
     # uuid4 hex, scrambling turn/episode/adjacency order. The per-session
     # ordinal must win.
