@@ -78,6 +78,22 @@ def test_daemon_health_service_marker(daemon_env) -> None:
     assert "version" in h and "port" in h
 
 
+def test_main_reuses_live_daemon(daemon_env, capsys) -> None:
+    """Regression: a second daemon start must reuse the live one, NOT bind and
+    overwrite the locator with its own token. On Windows SO_REUSEADDR lets a
+    second bind to the same port succeed -> two daemons, split traffic, 401s."""
+    from mmem import server as server_mod
+
+    loc_path = Path(os.environ["MMEM_DATA_DIR"]) / "daemon.json"
+    before = json.loads(loc_path.read_text(encoding="utf-8"))
+    rc = server_mod.main(["--port", str(daemon_env.port)])
+    assert rc == 0
+    after = json.loads(loc_path.read_text(encoding="utf-8"))
+    assert after["pid"] == before["pid"], "locator pid must not change"
+    assert after["token"] == before["token"], "locator token must not be overwritten"
+    assert "already running" in capsys.readouterr().err
+
+
 def test_daemon_turn_dedup(daemon_env) -> None:
     """Stop+StopFailure fire twice for the same turn with identical text -> one unit.
     Same text in a later turn -> kept. Turn-less events (PostToolUse) -> kept."""

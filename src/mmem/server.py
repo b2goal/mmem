@@ -524,6 +524,26 @@ def make_handler(daemon: Daemon):
     return Handler
 
 
+def _reuse_live_daemon(port: int) -> bool:
+    """Return True when a healthy mmem daemon already serves ``port``.
+
+    On Windows ``SO_REUSEADDR`` lets a second bind to the same port succeed, so
+    a daemon started while another is alive would split traffic between two
+    different auth tokens (401 storms) and overwrite the locator with its own
+    token. Probe /health (unauthenticated, answers as soon as the port binds)
+    BEFORE binding and reuse the live daemon instead.
+    """
+    try:
+        from mmem.client import health
+
+        if health(port):
+            print(f"mmem daemon already running on port {port}", file=sys.stderr)
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def main(argv: list[str] | None = None) -> int:
     args = argv if argv is not None else sys.argv[1:]
     port = _env_int("MMEM_DAEMON_PORT", 3122)
@@ -534,20 +554,16 @@ def main(argv: list[str] | None = None) -> int:
         elif arg == "--idle-minutes" and i + 1 < len(args):
             idle = int(args[i + 1])
     # --detach is handled by the client (Popen); accepted here for parity.
+    if _reuse_live_daemon(port):
+        return 0
     daemon = Daemon(port=port, idle_minutes=idle)
     try:
         daemon.start()
     except OSError as exc:
         # Port in use: if it serves a healthy mmem daemon, reuse it (exit 0);
         # otherwise report the conflict.
-        try:
-            from mmem.client import health
-
-            if health(port):
-                print(f"mmem daemon already running on port {port}", file=sys.stderr)
-                return 0
-        except Exception:
-            pass
+        if _reuse_live_daemon(port):
+            return 0
         print(f"mmem daemon failed to bind 127.0.0.1:{port}: {exc}", file=sys.stderr)
         return 1
     return 0
