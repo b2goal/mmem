@@ -5,6 +5,7 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+native/target/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/

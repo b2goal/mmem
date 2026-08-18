@@ -59,6 +59,19 @@ echo '{"content":"tool output","session_id":"demo","project":"mmem"}' | mmem obs
 pytest
 ```
 
+## Experimental Rust runtime
+
+The proposed Rust-host/Python-worker migration has a non-production Phase 1
+lifecycle proof under `native/mmem-runtime`. It does not replace the Python
+MCP/server path yet; build it only when validating host/worker lifecycle:
+
+```bash
+cargo run --manifest-path native/mmem-runtime/Cargo.toml -- doctor --home .temp/runtime
+cargo run --manifest-path native/mmem-runtime/Cargo.toml -- embed --home .temp/runtime hello
+```
+
+Install the fixed worker dependencies with `pip install -e ".[worker]"`.
+
 ## MCP tools
 
 - `memory_observe` — append trace
