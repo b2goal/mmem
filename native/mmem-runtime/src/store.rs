@@ -8,9 +8,11 @@
 use crate::worker::WorkerClient;
 use chrono::{SecondsFormat, Utc};
 use fs4::fs_std::FileExt;
+use memmap2::Mmap;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -31,6 +33,11 @@ const MEMORY_TOOLS: [&str; 8] = [
 ];
 const DENSE_INDEX_VERSION: u8 = 2;
 const DENSE_NORMALIZATION: &str = "l2";
+const DENSE_VECTOR_MAGIC: &[u8; 8] = b"MMEMVEC1";
+const DENSE_IDS_MAGIC: &[u8; 8] = b"MMEMIDS1";
+const DENSE_BINARY_VERSION: u32 = 1;
+const DENSE_VECTOR_HEADER_LEN: usize = 8 + 4 + 4 + 8;
+const DENSE_IDS_HEADER_LEN: usize = 8 + 4 + 8;
 const STALE_SNAPSHOT: &str = "dense snapshot became stale while building";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,15 +63,138 @@ pub struct TraceUnit {
     pub invalidated_reason: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 struct DenseIndex {
+    version: u8,
+    model_identity: String,
+    dimension: usize,
+    normalization: String,
+    content_generation: GenerationSnapshot,
+    vectors: HashMap<String, Vec<f32>>,
+    ids: Vec<String>,
+    id_to_row: HashMap<String, usize>,
+    mapped: Option<Arc<MappedDense>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DenseManifest {
     version: u8,
     model_identity: String,
     dimension: usize,
     normalization: String,
     #[serde(default)]
     content_generation: GenerationSnapshot,
-    vectors: HashMap<String, Vec<f32>>,
+    vector_count: usize,
+    vectors_file: String,
+    ids_file: String,
+    vectors_bytes: u64,
+    ids_bytes: u64,
+    vectors_sha256: String,
+    ids_sha256: String,
+}
+
+#[derive(Debug, Clone)]
+struct MappedDense {
+    mmap: Arc<Mmap>,
+    vector_offset: usize,
+    vector_count: usize,
+    dimension: usize,
+}
+
+impl DenseIndex {
+    fn vector_count(&self) -> usize {
+        self.mapped
+            .as_ref()
+            .map_or_else(|| self.vectors.len(), |_| self.ids.len())
+    }
+
+    fn contains_id(&self, id: &str) -> bool {
+        if self.mapped.is_some() {
+            self.id_to_row.contains_key(id)
+        } else {
+            self.vectors.contains_key(id)
+        }
+    }
+
+    fn ids_complete(&self, current_ids: &HashSet<String>) -> bool {
+        self.vector_count() == current_ids.len()
+            && current_ids.iter().all(|id| self.contains_id(id))
+    }
+
+    fn vectors_valid(&self) -> bool {
+        self.mapped.as_ref().is_some_and(|mapped| {
+            mapped.vector_count == self.ids.len() && mapped.dimension == self.dimension
+        }) || self
+            .vectors
+            .values()
+            .all(|vector| vector.len() == self.dimension && is_l2_normalized(vector))
+    }
+
+    fn score(&self, id: &str, query: &[f32]) -> Option<f64> {
+        if let Some(vector) = self.vectors.get(id) {
+            return Some(cosine(query, vector));
+        }
+        let mapped = self.mapped.as_ref()?;
+        let row = *self.id_to_row.get(id)?;
+        if row >= mapped.vector_count || query.len() != mapped.dimension {
+            return None;
+        }
+        let start = mapped.vector_offset.checked_add(
+            row.checked_mul(mapped.dimension)?
+                .checked_mul(std::mem::size_of::<f32>())?,
+        )?;
+        let byte_len = mapped.dimension.checked_mul(std::mem::size_of::<f32>())?;
+        let end = start.checked_add(byte_len)?;
+        let bytes = mapped.mmap.get(start..end)?;
+        let mut dot = 0.0_f64;
+        for (index, value) in query.iter().enumerate() {
+            let offset = index * std::mem::size_of::<f32>();
+            let vector_value = f32::from_le_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?);
+            dot += f64::from(*value) * f64::from(vector_value);
+        }
+        Some(dot)
+    }
+
+    fn materialize_vectors(&mut self) -> Result<(), String> {
+        let Some(mapped) = self.mapped.take() else {
+            return Ok(());
+        };
+        let mut vectors = HashMap::with_capacity(self.ids.len());
+        for (row, id) in self.ids.iter().enumerate() {
+            let start = mapped
+                .vector_offset
+                .checked_add(
+                    row.checked_mul(mapped.dimension)
+                        .and_then(|value| value.checked_mul(std::mem::size_of::<f32>()))
+                        .ok_or_else(|| "dense vector row offset overflow".to_owned())?,
+                )
+                .ok_or_else(|| "dense vector offset overflow".to_owned())?;
+            let byte_len = mapped
+                .dimension
+                .checked_mul(std::mem::size_of::<f32>())
+                .ok_or_else(|| "dense vector byte length overflow".to_owned())?;
+            let end = start
+                .checked_add(byte_len)
+                .ok_or_else(|| "dense vector end overflow".to_owned())?;
+            let bytes = mapped
+                .mmap
+                .get(start..end)
+                .ok_or_else(|| "dense vector file is truncated".to_owned())?;
+            let mut vector = Vec::with_capacity(mapped.dimension);
+            for chunk in bytes.chunks_exact(std::mem::size_of::<f32>()) {
+                vector.push(f32::from_le_bytes(
+                    chunk
+                        .try_into()
+                        .map_err(|_| "decode dense vector bytes".to_owned())?,
+                ));
+            }
+            vectors.insert(id.clone(), vector);
+        }
+        self.vectors = vectors;
+        self.ids.clear();
+        self.id_to_row.clear();
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -776,7 +906,7 @@ impl NativeStore {
             .as_deref()
             .map(|name| {
                 self.read_latest_dense_index(name)
-                    .map(|index| index.vectors.len())
+                    .map(|index| index.vector_count())
                     .unwrap_or(0)
             })
             .unwrap_or(0);
@@ -820,7 +950,7 @@ impl NativeStore {
                     return Ok(json!({
                         "project": project,
                         "units": loaded.units.len(),
-                        "dense_indexed": index.vectors.len(),
+                        "dense_indexed": index.vector_count(),
                         "dimension": index.dimension,
                         "backend": "rust-native-openvino",
                     }));
@@ -877,8 +1007,8 @@ impl NativeStore {
         }
         let mut scores = HashMap::new();
         for unit in units {
-            if let Some(vector) = index.vectors.get(&unit.id) {
-                scores.insert(unit.id.clone(), cosine(&query_vector, vector));
+            if let Some(score) = index.score(&unit.id, &query_vector) {
+                scores.insert(unit.id.clone(), score);
             }
         }
         Ok(scores)
@@ -920,9 +1050,8 @@ impl NativeStore {
                     expected_dimension,
                 )? {
                     if cached.model_identity == expected_identity
-                        && cached.vectors.len() == current_ids.len()
+                        && cached.ids_complete(&current_ids)
                         && expected_dimension.is_none_or(|dimension| cached.dimension == dimension)
-                        && current_ids.iter().all(|id| cached.vectors.contains_key(id))
                     {
                         let mut cached = cached;
                         cached.content_generation = loaded.content_generation.clone();
@@ -956,16 +1085,25 @@ impl NativeStore {
             &expected_identity,
             expected_dimension,
         )? {
-            Some(index)
+            Some(mut index)
                 if index.version == DENSE_INDEX_VERSION
                     && index.model_identity == expected_identity
                     && index.normalization == DENSE_NORMALIZATION
                     && expected_dimension.is_none_or(|dimension| index.dimension == dimension)
-                    && (index.dimension == 0
-                        || index.vectors.values().all(|vector| {
-                            vector.len() == index.dimension && is_l2_normalized(vector)
-                        })) =>
+                    && (index.dimension == 0 || index.vectors_valid()) =>
             {
+                if index.content_generation == loaded.content_generation
+                    && index.ids_complete(&current_ids)
+                {
+                    let index = Arc::new(index);
+                    self.dense_cache
+                        .lock()
+                        .map_err(|_| "lock dense cache".to_owned())?
+                        .insert(project.to_owned(), Arc::clone(&index));
+                    self.touch_dense_cache(project);
+                    return Ok(index);
+                }
+                index.materialize_vectors()?;
                 index
             }
             _ => {
@@ -977,6 +1115,9 @@ impl NativeStore {
                     normalization: DENSE_NORMALIZATION.to_owned(),
                     content_generation: loaded.content_generation.clone(),
                     vectors: HashMap::new(),
+                    ids: Vec::new(),
+                    id_to_row: HashMap::new(),
+                    mapped: None,
                 }
             }
         };
@@ -1073,8 +1214,7 @@ impl NativeStore {
                     && index.model_identity == expected_identity
                     && index.normalization == DENSE_NORMALIZATION
                     && expected_dimension.is_none_or(|dimension| index.dimension == dimension)
-                    && index.vectors.len() == current_ids.len()
-                    && current_ids.iter().all(|id| index.vectors.contains_key(id))
+                    && index.ids_complete(current_ids)
             })
             .cloned();
         if cached.is_some() {
@@ -1108,39 +1248,34 @@ impl NativeStore {
         let mut paths: Vec<PathBuf> = fs::read_dir(&dir)
             .map_err(|err| format!("read dense index directory: {err}"))?
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .filter(|path| {
-                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                    return false;
-                };
-                name == "rust_dense_index.json"
-                    || (name.starts_with("rust_dense_index.g") && name.ends_with(".json"))
-            })
+            .filter(|path| is_dense_manifest(path))
             .collect();
-        paths.sort_by_key(|path| std::cmp::Reverse(dense_file_generation(path)));
+        paths.sort_by(|left, right| {
+            dense_file_generation(right)
+                .cmp(&dense_file_generation(left))
+                .then_with(|| right.cmp(left))
+        });
         for path in paths {
             let bytes = match fs::read(&path) {
                 Ok(bytes) => bytes,
                 Err(_) => continue,
             };
-            let index: DenseIndex = match serde_json::from_slice(&bytes) {
-                Ok(index) => index,
+            let manifest: DenseManifest = match serde_json::from_slice(&bytes) {
+                Ok(manifest) => manifest,
                 Err(_) => continue,
             };
-            let index_generation = generation_number(&index.content_generation);
-            if !index.content_generation.0.is_empty() && index_generation > current_generation {
+            let index_generation = generation_number(&manifest.content_generation);
+            if !manifest.content_generation.0.is_empty() && index_generation > current_generation {
                 continue;
             }
-            if index.version == DENSE_INDEX_VERSION
-                && index.model_identity == expected_identity
-                && index.normalization == DENSE_NORMALIZATION
-                && expected_dimension.is_none_or(|dimension| index.dimension == dimension)
-                && (index.dimension == 0
-                    || index
-                        .vectors
-                        .values()
-                        .all(|vector| vector.len() == index.dimension && is_l2_normalized(vector)))
+            if manifest.version == DENSE_INDEX_VERSION
+                && manifest.model_identity == expected_identity
+                && manifest.normalization == DENSE_NORMALIZATION
+                && expected_dimension.is_none_or(|dimension| manifest.dimension == dimension)
             {
-                return Ok(Some(index));
+                if let Ok(index) = self.load_mapped_dense_index(&dir, &manifest) {
+                    return Ok(Some(index));
+                }
             }
         }
         Ok(None)
@@ -1151,19 +1286,19 @@ impl NativeStore {
         let mut paths: Vec<PathBuf> = fs::read_dir(&dir)
             .map_err(|err| format!("read dense index directory: {err}"))?
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .filter(|path| {
-                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                    return false;
-                };
-                name == "rust_dense_index.json"
-                    || (name.starts_with("rust_dense_index.g") && name.ends_with(".json"))
-            })
+            .filter(|path| is_dense_manifest(path))
             .collect();
-        paths.sort_by_key(|path| std::cmp::Reverse(dense_file_generation(path)));
+        paths.sort_by(|left, right| {
+            dense_file_generation(right)
+                .cmp(&dense_file_generation(left))
+                .then_with(|| right.cmp(left))
+        });
         for path in paths {
             let bytes = fs::read(&path).map_err(|err| format!("read dense index: {err}"))?;
-            if let Ok(index) = serde_json::from_slice(&bytes) {
-                return Ok(index);
+            if let Ok(manifest) = serde_json::from_slice::<DenseManifest>(&bytes) {
+                if let Ok(index) = self.load_mapped_dense_index(&dir, &manifest) {
+                    return Ok(index);
+                }
             }
         }
         Err("no readable dense index".to_owned())
@@ -1174,43 +1309,99 @@ impl NativeStore {
         fs::create_dir_all(&dir).map_err(|err| format!("create dense index directory: {err}"))?;
         let contract =
             dense_contract_key(&index.model_identity, &index.normalization, index.dimension);
-        let path = dir.join(format!(
-            "rust_dense_index.g{}.m{}.json",
-            generation_number(&index.content_generation),
-            contract
-        ));
-        let temp = dir.join(format!("rust_dense_index.{}.part", Uuid::new_v4().simple()));
-        let bytes =
-            serde_json::to_vec(index).map_err(|err| format!("encode dense index: {err}"))?;
-        if let Err(err) = fs::write(&temp, bytes) {
-            let _ = fs::remove_file(&temp);
-            return Err(format!("write dense index: {err}"));
+        let artifact = Uuid::new_v4().simple().to_string();
+        let generation = generation_number(&index.content_generation);
+        let vectors_name = format!("rust_dense_vectors.g{generation}.m{contract}.a{artifact}.bin");
+        let ids_name = format!("rust_dense_ids.g{generation}.m{contract}.a{artifact}.bin");
+        let manifest_name = format!("rust_dense_index.g{generation}.m{contract}.a{artifact}.json");
+
+        let mut ids: Vec<String> = index.vectors.keys().cloned().collect();
+        ids.sort();
+        if ids
+            .iter()
+            .any(|id| index.vectors[id].len() != index.dimension)
+        {
+            return Err("dense index contains a vector outside its dimension contract".to_owned());
         }
-        if let Err(err) = atomic_replace(&temp, &path) {
-            let _ = fs::remove_file(&temp);
-            return Err(format!("publish dense index: {err}"));
-        }
+        let vector_bytes = encode_dense_vectors(index.dimension, &ids, &index.vectors)?;
+        let ids_bytes = encode_dense_ids(&ids)?;
+        let vectors_path = dir.join(&vectors_name);
+        let ids_path = dir.join(&ids_name);
+        publish_bytes(&vectors_path, &vector_bytes)?;
+        publish_bytes(&ids_path, &ids_bytes)?;
+        let manifest = DenseManifest {
+            version: index.version,
+            model_identity: index.model_identity.clone(),
+            dimension: index.dimension,
+            normalization: index.normalization.clone(),
+            content_generation: index.content_generation.clone(),
+            vector_count: ids.len(),
+            vectors_file: vectors_name,
+            ids_file: ids_name,
+            vectors_bytes: vector_bytes.len() as u64,
+            ids_bytes: ids_bytes.len() as u64,
+            vectors_sha256: sha256_bytes(&vector_bytes),
+            ids_sha256: sha256_bytes(&ids_bytes),
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+            .map_err(|err| format!("encode dense manifest: {err}"))?;
+        publish_bytes(&dir.join(manifest_name), &manifest_bytes)?;
         self.prune_dense_artifacts(project, &contract)?;
         Ok(())
     }
 
     fn prune_dense_artifacts(&self, project: &str, contract: &str) -> Result<(), String> {
         let dir = self.project_dir(project);
-        let marker = format!(".m{contract}.json");
+        let marker = format!(".m{contract}.a");
         let mut artifacts: Vec<(i64, PathBuf)> = fs::read_dir(&dir)
             .map_err(|err| format!("read dense artifacts for pruning: {err}"))?
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
             .filter_map(|path| {
                 let name = path.file_name()?.to_str()?;
-                if !name.starts_with("rust_dense_index.g") || !name.ends_with(&marker) {
+                if !is_dense_manifest(&path) || !name.contains(&marker) {
                     return None;
                 }
                 Some((dense_file_generation(&path), path))
             })
             .collect();
         artifacts.sort_by(|left, right| right.0.cmp(&left.0));
+        let retained: Vec<PathBuf> = artifacts
+            .iter()
+            .take(2)
+            .map(|(_, path)| path.clone())
+            .collect();
+        let mut retained_files = HashSet::new();
+        for path in &retained {
+            if let Ok(bytes) = fs::read(path) {
+                if let Ok(manifest) = serde_json::from_slice::<DenseManifest>(&bytes) {
+                    retained_files.insert(manifest.vectors_file);
+                    retained_files.insert(manifest.ids_file);
+                }
+            }
+        }
         for (_, path) in artifacts.into_iter().skip(2) {
+            if let Ok(bytes) = fs::read(&path) {
+                if let Ok(manifest) = serde_json::from_slice::<DenseManifest>(&bytes) {
+                    let _ = fs::remove_file(dir.join(manifest.vectors_file));
+                    let _ = fs::remove_file(dir.join(manifest.ids_file));
+                }
+            }
             let _ = fs::remove_file(path);
+        }
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+                    continue;
+                };
+                if name.contains(&marker)
+                    && (name.starts_with("rust_dense_vectors.g")
+                        || name.starts_with("rust_dense_ids.g"))
+                    && !retained_files.contains(name)
+                {
+                    let _ = fs::remove_file(path);
+                }
+            }
         }
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
@@ -1221,6 +1412,75 @@ impl NativeStore {
             }
         }
         Ok(())
+    }
+
+    fn load_mapped_dense_index(
+        &self,
+        dir: &Path,
+        manifest: &DenseManifest,
+    ) -> Result<DenseIndex, String> {
+        if manifest.version != DENSE_INDEX_VERSION
+            || manifest.normalization != DENSE_NORMALIZATION
+            || !safe_artifact_name(&manifest.vectors_file)
+            || !safe_artifact_name(&manifest.ids_file)
+        {
+            return Err("dense manifest contract mismatch".to_owned());
+        }
+        let vectors_path = dir.join(&manifest.vectors_file);
+        let ids_path = dir.join(&manifest.ids_file);
+        let vectors_metadata =
+            fs::metadata(&vectors_path).map_err(|err| format!("stat dense vectors: {err}"))?;
+        let ids_metadata =
+            fs::metadata(&ids_path).map_err(|err| format!("stat dense ids: {err}"))?;
+        if vectors_metadata.len() != manifest.vectors_bytes
+            || ids_metadata.len() != manifest.ids_bytes
+        {
+            return Err("dense artifact size mismatch".to_owned());
+        }
+        if sha256_file(&vectors_path)? != manifest.vectors_sha256
+            || sha256_file(&ids_path)? != manifest.ids_sha256
+        {
+            return Err("dense artifact checksum mismatch".to_owned());
+        }
+        let ids_bytes = fs::read(&ids_path).map_err(|err| format!("read dense ids: {err}"))?;
+        let ids = decode_dense_ids(&ids_bytes, manifest.vector_count)?;
+        let id_to_row = ids
+            .iter()
+            .enumerate()
+            .map(|(row, id)| (id.clone(), row))
+            .collect::<HashMap<_, _>>();
+        let file = File::open(&vectors_path).map_err(|err| format!("open dense vectors: {err}"))?;
+        let mmap =
+            unsafe { Mmap::map(&file) }.map_err(|err| format!("mmap dense vectors: {err}"))?;
+        let expected_bytes = DENSE_VECTOR_HEADER_LEN
+            .checked_add(
+                manifest
+                    .vector_count
+                    .checked_mul(manifest.dimension)
+                    .and_then(|value| value.checked_mul(std::mem::size_of::<f32>()))
+                    .ok_or_else(|| "dense vector size overflow".to_owned())?,
+            )
+            .ok_or_else(|| "dense vector header size overflow".to_owned())?;
+        if mmap.len() != expected_bytes {
+            return Err("dense vector header/size mismatch".to_owned());
+        }
+        decode_dense_vector_header(&mmap, manifest.dimension, manifest.vector_count)?;
+        Ok(DenseIndex {
+            version: manifest.version,
+            model_identity: manifest.model_identity.clone(),
+            dimension: manifest.dimension,
+            normalization: manifest.normalization.clone(),
+            content_generation: manifest.content_generation.clone(),
+            vectors: HashMap::new(),
+            ids,
+            id_to_row,
+            mapped: Some(Arc::new(MappedDense {
+                mmap: Arc::new(mmap),
+                vector_offset: DENSE_VECTOR_HEADER_LEN,
+                vector_count: manifest.vector_count,
+                dimension: manifest.dimension,
+            })),
+        })
     }
 
     fn load_project(&self, project: Option<&str>) -> Result<Arc<LoadedProject>, String> {
@@ -1600,6 +1860,189 @@ fn dense_contract_key(model_identity: &str, normalization: &str, dimension: usiz
         hash = hash.wrapping_mul(0x100000001b3);
     }
     format!("{hash:016x}")
+}
+
+fn is_dense_manifest(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.starts_with("rust_dense_index.g") && name.contains(".m") && name.ends_with(".json")
+        })
+}
+
+fn safe_artifact_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && Path::new(name).file_name().and_then(|value| value.to_str()) == Some(name)
+}
+
+fn publish_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let temp = path.with_file_name(format!(
+        "{}.{}.part",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("dense-artifact"),
+        Uuid::new_v4().simple()
+    ));
+    let result = (|| {
+        let mut file =
+            File::create(&temp).map_err(|err| format!("create dense artifact temp: {err}"))?;
+        file.write_all(bytes)
+            .map_err(|err| format!("write dense artifact temp: {err}"))?;
+        file.sync_all()
+            .map_err(|err| format!("flush dense artifact temp: {err}"))?;
+        atomic_replace(&temp, path).map_err(|err| format!("publish dense artifact: {err}"))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn encode_dense_vectors(
+    dimension: usize,
+    ids: &[String],
+    vectors: &HashMap<String, Vec<f32>>,
+) -> Result<Vec<u8>, String> {
+    let dimension =
+        u32::try_from(dimension).map_err(|_| "dense dimension exceeds u32".to_owned())?;
+    let count =
+        u64::try_from(ids.len()).map_err(|_| "dense vector count exceeds u64".to_owned())?;
+    let bytes_per_vector = usize::try_from(dimension)
+        .ok()
+        .and_then(|value| value.checked_mul(std::mem::size_of::<f32>()))
+        .ok_or_else(|| "dense vector byte length overflow".to_owned())?;
+    let capacity = DENSE_VECTOR_HEADER_LEN
+        .checked_add(
+            bytes_per_vector
+                .checked_mul(ids.len())
+                .ok_or_else(|| "dense vector file size overflow".to_owned())?,
+        )
+        .ok_or_else(|| "dense vector file size overflow".to_owned())?;
+    let mut bytes = Vec::with_capacity(capacity);
+    bytes.extend_from_slice(DENSE_VECTOR_MAGIC);
+    bytes.extend_from_slice(&DENSE_BINARY_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&dimension.to_le_bytes());
+    bytes.extend_from_slice(&count.to_le_bytes());
+    for id in ids {
+        for value in vectors
+            .get(id)
+            .ok_or_else(|| format!("dense vector missing for id {id}"))?
+        {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    Ok(bytes)
+}
+
+fn encode_dense_ids(ids: &[String]) -> Result<Vec<u8>, String> {
+    let count = u64::try_from(ids.len()).map_err(|_| "dense id count exceeds u64".to_owned())?;
+    let mut bytes = Vec::with_capacity(DENSE_IDS_HEADER_LEN);
+    bytes.extend_from_slice(DENSE_IDS_MAGIC);
+    bytes.extend_from_slice(&DENSE_BINARY_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&count.to_le_bytes());
+    for id in ids {
+        let raw = id.as_bytes();
+        let length = u32::try_from(raw.len()).map_err(|_| "dense id exceeds u32".to_owned())?;
+        bytes.extend_from_slice(&length.to_le_bytes());
+        bytes.extend_from_slice(raw);
+    }
+    Ok(bytes)
+}
+
+fn decode_dense_vector_header(
+    bytes: &[u8],
+    expected_dimension: usize,
+    expected_count: usize,
+) -> Result<(), String> {
+    if bytes.len() < DENSE_VECTOR_HEADER_LEN || &bytes[..8] != DENSE_VECTOR_MAGIC {
+        return Err("dense vector magic/header mismatch".to_owned());
+    }
+    let version = u32::from_le_bytes(
+        bytes[8..12]
+            .try_into()
+            .map_err(|_| "decode vector version")?,
+    );
+    let dimension = u32::from_le_bytes(
+        bytes[12..16]
+            .try_into()
+            .map_err(|_| "decode vector dimension")?,
+    );
+    let count = u64::from_le_bytes(
+        bytes[16..24]
+            .try_into()
+            .map_err(|_| "decode vector count")?,
+    );
+    if version != DENSE_BINARY_VERSION
+        || usize::try_from(dimension).ok() != Some(expected_dimension)
+        || usize::try_from(count).ok() != Some(expected_count)
+    {
+        return Err("dense vector binary contract mismatch".to_owned());
+    }
+    Ok(())
+}
+
+fn decode_dense_ids(bytes: &[u8], expected_count: usize) -> Result<Vec<String>, String> {
+    if bytes.len() < DENSE_IDS_HEADER_LEN || &bytes[..8] != DENSE_IDS_MAGIC {
+        return Err("dense id magic/header mismatch".to_owned());
+    }
+    let version = u32::from_le_bytes(bytes[8..12].try_into().map_err(|_| "decode id version")?);
+    let count = u64::from_le_bytes(bytes[12..20].try_into().map_err(|_| "decode id count")?);
+    if version != DENSE_BINARY_VERSION || usize::try_from(count).ok() != Some(expected_count) {
+        return Err("dense id binary contract mismatch".to_owned());
+    }
+    let mut cursor = DENSE_IDS_HEADER_LEN;
+    let mut ids = Vec::with_capacity(expected_count);
+    let mut seen = HashSet::with_capacity(expected_count);
+    for _ in 0..expected_count {
+        let end = cursor
+            .checked_add(4)
+            .ok_or_else(|| "dense id length overflow".to_owned())?;
+        let length = u32::from_le_bytes(
+            bytes
+                .get(cursor..end)
+                .ok_or_else(|| "dense id file is truncated".to_owned())?
+                .try_into()
+                .map_err(|_| "decode dense id length".to_owned())?,
+        ) as usize;
+        cursor = end;
+        let end = cursor
+            .checked_add(length)
+            .ok_or_else(|| "dense id offset overflow".to_owned())?;
+        let raw = bytes
+            .get(cursor..end)
+            .ok_or_else(|| "dense id file is truncated".to_owned())?;
+        let id = String::from_utf8(raw.to_vec()).map_err(|_| "dense id is not UTF-8".to_owned())?;
+        if !seen.insert(id.clone()) {
+            return Err("dense id table contains a duplicate id".to_owned());
+        }
+        ids.push(id);
+        cursor = end;
+    }
+    if cursor != bytes.len() {
+        return Err("dense id table has trailing bytes".to_owned());
+    }
+    Ok(ids)
+}
+
+fn sha256_bytes(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|err| format!("open artifact for checksum: {err}"))?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0_u8; 1024 * 1024];
+    loop {
+        let count = std::io::Read::read(&mut file, &mut buffer)
+            .map_err(|err| format!("read artifact for checksum: {err}"))?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 fn default_observation() -> String {
@@ -2110,13 +2553,24 @@ mod tests {
     fn dense_generation_publication_keeps_older_artifact() {
         let root = tempdir().expect("temp store");
         let store = NativeStore::new(root.path().to_path_buf()).expect("store init");
-        let make_index = |generation, model_identity: &str, dimension| DenseIndex {
-            version: super::DENSE_INDEX_VERSION,
-            model_identity: model_identity.to_owned(),
-            dimension,
-            normalization: super::DENSE_NORMALIZATION.to_owned(),
-            content_generation: GenerationSnapshot(vec![("mmem".to_owned(), generation)]),
-            vectors: HashMap::new(),
+        let make_index = |generation, model_identity: &str, dimension| {
+            let mut vectors = HashMap::new();
+            let mut first = vec![0.0; dimension];
+            if dimension > 0 {
+                first[0] = 1.0;
+            }
+            vectors.insert("doc-a".to_owned(), first);
+            DenseIndex {
+                version: super::DENSE_INDEX_VERSION,
+                model_identity: model_identity.to_owned(),
+                dimension,
+                normalization: super::DENSE_NORMALIZATION.to_owned(),
+                content_generation: GenerationSnapshot(vec![("mmem".to_owned(), generation)]),
+                vectors,
+                ids: Vec::new(),
+                id_to_row: HashMap::new(),
+                mapped: None,
+            }
         };
         store
             .write_dense_index("mmem", &make_index(1, "test-model-a", 2))
@@ -2151,9 +2605,11 @@ mod tests {
             .expect("read retained dense artifacts")
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
             .filter(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.contains(&format!(".m{contract}.json")))
+                path.extension().and_then(|value| value.to_str()) == Some("json")
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.contains(&format!(".m{contract}.a")))
             })
             .count();
         assert_eq!(retained_for_contract, 2);
@@ -2176,6 +2632,16 @@ mod tests {
             .expect("select dimension contract")
             .expect("dimension artifact");
         assert_eq!(selected.dimension, 3);
+        assert_eq!(selected.vector_count(), 1);
+        assert!(
+            selected.mapped.is_some(),
+            "persisted vectors must be memory-mapped"
+        );
+        assert!(
+            selected.vectors.is_empty(),
+            "mapped index must not materialize vectors"
+        );
+        assert_eq!(selected.score("doc-a", &[1.0, 0.0, 0.0]), Some(1.0));
         assert_eq!(
             super::generation_number(
                 &store
@@ -2185,6 +2651,50 @@ mod tests {
             ),
             8
         );
+    }
+
+    #[test]
+    fn dense_mmap_rejects_truncated_vector_file() {
+        let root = tempdir().expect("temp store");
+        let store = NativeStore::new(root.path().to_path_buf()).expect("store init");
+        let mut vectors = HashMap::new();
+        vectors.insert("doc-a".to_owned(), vec![1.0, 0.0]);
+        store
+            .write_dense_index(
+                "mmem",
+                &DenseIndex {
+                    version: super::DENSE_INDEX_VERSION,
+                    model_identity: "test-model".to_owned(),
+                    dimension: 2,
+                    normalization: super::DENSE_NORMALIZATION.to_owned(),
+                    content_generation: GenerationSnapshot(vec![("mmem".to_owned(), 1)]),
+                    vectors,
+                    ids: Vec::new(),
+                    id_to_row: HashMap::new(),
+                    mapped: None,
+                },
+            )
+            .expect("publish dense artifact");
+        let dir = root.path().join("projects").join("mmem");
+        let manifest_path = std::fs::read_dir(&dir)
+            .expect("read dense directory")
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .find(|path| super::is_dense_manifest(path))
+            .expect("manifest");
+        let manifest: super::DenseManifest =
+            serde_json::from_slice(&std::fs::read(&manifest_path).expect("read manifest"))
+                .expect("decode manifest");
+        let vectors_path = dir.join(manifest.vectors_file);
+        let length = std::fs::metadata(&vectors_path)
+            .expect("vector metadata")
+            .len();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&vectors_path)
+            .expect("open vector artifact")
+            .set_len(length - 1)
+            .expect("truncate vector artifact");
+        assert!(store.read_latest_dense_index("mmem").is_err());
     }
 
     #[test]
@@ -2235,6 +2745,9 @@ mod tests {
                 normalization: super::DENSE_NORMALIZATION.to_owned(),
                 content_generation: GenerationSnapshot::default(),
                 vectors: HashMap::new(),
+                ids: Vec::new(),
+                id_to_row: HashMap::new(),
+                mapped: None,
             })
         };
         store

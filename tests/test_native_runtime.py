@@ -240,3 +240,11 @@ def test_native_dense_recall_builds_versioned_index(tmp_path: Path) -> None:
     assert metadata["version"] == 2
     assert metadata["model_identity"] == "fixed/hash/v1"
     assert metadata["normalization"] == "l2"
+    vector_path = index.parent / metadata["vectors_file"]
+    ids_path = index.parent / metadata["ids_file"]
+    assert vector_path.suffix == ".bin"
+    assert ids_path.suffix == ".bin"
+    assert vector_path.read_bytes()[:8] == b"MMEMVEC1"
+    assert ids_path.read_bytes()[:8] == b"MMEMIDS1"
+    assert vector_path.stat().st_size == metadata["vectors_bytes"]
+    assert ids_path.stat().st_size == metadata["ids_bytes"]
