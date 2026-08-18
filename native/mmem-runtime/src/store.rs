@@ -136,6 +136,29 @@ impl DenseIndex {
         }
         let mapped = self.mapped.as_ref()?;
         let row = *self.id_to_row.get(id)?;
+        self.score_mapped_row(mapped, row, query)
+    }
+
+    fn score_all(&self, query: &[f32]) -> HashMap<String, f64> {
+        let mut scores = HashMap::with_capacity(self.vector_count());
+        if let Some(mapped) = self.mapped.as_ref() {
+            // The artifact is written in row order. Scoring rows sequentially
+            // keeps the OS/page-cache path linear instead of following the
+            // trace-order ID lookup into random mmap pages for every query.
+            for (row, id) in self.ids.iter().enumerate() {
+                if let Some(score) = self.score_mapped_row(mapped, row, query) {
+                    scores.insert(id.clone(), score);
+                }
+            }
+        } else {
+            for (id, vector) in &self.vectors {
+                scores.insert(id.clone(), cosine(query, vector));
+            }
+        }
+        scores
+    }
+
+    fn score_mapped_row(&self, mapped: &MappedDense, row: usize, query: &[f32]) -> Option<f64> {
         if row >= mapped.vector_count || query.len() != mapped.dimension {
             return None;
         }
@@ -1040,13 +1063,7 @@ impl NativeStore {
                 query_vector.len()
             ));
         }
-        let mut scores = HashMap::new();
-        for unit in units {
-            if let Some(score) = index.score(&unit.id, &query_vector) {
-                scores.insert(unit.id.clone(), score);
-            }
-        }
-        Ok(scores)
+        Ok(index.score_all(&query_vector))
     }
 
     fn ensure_dense_index(
