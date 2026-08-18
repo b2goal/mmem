@@ -71,8 +71,10 @@ def test_native_mcp_contract_and_write_retrieval(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     responses = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
     tools = responses[1]["result"]["tools"]
+    assert responses[0]["result"]["protocolVersion"] == "2026-07-28"
     assert [tool["name"] for tool in tools] == TOOL_NAMES
     assert all(tool["inputSchema"]["type"] == "object" for tool in tools)
+    assert all(tool["title"] == tool["name"] for tool in tools)
     assert responses[2]["result"]["isError"] is False
     assert "native Rust parity trace" in responses[3]["result"]["content"][0]["text"]
 
@@ -98,3 +100,26 @@ def test_native_hook_is_fail_open_and_persists_observation(tmp_path: Path) -> No
     record = json.loads(traces[0].read_text(encoding="utf-8").splitlines()[0])
     assert record["hook_type"] == "post_tool_use"
     assert record["metadata"]["tool_name"] == "Shell"
+
+
+def test_native_hook_dlq_can_be_drained(tmp_path: Path) -> None:
+    home = tmp_path / "runtime"
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    queued = {
+        "project": "mmem",
+        "session_id": "dlq-session",
+        "hook_type": "post_tool_use",
+        "source_type": "observation",
+        "metadata": {"source": "dlq-test"},
+        "content": "queued hook record",
+    }
+    (data_dir / "hook-dlq.jsonl").write_text(json.dumps(queued) + "\n", encoding="utf-8")
+    result = _run_native(
+        ["--home", str(home), "hook", "--drain"],
+        data_dir=data_dir,
+        input_text="",
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {"drained": 1, "remaining": 0}
+    assert not (data_dir / "hook-dlq.jsonl").exists()

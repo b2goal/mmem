@@ -15,22 +15,77 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub fn run(home: &Path) -> Result<(), String> {
     let mut raw = String::new();
     let _ = io::stdin().read_to_string(&mut raw);
-    let payload: Value = match serde_json::from_str::<Value>(if raw.trim().is_empty() { "{}" } else { &raw }) {
-        Ok(value) if value.is_object() => value,
-        _ => {
-            println!("{{}}");
-            return Ok(());
-        }
-    };
+    let payload: Value =
+        match serde_json::from_str::<Value>(if raw.trim().is_empty() { "{}" } else { &raw }) {
+            Ok(value) if value.is_object() => value,
+            _ => {
+                println!("{{}}");
+                return Ok(());
+            }
+        };
     if let Some(record) = build_observation(&payload) {
         let request = control_request("memory_observe", record.clone());
-        if ensure(home, Duration::from_secs(3)).and_then(|_| send(home, request)).is_err() {
+        if ensure(home, Duration::from_secs(3))
+            .and_then(|_| send(home, request))
+            .is_err()
+        {
             append_dlq(&record);
         }
     }
     // Cursor accepts an empty JSON response and the exit code remains 0 even
     // if the local memory runtime is unavailable.
     println!("{{}}");
+    Ok(())
+}
+
+pub fn drain(home: &Path) -> Result<(), String> {
+    let path = dlq_path();
+    if !path.exists() {
+        println!("{{\"drained\":0,\"remaining\":0}}");
+        return Ok(());
+    }
+    let draining = path.with_extension("draining");
+    std::fs::rename(&path, &draining).map_err(|err| format!("claim hook DLQ: {err}"))?;
+    let lines =
+        std::fs::read_to_string(&draining).map_err(|err| format!("read hook DLQ: {err}"))?;
+    let mut remaining = Vec::new();
+    let mut drained = 0usize;
+    for line in lines.lines().filter(|line| !line.trim().is_empty()) {
+        let record: Value = match serde_json::from_str::<Value>(line) {
+            Ok(value) if value.is_object() => value,
+            _ => continue,
+        };
+        let request = control_request("memory_observe", record.clone());
+        match ensure(home, Duration::from_secs(10)).and_then(|_| send(home, request)) {
+            Ok(response) if response.ok => drained += 1,
+            _ => remaining.push(line.to_owned()),
+        }
+    }
+    let _ = std::fs::remove_file(&draining);
+
+    // A live hook may have appended to the normal path while this drain was
+    // replaying. Preserve those new records after the survivors.
+    if let Ok(new_lines) = std::fs::read_to_string(&path) {
+        remaining.extend(
+            new_lines
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(str::to_owned),
+        );
+    }
+    if remaining.is_empty() {
+        let _ = std::fs::remove_file(&path);
+    } else {
+        let temp = path.with_extension("part");
+        std::fs::write(&temp, format!("{}\n", remaining.join("\n")))
+            .map_err(|err| format!("write hook DLQ survivors: {err}"))?;
+        std::fs::rename(&temp, &path)
+            .map_err(|err| format!("publish hook DLQ survivors: {err}"))?;
+    }
+    println!(
+        "{{\"drained\":{drained},\"remaining\":{}}}",
+        remaining.len()
+    );
     Ok(())
 }
 
@@ -43,19 +98,33 @@ fn build_observation(payload: &Value) -> Option<Value> {
     let project = std::env::var("MMEM_PROJECT")
         .ok()
         .filter(|value| !value.trim().is_empty())
-        .or_else(|| Path::new(&cwd).file_name().map(|name| name.to_string_lossy().into_owned()))
+        .or_else(|| {
+            Path::new(&cwd)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
         .unwrap_or_else(|| "default".to_owned());
     let session_id = first_string(payload, &["session_id", "sessionId"]);
     let tool_name = first_string_default(payload, &["tool_name", "toolName"], "?");
-    let tool_input = json_text(payload.get("tool_input").or_else(|| payload.get("toolArgs")), 800);
+    let tool_input = json_text(
+        payload
+            .get("tool_input")
+            .or_else(|| payload.get("toolArgs")),
+        800,
+    );
     let tool_output = json_text(
-        payload.get("tool_output").or_else(|| payload.get("tool_response")).or_else(|| payload.get("toolResult")),
+        payload
+            .get("tool_output")
+            .or_else(|| payload.get("tool_response"))
+            .or_else(|| payload.get("toolResult")),
         1500,
     );
     let mut metadata = Map::new();
     metadata.insert("source".to_owned(), json!("rust-hook"));
     metadata.insert("event".to_owned(), json!(event));
-    if !cwd.is_empty() { metadata.insert("cwd".to_owned(), json!(cwd)); }
+    if !cwd.is_empty() {
+        metadata.insert("cwd".to_owned(), json!(cwd));
+    }
     if let Some(value) = first_value(payload, &["turn_id", "turn"]) {
         metadata.insert("turn".to_owned(), value.clone());
     }
@@ -77,46 +146,104 @@ fn build_observation(payload: &Value) -> Option<Value> {
     match event.as_str() {
         "UserPromptSubmit" => {
             object.insert("hook_type".to_owned(), json!("user_prompt"));
-            object.insert("content".to_owned(), json!(truncate(first_string(payload, &["prompt"]), 4000)));
+            object.insert(
+                "content".to_owned(),
+                json!(truncate(first_string(payload, &["prompt"]), 4000)),
+            );
         }
         "PostToolUse" => {
             object.insert("hook_type".to_owned(), json!("post_tool_use"));
-            object.insert("content".to_owned(), json!(format!("[{tool_name}] args={tool_input}")));
-            add_tool_metadata(object, &tool_name, &tool_input, &tool_output, payload, false);
+            object.insert(
+                "content".to_owned(),
+                json!(format!("[{tool_name}] args={tool_input}")),
+            );
+            add_tool_metadata(
+                object,
+                &tool_name,
+                &tool_input,
+                &tool_output,
+                payload,
+                false,
+            );
         }
         "PostToolUseFailure" => {
             object.insert("hook_type".to_owned(), json!("post_tool_use_failure"));
-            object.insert("content".to_owned(), json!(format!("[{tool_name}] FAILED args={tool_input}")));
+            object.insert(
+                "content".to_owned(),
+                json!(format!("[{tool_name}] FAILED args={tool_input}")),
+            );
             add_tool_metadata(object, &tool_name, &tool_input, &tool_output, payload, true);
         }
         "PermissionRequest" => {
             object.insert("hook_type".to_owned(), json!("permission_request"));
-            object.insert("content".to_owned(), json!(truncate(format!("[{tool_name}] {}", first_string(payload, &["message"])), 1200)));
-            add_tool_metadata(object, &tool_name, &tool_input, &tool_output, payload, false);
+            object.insert(
+                "content".to_owned(),
+                json!(truncate(
+                    format!("[{tool_name}] {}", first_string(payload, &["message"])),
+                    1200
+                )),
+            );
+            add_tool_metadata(
+                object,
+                &tool_name,
+                &tool_input,
+                &tool_output,
+                payload,
+                false,
+            );
         }
         "Stop" | "StopFailure" | "SubagentStop" => {
             object.insert("hook_type".to_owned(), json!("assistant_response"));
-            object.insert("content".to_owned(), json!(truncate(first_string(payload, &["last_assistant_message", "lastAssistantText"]), 4000)));
-            if event == "StopFailure" { metadata_mut(object).insert("failed".to_owned(), json!(true)); }
-            if event == "SubagentStop" { metadata_mut(object).insert("subagent".to_owned(), json!(true)); }
+            object.insert(
+                "content".to_owned(),
+                json!(truncate(
+                    first_string(payload, &["last_assistant_message", "lastAssistantText"]),
+                    4000
+                )),
+            );
+            if event == "StopFailure" {
+                metadata_mut(object).insert("failed".to_owned(), json!(true));
+            }
+            if event == "SubagentStop" {
+                metadata_mut(object).insert("subagent".to_owned(), json!(true));
+            }
         }
         "SessionStart" => {
             object.insert("hook_type".to_owned(), json!("session_start"));
-            object.insert("content".to_owned(), json!(format!("[codex session start {}]", first_string(payload, &["source"])) .trim_end()));
+            object.insert(
+                "content".to_owned(),
+                json!(format!(
+                    "[codex session start {}]",
+                    first_string(payload, &["source"])
+                )
+                .trim_end()),
+            );
         }
         "SessionEnd" => {
             object.insert("hook_type".to_owned(), json!("session_end"));
             object.insert("content".to_owned(), json!("[codex session end]"));
-            if let Some(reason) = payload.get("reason") { metadata_mut(object).insert("reason".to_owned(), reason.clone()); }
+            if let Some(reason) = payload.get("reason") {
+                metadata_mut(object).insert("reason".to_owned(), reason.clone());
+            }
         }
         "PreCompact" | "PostCompact" => {
-            let hook_type = if event == "PreCompact" { "precompact" } else { "postcompact" };
+            let hook_type = if event == "PreCompact" {
+                "precompact"
+            } else {
+                "postcompact"
+            };
             object.insert("hook_type".to_owned(), json!(hook_type));
-            object.insert("content".to_owned(), json!(format!("[{hook_type} {}]", first_string(payload, &["trigger"])).trim_end()));
+            object.insert(
+                "content".to_owned(),
+                json!(format!("[{hook_type} {}]", first_string(payload, &["trigger"])).trim_end()),
+            );
         }
         "Notification" => {
             object.insert("hook_type".to_owned(), json!("notification"));
-            object.insert("content".to_owned(), json!(truncate(first_string(payload, &["message"]), 1000)));
+            object.insert(
+                "content".to_owned(),
+                json!(truncate(first_string(payload, &["message"]), 1000)),
+            );
         }
         "SubagentStart" => {
             object.insert("hook_type".to_owned(), json!("subagent_start"));
@@ -128,21 +255,43 @@ fn build_observation(payload: &Value) -> Option<Value> {
     Some(record)
 }
 
-fn add_tool_metadata(object: &mut Map<String, Value>, tool_name: &str, input: &str, output: &str, payload: &Value, failed: bool) {
+fn add_tool_metadata(
+    object: &mut Map<String, Value>,
+    tool_name: &str,
+    input: &str,
+    output: &str,
+    payload: &Value,
+    failed: bool,
+) {
     let metadata = metadata_mut(object);
     metadata.insert("tool_name".to_owned(), json!(tool_name));
     metadata.insert("tool_input".to_owned(), json!(input));
     metadata.insert("tool_response".to_owned(), json!(output));
-    if failed { metadata.insert("failed".to_owned(), json!(true)); }
-    if let Some(value) = payload.get("tool_use_id").or_else(|| payload.get("toolUseId")) {
+    if failed {
+        metadata.insert("failed".to_owned(), json!(true));
+    }
+    if let Some(value) = payload
+        .get("tool_use_id")
+        .or_else(|| payload.get("toolUseId"))
+    {
         metadata.insert("tool_use_id".to_owned(), value.clone());
     }
-    if let Some(value) = payload.get("failure_type") { metadata.insert("failure_type".to_owned(), value.clone()); }
-    if let Some(value) = payload.get("error_message") { metadata.insert("error_message".to_owned(), json!(truncate(value.to_string(), 1500))); }
+    if let Some(value) = payload.get("failure_type") {
+        metadata.insert("failure_type".to_owned(), value.clone());
+    }
+    if let Some(value) = payload.get("error_message") {
+        metadata.insert(
+            "error_message".to_owned(),
+            json!(truncate(value.to_string(), 1500)),
+        );
+    }
 }
 
 fn metadata_mut(object: &mut Map<String, Value>) -> &mut Map<String, Value> {
-    object.get_mut("metadata").and_then(Value::as_object_mut).expect("metadata object")
+    object
+        .get_mut("metadata")
+        .and_then(Value::as_object_mut)
+        .expect("metadata object")
 }
 
 fn normalize_event(event: String) -> String {
@@ -156,24 +305,35 @@ fn normalize_event(event: String) -> String {
         "preCompact" => "PreCompact",
         "postCompact" => "PostCompact",
         _ => event.as_str(),
-    }.to_owned()
+    }
+    .to_owned()
 }
 
 fn first_value<'a>(payload: &'a Value, keys: &[&str]) -> Option<&'a Value> {
-    keys.iter().find_map(|key| payload.get(*key).filter(|value| !value.is_null()))
+    keys.iter()
+        .find_map(|key| payload.get(*key).filter(|value| !value.is_null()))
 }
 
 fn first_string(payload: &Value, keys: &[&str]) -> String {
-    first_value(payload, keys).and_then(Value::as_str).unwrap_or("").to_owned()
+    first_value(payload, keys)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned()
 }
 
 fn first_string_default(payload: &Value, keys: &[&str], fallback: &str) -> String {
     let value = first_string(payload, keys);
-    if value.is_empty() { fallback.to_owned() } else { value }
+    if value.is_empty() {
+        fallback.to_owned()
+    } else {
+        value
+    }
 }
 
 fn json_text(value: Option<&Value>, limit: usize) -> String {
-    let Some(value) = value else { return "null".to_owned() };
+    let Some(value) = value else {
+        return "null".to_owned();
+    };
     let parsed = if let Some(text) = value.as_str() {
         serde_json::from_str::<Value>(text).unwrap_or_else(|_| Value::String(text.to_owned()))
     } else {
@@ -185,20 +345,39 @@ fn json_text(value: Option<&Value>, limit: usize) -> String {
 
 fn truncate(value: impl AsRef<str>, limit: usize) -> String {
     let value = value.as_ref();
-    if value.chars().count() <= limit { return value.to_owned(); }
+    if value.chars().count() <= limit {
+        return value.to_owned();
+    }
     let head: String = value.chars().take(limit).collect();
-    format!("{head}...<truncated {} chars>", value.chars().count().saturating_sub(limit))
+    format!(
+        "{head}...<truncated {} chars>",
+        value.chars().count().saturating_sub(limit)
+    )
 }
 
 fn append_dlq(record: &Value) {
-    let raw = std::env::var("MMEM_DATA_DIR").unwrap_or_else(|_| ".mmem-data".to_owned());
-    let path = Path::new(&raw).join("hook-dlq.jsonl");
-    if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
+    let path = dlq_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let mut record = record.clone();
         if let Some(object) = record.as_object_mut() {
-            object.insert("queued_at".to_owned(), json!(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()));
+            object.insert(
+                "queued_at".to_owned(),
+                json!(SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs_f64()),
+            );
         }
-        if let Ok(encoded) = serde_json::to_string(&record) { let _ = writeln!(file, "{encoded}"); }
+        if let Ok(encoded) = serde_json::to_string(&record) {
+            let _ = writeln!(file, "{encoded}");
+        }
     }
+}
+
+fn dlq_path() -> std::path::PathBuf {
+    let raw = std::env::var("MMEM_DATA_DIR").unwrap_or_else(|_| ".mmem-data".to_owned());
+    Path::new(&raw).join("hook-dlq.jsonl")
 }

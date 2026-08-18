@@ -54,18 +54,22 @@ def test_worker_zero_mq_contract() -> None:
     client.setsockopt(zmq.SNDTIMEO, 3000)
     client.connect(endpoint)
 
-    def call(op: str, payload: dict, request_id: str) -> dict:
+    def call(op: str, payload: dict, request_id: str, model_identity: str = "fixed/hash/v1") -> dict:
         client.send(msgpack.packb({
             "version": 1,
             "request_id": request_id,
             "op": op,
             "deadline_ms": 3000,
-            "model_identity": "fixed/hash/v1",
+            "model_identity": model_identity,
             "payload": payload,
         }, use_bin_type=True))
         return msgpack.unpackb(client.recv(), raw=False)
 
     try:
+        mismatched = call("hello", {"nonce": nonce}, "hello-wrong", "wrong/model")
+        assert mismatched["ok"] is False
+        assert "identity mismatch" in mismatched["error"]
+
         hello = None
         for _ in range(20):
             try:
@@ -91,4 +95,3 @@ def test_worker_zero_mq_contract() -> None:
         if process.poll() is None:
             process.kill()
             process.wait(timeout=3)
-
