@@ -15,9 +15,7 @@ class SentenceTransformersBackend:
     def __init__(self, model_name: str) -> None:
         from sentence_transformers import SentenceTransformer
 
-        self.model_name = model_name
-        self.revision = embed_model_revision(model_name)
-        self.model = f"{model_name}@{self.revision}" if self.revision else model_name
+        self.model = model_name
         self._model = SentenceTransformer(model_name)
         sample = self._model.encode(["warmup"], normalize_embeddings=True)
         self.dimension = int(sample.shape[1])
@@ -51,7 +49,9 @@ class OpenVINOEmbeddingBackend:
 
         from mmem.config import ov_cache_dir, ov_int4_enabled, ov_int8_enabled, safe_component
 
-        self.model = model_name
+        self.model_name = model_name
+        self.revision = embed_model_revision(model_name)
+        self.model = f"{model_name}@{self.revision}" if self.revision else model_name
         # Quantization mode: "int4" (MMEM_OV_INT4) > "int8" (MMEM_OV_INT8) > None (fp32).
         # Explicit `quantize=False` forces an fp32 export (used by fidelity probes).
         if quantize is False:

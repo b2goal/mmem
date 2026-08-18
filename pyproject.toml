@@ -30,6 +30,8 @@ worker = [
 ]
 openvino = [
   "openvino>=2024.3",
+  "transformers>=4.40",
+  "huggingface-hub>=0.23",
   "optimum-intel>=1.20",
 ]
 

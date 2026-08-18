@@ -230,6 +230,19 @@ def test_auto_falls_back_without_ov_cache(monkeypatch) -> None:
     assert factory.create_embedder() is sentinel
 
 
+def test_explicit_openvino_does_not_silently_fall_back_to_hash(monkeypatch) -> None:
+    import mmem.embed.sentence_transformers_backend as backend_module
+
+    monkeypatch.setenv("MMEM_EMBED_BACKEND", "openvino")
+
+    def fail_openvino():
+        raise RuntimeError("model artifact unavailable")
+
+    monkeypatch.setattr(backend_module, "create_openvino_backend", fail_openvino)
+    with pytest.raises(RuntimeError, match="model artifact unavailable"):
+        create_embedder()
+
+
 def test_merge_seed_scores_combines_lexical_and_dense() -> None:
     merged = merge_seed_scores({"a": 1.0}, {"b": 1.0}, weights=[1.0, 1.0])
     assert merged["a"] > 0

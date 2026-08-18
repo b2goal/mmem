@@ -63,7 +63,15 @@ def create_embedder() -> EmbeddingBackend:
 
         return create_sentence_transformers_backend()
 
-    if backend == "openvino" or use_openvino():
+    if backend == "openvino":
+        from mmem.embed.sentence_transformers_backend import create_openvino_backend
+
+        # An explicit OpenVINO selection must fail loudly. Falling through to
+        # hash here would produce a valid-looking but semantically incompatible
+        # dense index while the operator believes BGE-M3 is active.
+        return create_openvino_backend()
+
+    if use_openvino():
         try:
             from mmem.embed.sentence_transformers_backend import create_openvino_backend
 

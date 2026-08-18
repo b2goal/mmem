@@ -7,7 +7,7 @@ Zero-Mem MCP server for Cursor. Stores interaction traces locally and retrieves 
 ```bash
 python -m venv .venv
 .venv\Scripts\activate
-pip install -e ".[dev]"
+pip install -e ".[dev,full,openvino]"
 ```
 
 ## Run MCP server (stdio)
@@ -52,6 +52,10 @@ echo '{"content":"tool output","session_id":"demo","project":"mmem"}' | mmem obs
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `MMEM_DATA_DIR` | `.mmem-data` | Local data directory |
+| `MMEM_EMBED_MODEL` | `xuanthanh318/bge-m3-int4-asym-g64-openvino` | Dense embedding model |
+| `MMEM_EMBED_MODEL_REVISION` | pinned revision | Reproducible model snapshot |
+| `MMEM_EMBED_BACKEND` | `openvino` | `openvino`, `sentence-transformers`, `auto`, or `hash` |
+| `MMEM_OV_DEVICE` | `GPU` | OpenVINO device; falls back to CPU |
 
 ## Tests
 
