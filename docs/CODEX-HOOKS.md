@@ -1,31 +1,69 @@
-# Codex hooks → mmem
+# Codex hooks → native mmem
 
-Codex hooks are installed in the user-level file:
+Codex is dogfooding the native hook adapter through a user-level configuration:
 
 ```text
-C:\Users\admin\.codex\hooks.json
+C:\Users\thanh\.codex\hooks.json
+C:\Users\thanh\.codex\hooks\mmem-hook.ps1
 ```
 
-That file routes Codex lifecycle events to the single adapter module:
+The global configuration applies to every Codex project. Each event is passed
+to the native runtime as JSON on stdin:
 
 ```text
 <Codex event JSON on stdin>
-  → python -m mmem.codex_hook
-  → mmem daemon (local singleton)
-  → .mmem-data
-  → memory_recall / memory_smart_search via MCP
+  → powershell.exe → native\target\release\mmem.exe hook
+  → .temp\codex-native-canary
 ```
 
-The adapter does not start `mmem.mcp`.  It receives the Codex `session_id`
-directly, maps `hook_event_name`, `tool_input`, `tool_response`, and
-`last_assistant_message`, and remains fail-open.  If the daemon is unavailable,
-the record goes to the existing hook DLQ and the Codex turn continues.
+The wrapper keeps the hook fail-open: missing binaries, startup failures,
+timeouts, and adapter errors return `{}` so a Codex turn can continue. The
+native hook path appends observations directly and does not run model
+inference. It uses the fixed worker backend with a one-second idle TTL to keep
+the global hook lightweight.
 
-Configured events are `SessionStart`, `SessionEnd`, `UserPromptSubmit`,
-`PreToolUse` (inspect-only), `PostToolUse`, `PermissionRequest`, `PreCompact`,
-`PostCompact`, `SubagentStart`, `SubagentStop`, and `Stop`.
+Configured Codex events:
 
-After changing the global hook file, restart/reload Codex and open `/hooks` in
-Codex CLI to review and trust the hook definition.  Raw payloads can be
-captured with `MMEM_HOOK_INSPECT=1`; timings are written to
-`.temp/codex-hook-timing.jsonl`.
+- `SessionStart` and `SessionEnd` (synchronous lifecycle boundaries)
+- `UserPromptSubmit`, `PostToolUse`, `Stop`, `PreCompact`, `PostCompact`,
+  `SubagentStart`, and `SubagentStop` (asynchronous)
+
+`PostToolUse` excludes `memory_*` and `zeromem_explain` so mmem's own memory
+calls do not create recursive meta-observations. The native adapter also
+accepts the Cursor-style event aliases and retains its existing DLQ behavior
+for records that cannot be appended.
+
+All projects share the global data root, while the event `cwd` is used to
+derive the project namespace. The wrapper currently isolates the native home,
+data, and Python paths under:
+
+```text
+D:\projects\mmem\.temp\codex-global-hook-home
+D:\projects\mmem\.temp\codex-native-canary
+D:\projects\mmem\.venv\Scripts\python.exe
+```
+
+## Activate and verify
+
+Restart or reload Codex after changing the global file. Then open `/hooks`,
+review the hook definition, and trust it when Codex requests approval. Hook
+trust is hash-based, so editing the JSON or wrapper may require trusting the
+updated definition again. The official discovery and trust behavior is
+documented in [Codex Hooks](https://learn.chatgpt.com/docs/hooks).
+
+The wrapper can be smoke-tested without a Codex turn:
+
+```powershell
+$payload = '{"hook_event_name":"PostToolUse","session_id":"global-hook-smoke","tool_name":"Shell","tool_input":{"command":"echo smoke"},"tool_output":"passed","cwd":"D:\\projects\\mmem"}'
+$payload | powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\Users\thanh\.codex\hooks\mmem-hook.ps1
+```
+
+Expected output is `{}` and a new trace under
+`D:\projects\mmem\.temp\codex-native-canary\projects`.
+
+## Rollback
+
+Rename or remove the user-level `C:\Users\thanh\.codex\hooks.json`, then
+reload Codex. This disables the global hooks without changing the project MCP
+canary in `.codex\config.toml`. The wrapper itself is also safe to leave in
+place because it makes no changes when it is not invoked.
