@@ -221,7 +221,8 @@ fn embed(request_id: String, payload: Value, state: &mut HostState, python: &str
 
     state.in_flight = true;
     let result = if state.worker.is_none() {
-        match WorkerClient::spawn(python, "fixed/hash/v1", Duration::from_secs(120)) {
+        let model_identity = runtime_model_identity();
+        match WorkerClient::spawn(python, &model_identity, Duration::from_secs(120)) {
             Ok(worker) => {
                 state.worker = Some(worker);
                 Ok(())
@@ -258,7 +259,26 @@ fn health_payload(state: &HostState) -> Value {
         "active_leases": state.active_leases,
         "in_flight": state.in_flight,
         "worker_ready": state.worker.is_some(),
+        "worker_backend": std::env::var("MMEM_RUNTIME_WORKER_BACKEND").unwrap_or_else(|_| "openvino".to_owned()),
     })
+}
+
+fn runtime_model_identity() -> String {
+    if let Ok(identity) = std::env::var("MMEM_RUNTIME_MODEL_IDENTITY") {
+        if !identity.trim().is_empty() {
+            return identity;
+        }
+    }
+    if std::env::var("MMEM_RUNTIME_WORKER_BACKEND").unwrap_or_default() == "fixed" {
+        return "fixed/hash/v1".to_owned();
+    }
+    format!(
+        "openvino/{}/{}",
+        std::env::var("MMEM_EMBED_MODEL")
+            .unwrap_or_else(|_| "xuanthanh318/bge-m3-int4-asym-g64-openvino".to_owned()),
+        std::env::var("MMEM_EMBED_MODEL_REVISION")
+            .unwrap_or_else(|_| "279093c2c54368c7da526d2dd79802141f8b34f6".to_owned()),
+    )
 }
 
 fn valid_health(locator: &Locator, response: &ControlResponse) -> bool {

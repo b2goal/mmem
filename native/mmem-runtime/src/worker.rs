@@ -1,4 +1,5 @@
 use crate::protocol::{decode, encode, WorkerRequest, WorkerResponse};
+use crate::process_owner::ProcessOwner;
 use serde_json::json;
 use std::io;
 use std::net::TcpListener;
@@ -10,6 +11,7 @@ use uuid::Uuid;
 pub struct WorkerClient {
     socket: zmq::Socket,
     child: Child,
+    _owner: ProcessOwner,
     model_identity: String,
 }
 
@@ -34,11 +36,25 @@ impl WorkerClient {
             ])
             .env("MMEM_WORKER_NONCE", &nonce)
             .env("MMEM_PROTOCOL_VERSION", "1")
+            .env(
+                "MMEM_WORKER_BACKEND",
+                std::env::var("MMEM_RUNTIME_WORKER_BACKEND").unwrap_or_else(|_| "openvino".to_owned()),
+            )
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|err| format!("spawn Python model worker: {err}"))?;
+
+        let owner = match ProcessOwner::attach(&child) {
+            Ok(owner) => owner,
+            Err(err) => {
+                let mut child = child;
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        };
 
         let context = zmq::Context::new();
         let socket = context
@@ -63,6 +79,7 @@ impl WorkerClient {
         let mut client = Self {
             socket,
             child,
+            _owner: owner,
             model_identity: model_identity.to_owned(),
         };
         let deadline = Instant::now() + startup_timeout;

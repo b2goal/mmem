@@ -1,14 +1,9 @@
-"""Fixed-response model worker for the Rust runtime lifecycle proof.
+"""ZeroMQ model worker for the Rust runtime.
 
-This module is intentionally independent from the memory store and retrieval
-pipeline. It exists for Phase 1 of ``docs/RUST-ZEROMQ-ARCHITECTURE.md`` only:
-the Rust host owns the process, while this worker owns just a deterministic
-embedding-shaped response over a ZeroMQ ROUTER socket.
-
-The production model adapter will replace ``_vector_for_text`` after the
-process, restart, and protocol parity gates pass. Keeping the worker small
-makes native-crash and TTL tests deterministic without loading OpenVINO or
-sentence-transformers.
+The Rust host owns this process and the worker owns only tokenizer/model
+inference. ``MMEM_WORKER_BACKEND=fixed`` remains available for deterministic
+lifecycle tests; production defaults to the pinned OpenVINO dense backend.
+The worker never opens the memory store or spawns descendants.
 """
 
 from __future__ import annotations
@@ -34,13 +29,53 @@ def _vector_for_text(text: str) -> list[float]:
     return [value / norm for value in values]
 
 
+def _backend_name() -> str:
+    # Direct worker contract tests intentionally omit the runtime selector and
+    # must stay dependency-light. The Rust host always supplies the selector,
+    # defaulting to OpenVINO for production.
+    return os.environ.get("MMEM_WORKER_BACKEND", "fixed").strip().lower() or "fixed"
+
+
+_backend: Any = None
+
+
+def _get_backend() -> Any:
+    """Load the real embedder lazily, after the host has completed hello."""
+    global _backend
+    if _backend is None:
+        backend_name = _backend_name()
+        if backend_name == "fixed":
+            return None
+        if backend_name not in {"openvino", "sentence-transformers", "auto", "hash"}:
+            raise RuntimeError(f"unsupported MMEM_WORKER_BACKEND: {backend_name}")
+        os.environ.setdefault("MMEM_EMBED_BACKEND", backend_name)
+        from mmem.embed import get_embedder
+
+        _backend = get_embedder()
+    return _backend
+
+
+def _model_identity(request: dict[str, Any]) -> str:
+    backend_name = _backend_name()
+    if backend_name == "fixed":
+        return "fixed/hash/v1"
+    requested = request.get("model_identity")
+    if isinstance(requested, str) and requested:
+        return requested
+    return os.environ.get("MMEM_EMBED_MODEL", "xuanthanh318/bge-m3-int4-asym-g64-openvino")
+
+
+def _dimension() -> int:
+    return DIMENSION if _backend_name() == "fixed" else int(getattr(_get_backend(), "dimension"))
+
+
 def _response(request: dict[str, Any], *, ok: bool, payload: Any = None,
-              error: str | None = None) -> dict[str, Any]:
+              error: str | None = None, dimension: int | None = None) -> dict[str, Any]:
     return {
         "version": PROTOCOL_VERSION,
         "request_id": request.get("request_id", "unknown"),
         "ok": ok,
-        "dimension": DIMENSION if request.get("op") == "embed" and ok else None,
+        "dimension": dimension if request.get("op") == "embed" and ok else None,
         "payload": payload if payload is not None else {},
         "error": error,
     }
@@ -61,10 +96,13 @@ def _handle(request: dict[str, Any], nonce: str) -> tuple[dict[str, Any], bool]:
             payload={
                 "service": "mmem-python-worker",
                 "capabilities": ["hello", "health", "warmup", "embed", "cancel", "shutdown"],
-                "model_identity": "fixed/hash/v1",
+                "model_identity": _model_identity(request),
+                "backend": _backend_name(),
             },
         ), False
     if op in {"health", "warmup"}:
+        if op == "warmup" and _backend_name() != "fixed":
+            _get_backend()
         return _response(request, ok=True, payload={"ready": True}), False
     if op == "cancel":
         return _response(request, ok=True, payload={"cancelled": True}), False
@@ -75,13 +113,21 @@ def _handle(request: dict[str, Any], nonce: str) -> tuple[dict[str, Any], bool]:
         texts = payload.get("texts")
         if not isinstance(texts, list) or not all(isinstance(text, str) for text in texts):
             return _response(request, ok=False, error="embed payload requires texts[]"), False
+        if _backend_name() == "fixed":
+            vectors = [_vector_for_text(text) for text in texts]
+            dimension = DIMENSION
+        else:
+            backend = _get_backend()
+            vectors = backend.embed(texts)
+            dimension = int(getattr(backend, "dimension"))
         return _response(
             request,
             ok=True,
             payload={
                 "kind": "inline",
-                "vectors": [_vector_for_text(text) for text in texts],
+                "vectors": vectors,
             },
+            dimension=dimension,
         ), False
     return _response(request, ok=False, error=f"unknown worker operation: {op}"), False
 
@@ -129,4 +175,3 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(main())
-

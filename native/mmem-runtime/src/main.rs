@@ -1,6 +1,7 @@
 mod host;
 mod paths;
 mod protocol;
+mod process_owner;
 mod worker;
 
 use clap::{Parser, Subcommand};
@@ -96,4 +97,3 @@ fn run(cli: Cli) -> Result<(), String> {
         ),
     }
 }
-
