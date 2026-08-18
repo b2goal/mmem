@@ -49,7 +49,9 @@ pub fn drain(home: &Path) -> Result<(), String> {
         return Err("hook DLQ is busy; retry drain".to_owned());
     };
     let mut draining_paths = draining_dlq_paths();
-    let mut candidates = vec![path.clone()];
+    let recovery = recovery_path();
+    let recovery_part = recovery.with_extension("part");
+    let mut candidates = vec![path.clone(), recovery, recovery_part];
     candidates.extend(pending_dlq_paths());
     for candidate in candidates {
         if candidate.exists() {
@@ -71,7 +73,12 @@ pub fn drain(home: &Path) -> Result<(), String> {
         for line in lines.lines().filter(|line| !line.trim().is_empty()) {
             let record: Value = match serde_json::from_str::<Value>(line) {
                 Ok(value) if value.is_object() => value,
-                _ => continue,
+                _ => {
+                    // Keep malformed or crash-partial lines for operator
+                    // recovery instead of silently dropping them.
+                    remaining.push(line.to_owned());
+                    continue;
+                }
             };
             let request = control_request("memory_observe", record.clone());
             match ensure(home, Duration::from_secs(10)).and_then(|_| send(home, request)) {
@@ -85,6 +92,8 @@ pub fn drain(home: &Path) -> Result<(), String> {
     // unique pending file atomically, so no line can disappear between
     // reading the live queue and publishing survivors.
     let mut live_paths = vec![path.clone()];
+    live_paths.push(recovery_path());
+    live_paths.push(recovery_path().with_extension("part"));
     live_paths.extend(pending_dlq_paths());
     for live in live_paths {
         match std::fs::read_to_string(&live) {
@@ -104,13 +113,13 @@ pub fn drain(home: &Path) -> Result<(), String> {
     for draining in draining_paths {
         let _ = std::fs::remove_file(draining);
     }
+    let recovery = recovery_path();
     if remaining.is_empty() {
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(recovery);
     } else {
-        let temp = path.with_extension("part");
-        std::fs::write(&temp, format!("{}\n", remaining.join("\n")))
-            .map_err(|err| format!("write hook DLQ survivors: {err}"))?;
-        std::fs::rename(&temp, &path)
+        publish_survivors(&recovery, &remaining)?;
+        std::fs::rename(&recovery, &path)
             .map_err(|err| format!("publish hook DLQ survivors: {err}"))?;
     }
     println!(
@@ -417,6 +426,11 @@ fn dlq_path() -> std::path::PathBuf {
     Path::new(&raw).join("hook-dlq.jsonl")
 }
 
+fn recovery_path() -> PathBuf {
+    let raw = std::env::var("MMEM_DATA_DIR").unwrap_or_else(|_| ".mmem-data".to_owned());
+    Path::new(&raw).join("hook-dlq.recovery.jsonl")
+}
+
 fn pending_dlq_path() -> PathBuf {
     let raw = std::env::var("MMEM_DATA_DIR").unwrap_or_else(|_| ".mmem-data".to_owned());
     Path::new(&raw).join(format!(
@@ -439,7 +453,10 @@ fn pending_dlq_paths() -> Vec<PathBuf> {
         .filter(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
-                .map(|name| name.starts_with("hook-dlq.pending.") && name.ends_with(".jsonl"))
+                .map(|name| {
+                    name.starts_with("hook-dlq.pending.")
+                        && (name.ends_with(".jsonl") || name.ends_with(".part"))
+                })
                 .unwrap_or(false)
         })
         .collect()
@@ -470,7 +487,7 @@ fn append_record(path: &Path, record: &Value) {
     }
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         if let Ok(encoded) = serde_json::to_string(record) {
-            let _ = writeln!(file, "{encoded}");
+            let _ = writeln!(file, "{encoded}").and_then(|_| file.sync_all());
         }
     }
 }
@@ -483,9 +500,41 @@ fn append_pending_record(path: &Path, record: &Value) {
         return;
     };
     let temp = path.with_extension("part");
-    if std::fs::write(&temp, format!("{encoded}\n")).is_ok() {
-        if std::fs::rename(&temp, path).is_err() {
-            let _ = std::fs::remove_file(temp);
+    let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(&temp) else {
+        return;
+    };
+    if file
+        .write_all(format!("{encoded}\n").as_bytes())
+        .and_then(|_| file.sync_all())
+        .is_ok()
+    {
+        if std::fs::rename(&temp, path).is_ok() {
+            sync_parent(path);
+        }
+    }
+}
+
+fn publish_survivors(path: &Path, lines: &[String]) -> Result<(), String> {
+    let temp = path.with_extension("part");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&temp)
+        .map_err(|err| format!("write hook DLQ survivors: {err}"))?;
+    file.write_all(format!("{}\n", lines.join("\n")).as_bytes())
+        .and_then(|_| file.sync_all())
+        .map_err(|err| format!("sync hook DLQ survivors: {err}"))?;
+    drop(file);
+    std::fs::rename(&temp, path).map_err(|err| format!("publish hook DLQ recovery: {err}"))?;
+    sync_parent(path);
+    Ok(())
+}
+
+fn sync_parent(path: &Path) {
+    if let Some(parent) = path.parent() {
+        if let Ok(directory) = OpenOptions::new().read(true).open(parent) {
+            let _ = directory.sync_all();
         }
     }
 }
@@ -503,11 +552,14 @@ fn acquire_dlq_lock(wait: Duration) -> Option<DlqLock> {
                 return Some(DlqLock(path));
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                let stale = std::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|value| value.trim().parse::<u32>().ok())
-                    .map(|pid| !process_alive(pid))
-                    .unwrap_or(true);
+                let stale = match std::fs::read_to_string(&path) {
+                    Ok(value) => match value.trim().parse::<u32>() {
+                        Ok(pid) => !process_alive(pid),
+                        Err(_) => true,
+                    },
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+                    Err(_) => false,
+                };
                 if stale {
                     let _ = std::fs::remove_file(&path);
                 } else if std::time::Instant::now() >= deadline {

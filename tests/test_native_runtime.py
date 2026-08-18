@@ -124,15 +124,20 @@ def test_native_hook_dlq_can_be_drained(tmp_path: Path) -> None:
     (data_dir / "hook-dlq.pending.12345.jsonl").write_text(
         json.dumps(pending) + "\n", encoding="utf-8"
     )
+    recovery = dict(queued, content="recovered partial hook record")
+    (data_dir / "hook-dlq.recovery.part").write_text(
+        json.dumps(recovery) + "\n", encoding="utf-8"
+    )
     result = _run_native(
         ["--home", str(home), "hook", "--drain"],
         data_dir=data_dir,
         input_text="",
     )
     assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout) == {"drained": 2, "remaining": 0}
+    assert json.loads(result.stdout) == {"drained": 3, "remaining": 0}
     assert not (data_dir / "hook-dlq.jsonl").exists()
     assert not (data_dir / "hook-dlq.pending.12345.jsonl").exists()
+    assert not (data_dir / "hook-dlq.recovery.part").exists()
 
 
 def test_native_dense_recall_builds_versioned_index(tmp_path: Path) -> None:
