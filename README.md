@@ -18,6 +18,12 @@ python -m mmem.mcp
 
 Cursor config: `.cursor/mcp.json`
 
+Optional Cursor lifecycle hooks are declared in `.cursor/hooks.json`. Review and
+trust them in the host UI before enabling. They record `beforeSubmitPrompt`,
+`postToolUse`, and `postToolUseFailure` through `memory_observe`; hooks are
+fail-open and never call model inference directly. Use the MCP
+`memory_save` tool for an explicitly curated fact or decision.
+
 For Codex, use the persistent Streamable HTTP gateway so Codex does not spawn a
 new Python stdio process for each chat turn. Start it once in a long-lived
 terminal (or a user startup task):
