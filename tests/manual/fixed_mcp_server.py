@@ -101,7 +101,9 @@ def fixed_response() -> str:
         "received_signal": _received_signal,
     }
     if _exit_after_response:
-        threading.Timer(_exit_grace_seconds, _request_exit, daemon=True).start()
+        exit_timer = threading.Timer(_exit_grace_seconds, _request_exit)
+        exit_timer.daemon = True
+        exit_timer.start()
     return json.dumps(payload, sort_keys=True)
 
 
