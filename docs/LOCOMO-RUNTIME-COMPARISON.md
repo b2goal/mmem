@@ -136,6 +136,14 @@ This confirms that resident lexical state removes the historical full-corpus
 reload cost. Dense contract/index work and graph/hierarchy parity still need a
 separate matched run before a cutover decision.
 
+The reproducible harness is
+[`tools/benchmarks/locomo_phase3_bm25.py`](../tools/benchmarks/locomo_phase3_bm25.py),
+and the committed machine-readable manifest contains the binary/dataset
+digests plus raw per-query timings and metrics:
+[`locomo-phase3-bm25-result.json`](benchmarks/locomo-phase3-bm25-result.json).
+Future runs can pass `--baseline` to enforce the recorded quality and latency
+no-regression gate.
+
 ## Decision and next steps
 
 Do not make Rust native the default retrieval backend yet. The quality signal
