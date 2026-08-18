@@ -123,3 +123,41 @@ def test_native_hook_dlq_can_be_drained(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {"drained": 1, "remaining": 0}
     assert not (data_dir / "hook-dlq.jsonl").exists()
+
+
+def test_native_dense_recall_builds_versioned_index(tmp_path: Path) -> None:
+    home = tmp_path / "runtime"
+    data_dir = tmp_path / "data"
+    requests = [
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_observe",
+                "arguments": {"content": "fixed dense lifecycle evidence", "project": "mmem", "session_id": "dense-test"},
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_recall",
+                "arguments": {"query": "dense lifecycle", "project": "mmem"},
+            },
+        },
+    ]
+    result = _run_native(
+        ["--home", str(home), "mcp"],
+        data_dir=data_dir,
+        input_text="\n".join(json.dumps(request) for request in requests) + "\n",
+    )
+    assert result.returncode == 0, result.stderr
+    responses = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    assert responses[1]["result"]["isError"] is False
+    index = data_dir / "projects" / "mmem" / "rust_dense_index.json"
+    metadata = json.loads(index.read_text(encoding="utf-8"))
+    assert metadata["version"] == 2
+    assert metadata["model_identity"] == "fixed/hash/v1"
+    assert metadata["normalization"] == "l2"
