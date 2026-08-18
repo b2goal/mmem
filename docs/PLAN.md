@@ -2,8 +2,8 @@
 
 Zero-Mem MCP server for Cursor. Replaces agentmemory. Python monolith, MCP stdio, paper-faithful retrieval, zero LLM in memory ops.
 
-**Status:** Phases 0–7 done (core → MCP+BM25 → substrate graph/hierarchy → dual-view retrieval → dense embedding → **paper alignment: Eq. 8–9, Eq. 15, BGE-M3 default, dense seed on for auto, relevance-judged eval, OpenVINO INT4+GPU default**). Dogfood eval (OpenVINO INT4, hybrid NER, 190 units): recall_at_k 100.0 / mrr 0.845 (14/14); hash baseline 100.0/0.895; `brainstorm` cross-lingual canary hit@4. **Ưu tiên hiện tại: Phase 5A — singleton daemon** (hook bridge Reasonix đang freeze, chờ daemon); rà soát 2026-08-13.
-**Last updated:** 2026-08-12 (session 3)
+**Status:** Phases 0–7 done (core → MCP+BM25 → substrate graph/hierarchy → dual-view retrieval → dense embedding → **paper alignment: Eq. 8–9, Eq. 15, pinned BGE-M3 OpenVINO INT4 ASYM g64, dense seed on, relevance-judged eval**). **Ưu tiên hiện tại: Phase 1 Rust lifecycle proof và pre-converted OpenVINO dense worker; Python MCP/daemon vẫn là oracle cho MCP và hooks.**
+**Last updated:** 2026-08-18
 
 ---
 
@@ -16,7 +16,7 @@ Zero-Mem MCP server for Cursor. Replaces agentmemory. Python monolith, MCP stdio
 | Transport | MCP stdio cho client (Phase 1); **mmem daemon singleton dùng local HTTP (127.0.0.1) cho IPC nội bộ** (hooks/CLI/MCP → daemon) — xem Phase 5A |
 | Hooks | `mmem` CLI subprocess bridge (Phase 5) |
 | Retrieval goal | **Full paper alignment** (user decision, session 2): implement Eq. 8–9 + Eq. 15, BGE-M3 dense, spaCy NER; 3rd-fusion-term/floor/tiebreak extensions explicitly documented or dropped |
-| Embedding | Default → `BAAI/bge-m3` (multilingual, 1024-dim, paper model); `intfloat/multilingual-e5-small` as the light alternative; OpenVINO INT8 on Intel laptop; `MMEM_EMBED_MODEL` override stays |
+| Embedding | Default → pinned `xuanthanh318/bge-m3-int4-asym-g64-openvino` (BGE-M3 dense, 1024-dim, OpenVINO INT4 ASYM g64); upstream `BAAI/bge-m3` and `intfloat/multilingual-e5-small` remain overrides |
 | Dense in retrieval | **On by default** — fix the `auto`-backend contradiction (`dense_seed_in_retrieval()` must not return `False` when a real embedder resolves) |
 | Dogfooding | **mmem self-hosts in its own dev environment**: hooks auto-ingest this repo's dev sessions; eval runs on the real corpus; failed real queries become eval canaries that drive upgrades |
 | Eval | Relevance-based judgment (not substring keyword match); cross-lingual cases included; baseline regenerated on the dogfood corpus |
@@ -233,8 +233,8 @@ bản live cuối + marker `(superseded: <id>)`, `invalid` luôn ẩn hẳn.
 ### 7.1 Dense channel on by default
 
 - [x] Fix `dense_seed_in_retrieval()` for `auto`: return `True` when a real embedder resolves (design flaw #6)
-- [x] Default model → `BAAI/bge-m3`; `intfloat/multilingual-e5-small` documented as light alternative; keep `MMEM_EMBED_MODEL` override
-- [x] OpenVINO INT8 export path — rewritten backend (openvino + nncf direct): persistent INT8 IR cache (`.cache/ov`, `MMEM_OV_CACHE`), CLS pooling per model config, length-aware batching. Load ~25s (was ~7 min fp32), single embed 24ms, fidelity vs fp32 cos 0.999+, rebuild 253s @8192 (was 20+ min). `MMEM_USE_OPENVINO=1` / `MMEM_EMBED_BACKEND=openvino`
+- [x] Default model → pinned `xuanthanh318/bge-m3-int4-asym-g64-openvino`; `BAAI/bge-m3` and `intfloat/multilingual-e5-small` remain `MMEM_EMBED_MODEL` overrides
+- [x] Pre-converted OpenVINO IR path — load `openvino/openvino_model.xml` directly, pin Hub revision, validate 1024-dim normalized dense output, and retain legacy export path for upstream model IDs
 - [x] **Canary gate:** `brainstorm architecture decisions one by one` (Vietnamese ground truth) flips miss → hit — **hit@4 with BGE-M3** (was miss on hash)
 
 ### 7.2 Eq. 8 — dense entity alignment
