@@ -68,3 +68,40 @@ def test_pre_tool_use_is_inspect_only_and_subagent_uses_parent_session() -> None
     assert record["session_id"] == "parent-session"
     assert record["hook_type"] == "assistant_response"
     assert record["metadata"]["subagent"] is True
+
+
+def test_cursor_lower_camel_post_tool_use_maps_to_stable_hook_type() -> None:
+    record = build_observation(
+        {
+            "event": "postToolUse",
+            "session_id": "cursor-session",
+            "tool_name": "Shell",
+            "tool_input": {"command": "pytest -q"},
+            "tool_output": "all passed",
+        },
+        project="mmem",
+    )
+
+    assert record is not None
+    assert record["hook_type"] == "post_tool_use"
+    assert record["metadata"]["event"] == "PostToolUse"
+    assert "hook_event_name" not in record["metadata"]
+
+
+def test_cursor_tool_failure_preserves_failure_fields() -> None:
+    record = build_observation(
+        {
+            "event": "postToolUseFailure",
+            "session_id": "cursor-session",
+            "tool_name": "Shell",
+            "tool_input": {"command": "false"},
+            "error_message": "command exited with code 1",
+            "failure_type": "nonzero_exit",
+        },
+        project="mmem",
+    )
+
+    assert record is not None
+    assert record["hook_type"] == "post_tool_use_failure"
+    assert record["metadata"]["failure_type"] == "nonzero_exit"
+    assert record["metadata"]["error_message"] == "command exited with code 1"

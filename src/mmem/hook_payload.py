@@ -40,6 +40,27 @@ def _json_text(value: Any, limit: int) -> str:
         return truncate(value, limit)
 
 
+def _normalize_event(event: Any) -> str:
+    """Normalize Cursor lower-camel hook names to the Codex event names.
+
+    The stored hook_type vocabulary stays stable; only the wire-level event
+    spelling differs between the two hosts.
+    """
+    if not event:
+        return ""
+    aliases = {
+        "beforeSubmitPrompt": "UserPromptSubmit",
+        "postToolUse": "PostToolUse",
+        "postToolUseFailure": "PostToolUseFailure",
+        "sessionStart": "SessionStart",
+        "sessionEnd": "SessionEnd",
+        "stop": "Stop",
+        "preCompact": "PreCompact",
+        "postCompact": "PostCompact",
+    }
+    return aliases.get(str(event), str(event))
+
+
 def _metadata(payload: dict[str, Any], event: str, source: str) -> dict[str, Any]:
     metadata = {
         "source": source,
@@ -66,7 +87,7 @@ def build_observation(
     the wire format but duplicating every pre/post tool pair adds noise to
     memory.  All other supported lifecycle events produce one trace record.
     """
-    event = _first(payload, "hook_event_name", "event")
+    event = _normalize_event(_first(payload, "hook_event_name", "event"))
     if not event or event == "PreToolUse":
         return None
 
@@ -112,6 +133,10 @@ def build_observation(
             content=f"[{tool_name}] FAILED args={tool_input_text}",
         )
         metadata.update({**tool_meta, "failed": True})
+        if payload.get("failure_type") is not None:
+            metadata["failure_type"] = payload["failure_type"]
+        if payload.get("error_message") is not None:
+            metadata["error_message"] = truncate(payload["error_message"], 1500)
     elif event == "PermissionRequest":
         description = _first(
             payload,
