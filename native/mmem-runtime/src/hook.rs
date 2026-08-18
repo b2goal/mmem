@@ -546,12 +546,34 @@ fn acquire_dlq_lock(wait: Duration) -> Option<DlqLock> {
     }
     let deadline = std::time::Instant::now() + wait;
     loop {
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut file) => {
-                let _ = writeln!(file, "{}", std::process::id());
+        // Prepare the owner record completely before publishing the lock.
+        // `hard_link` is an atomic no-replace create on the same filesystem,
+        // so another drain never observes an empty lock file.
+        let candidate = path.with_file_name(format!(
+            "hook-dlq.lock.{}.{}.candidate",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        let candidate_ready = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+            .and_then(|mut file| {
+                writeln!(file, "{}", std::process::id())?;
+                file.sync_all()
+            })
+            .is_ok();
+        if !candidate_ready {
+            let _ = std::fs::remove_file(&candidate);
+            return None;
+        }
+        match std::fs::hard_link(&candidate, &path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&candidate);
                 return Some(DlqLock(path));
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&candidate);
                 let stale = match std::fs::read_to_string(&path) {
                     Ok(value) => match value.trim().parse::<u32>() {
                         Ok(pid) => !process_alive(pid),
@@ -568,7 +590,10 @@ fn acquire_dlq_lock(wait: Duration) -> Option<DlqLock> {
                     thread::sleep(Duration::from_millis(10));
                 }
             }
-            Err(_) => return None,
+            Err(_) => {
+                let _ = std::fs::remove_file(&candidate);
+                return None;
+            }
         }
     }
 }
