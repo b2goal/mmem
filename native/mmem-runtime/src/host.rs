@@ -718,9 +718,42 @@ fn env_duration_secs(name: &str, fallback: u64) -> Duration {
 
 fn lock_is_stale(path: &Path) -> bool {
     let ttl = env_duration_secs("MMEM_HOST_LOCK_TTL_SECS", 60);
-    match fs::metadata(path).and_then(|metadata| metadata.modified()) {
-        Ok(modified) => modified.elapsed().map(|age| age >= ttl).unwrap_or(false),
-        Err(_) => false,
+    let age_stale = fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .map(|age| age >= ttl)
+        .unwrap_or(false);
+    if !age_stale {
+        return false;
+    }
+    match fs::read_to_string(path)
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+    {
+        Some(pid) => !process_alive(pid),
+        None => true,
+    }
+}
+
+fn process_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return false;
+        }
+        unsafe { CloseHandle(handle) };
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        std::path::Path::new("/proc").join(pid.to_string()).exists()
     }
 }
 
