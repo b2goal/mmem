@@ -47,4 +47,3 @@ pub fn locator_path(home: &Path) -> PathBuf {
 pub fn lock_path(home: &Path) -> PathBuf {
     run_dir(home).join("host.lock")
 }
-
