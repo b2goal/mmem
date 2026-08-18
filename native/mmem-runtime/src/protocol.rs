@@ -3,7 +3,6 @@ use serde_json::Value;
 use uuid::Uuid;
 
 pub const PROTOCOL_VERSION: u8 = 1;
-pub const FIXED_DIMENSION: usize = 4;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct WorkerRequest {
@@ -45,4 +44,3 @@ pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
 pub fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, String> {
     rmp_serde::from_slice(bytes).map_err(|err| format!("messagepack decode failed: {err}"))
 }
-

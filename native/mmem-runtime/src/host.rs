@@ -181,7 +181,7 @@ fn handle_connection(stream: &mut TcpStream, state: &mut HostState, python: &str
     let mut body = Vec::new();
     let request_id = match stream.read_to_end(&mut body) {
         Ok(_) => "unknown".to_owned(),
-        Err(err) => return error_response("unknown", format!("read control request: {err}")),
+        Err(err) => return error_response("unknown".to_owned(), format!("read control request: {err}")),
     };
     let request: ControlRequest = match serde_json::from_slice(&body) {
         Ok(request) => request,

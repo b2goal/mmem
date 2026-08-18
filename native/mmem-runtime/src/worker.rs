@@ -87,7 +87,7 @@ impl WorkerClient {
                     return Ok(client);
                 }
                 Ok(response) => return Err(response.error.unwrap_or_else(|| "worker hello failed".to_owned())),
-                Err(err) if Instant::now() < deadline => {
+                Err(_err) if Instant::now() < deadline => {
                     if let Ok(Some(status)) = client.child.try_wait() {
                         return Err(format!("worker exited during startup: {status}"));
                     }
