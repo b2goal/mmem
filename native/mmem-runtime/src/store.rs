@@ -30,6 +30,7 @@ const MEMORY_TOOLS: [&str; 8] = [
 ];
 const DENSE_INDEX_VERSION: u8 = 2;
 const DENSE_NORMALIZATION: &str = "l2";
+const STALE_SNAPSHOT: &str = "dense snapshot became stale while building";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TraceUnit {
@@ -60,6 +61,8 @@ struct DenseIndex {
     model_identity: String,
     dimension: usize,
     normalization: String,
+    #[serde(default)]
+    generation: GenerationSnapshot,
     vectors: HashMap<String, Vec<f32>>,
 }
 
@@ -90,7 +93,7 @@ struct LoadedProject {
     lexical: LexicalIndex,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct GenerationSnapshot(Vec<(String, i64)>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,9 +191,16 @@ fn atomic_replace(temp: &Path, destination: &Path) -> std::io::Result<()> {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct DenseLockOwner {
+    pid: u32,
+    nonce: String,
+}
+
 struct DenseWriterGuard {
     path: PathBuf,
-    _file: File,
+    owner: DenseLockOwner,
+    file: Option<File>,
 }
 
 impl DenseWriterGuard {
@@ -199,23 +209,44 @@ impl DenseWriterGuard {
             fs::create_dir_all(parent)
                 .map_err(|err| format!("create dense lock directory: {err}"))?;
         }
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let timeout = std::env::var("MMEM_DENSE_LOCK_TIMEOUT_SECS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(180);
+        let deadline = std::time::Instant::now() + Duration::from_secs(timeout);
+        let owner = DenseLockOwner {
+            pid: std::process::id(),
+            nonce: Uuid::new_v4().simple().to_string(),
+        };
         loop {
             match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(file) => return Ok(Self { path, _file: file }),
+                Ok(mut file) => {
+                    let payload = serde_json::to_vec(&owner)
+                        .map_err(|err| format!("encode dense lock owner: {err}"))?;
+                    if let Err(err) = file.write_all(&payload).and_then(|_| file.sync_all()) {
+                        let _ = fs::remove_file(&path);
+                        return Err(format!("write dense lock owner: {err}"));
+                    }
+                    return Ok(Self {
+                        path,
+                        owner,
+                        file: Some(file),
+                    });
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = fs::metadata(&path)
-                        .and_then(|metadata| metadata.modified())
-                        .and_then(|modified| modified.elapsed().map_err(std::io::Error::other))
-                        .map(|age| age > Duration::from_secs(120))
+                    let dead_owner = fs::read(&path)
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<DenseLockOwner>(&bytes).ok())
+                        .map(|current| !process_is_alive(current.pid))
                         .unwrap_or(false);
-                    if stale {
+                    if dead_owner {
                         let _ = fs::remove_file(&path);
                         continue;
                     }
                     if std::time::Instant::now() >= deadline {
                         return Err(format!(
-                            "timed out waiting for dense writer lock: {}",
+                            "timed out waiting for dense writer lock after {timeout}s: {}",
                             path.display()
                         ));
                     }
@@ -229,7 +260,14 @@ impl DenseWriterGuard {
 
 impl Drop for DenseWriterGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let _ = self.file.take();
+        let owned = fs::read(&self.path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<DenseLockOwner>(&bytes).ok())
+            .is_some_and(|owner| owner.pid == self.owner.pid && owner.nonce == self.owner.nonce);
+        if owned {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -464,8 +502,11 @@ impl NativeStore {
         let project = self
             .find_project(observation_id)?
             .ok_or_else(|| format!("unknown observation_id: {observation_id}"))?;
-        let conn = self.connection()?;
-        let old: Option<String> = conn
+        let mut conn = self.connection()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| format!("begin reactivate: {err}"))?;
+        let old: Option<String> = tx
             .query_row(
                 "SELECT invalidated_reason FROM unit_status WHERE observation_id = ?1",
                 params![observation_id],
@@ -478,17 +519,19 @@ impl NativeStore {
             Some(value) => format!("{value} | {note}"),
             None => note,
         };
-        conn.execute(
+        tx.execute(
             "UPDATE unit_status SET status = 'active', superseded_by = NULL, invalidated_reason = ?1 WHERE observation_id = ?2",
             params![merged, observation_id],
         )
         .map_err(|err| format!("reactivate unit: {err}"))?;
-        conn.execute(
+        tx.execute(
             "INSERT INTO project_generation (project, generation) VALUES (?1, 1)
              ON CONFLICT(project) DO UPDATE SET generation = generation + 1",
             params![project],
         )
         .map_err(|err| format!("update project generation: {err}"))?;
+        tx.commit()
+            .map_err(|err| format!("commit reactivate: {err}"))?;
         self.invalidate_all_project_caches();
         Ok(())
     }
@@ -508,8 +551,11 @@ impl NativeStore {
         if status != "active" && reason.trim().is_empty() {
             return Err("reason is required when changing status away from active".to_owned());
         }
-        let conn = self.connection()?;
-        conn.execute(
+        let mut conn = self.connection()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| format!("begin status update: {err}"))?;
+        tx.execute(
             "INSERT INTO unit_status (observation_id, project, status, superseded_by, invalidated_at, invalidated_reason, invalidated_by)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(observation_id) DO UPDATE SET project=excluded.project, status=excluded.status,
@@ -518,12 +564,14 @@ impl NativeStore {
             params![observation_id, project, status, superseded_by, now_iso(), reason, invalidated_by],
         )
         .map_err(|err| format!("set curation status: {err}"))?;
-        conn.execute(
+        tx.execute(
             "INSERT INTO project_generation (project, generation) VALUES (?1, 1)
              ON CONFLICT(project) DO UPDATE SET generation = generation + 1",
             params![project],
         )
         .map_err(|err| format!("update project generation: {err}"))?;
+        tx.commit()
+            .map_err(|err| format!("commit status update: {err}"))?;
         self.invalidate_project_cache(project);
         Ok(())
     }
@@ -564,17 +612,24 @@ impl NativeStore {
         } else {
             Some(project_slug(project))
         };
-        let loaded = self.load_project(project_filter.as_deref())?;
-        self.recall_loaded(
-            query,
-            project_filter.as_deref(),
-            &loaded,
-            limit,
-            format,
-            include_invalid,
-            include_meta,
-            worker,
-        )
+        let mut worker = worker;
+        for _ in 0..3 {
+            let loaded = self.load_project(project_filter.as_deref())?;
+            match self.recall_loaded(
+                query,
+                project_filter.as_deref(),
+                &loaded,
+                limit,
+                format,
+                include_invalid,
+                include_meta,
+                worker.as_deref_mut(),
+            ) {
+                Err(err) if err == STALE_SNAPSHOT => continue,
+                result => return result,
+            }
+        }
+        Err("store changed repeatedly while recalling".to_owned())
     }
 
     fn recall_loaded(
@@ -586,12 +641,12 @@ impl NativeStore {
         format: &str,
         include_invalid: bool,
         include_meta: bool,
-        worker: Option<&mut WorkerClient>,
+        mut worker: Option<&mut WorkerClient>,
     ) -> Result<String, String> {
         let units = &loaded.units;
         let lexical = lexical_scores_with_index(query, units, &loaded.lexical);
-        let dense = if let Some(worker) = worker {
-            self.dense_scores(query, project, units, worker)?
+        let dense = if let Some(worker) = worker.as_deref_mut() {
+            self.dense_scores(query, project, loaded, worker)?
         } else {
             HashMap::new()
         };
@@ -662,67 +717,74 @@ impl NativeStore {
         } else {
             Some(project_slug(project))
         };
-        let loaded = self.load_project(project_filter.as_deref())?;
-        let mut output = self.recall_loaded(
-            query,
-            project_filter.as_deref(),
-            &loaded,
-            limit,
-            "full",
-            include_invalid,
-            include_meta,
-            worker,
-        )?;
-        if !expand_ids.trim().is_empty() && !project.is_empty() {
-            let units = &loaded.units;
-            let existing: HashSet<String> = serde_json::from_str::<Value>(&output)
-                .ok()
-                .and_then(|value| value.as_array().cloned())
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|item| {
-                    item.get("observation_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
-                .collect();
-            let mut hits: Vec<Value> = serde_json::from_str(&output).unwrap_or_default();
-            for wanted in expand_ids
-                .split(',')
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-            {
-                if existing.contains(wanted) {
-                    continue;
-                }
-                if let Some(unit) = units.iter().find(|unit| unit.id == wanted) {
-                    if !include_invalid && unit.status == "invalid" {
-                        return Err(format!(
+        let mut worker = worker;
+        for _ in 0..3 {
+            let loaded = self.load_project(project_filter.as_deref())?;
+            let mut output = match self.recall_loaded(
+                query,
+                project_filter.as_deref(),
+                &loaded,
+                limit,
+                "full",
+                include_invalid,
+                include_meta,
+                worker.as_deref_mut(),
+            ) {
+                Err(err) if err == STALE_SNAPSHOT => continue,
+                result => result?,
+            };
+            if !expand_ids.trim().is_empty() && !project.is_empty() {
+                let units = &loaded.units;
+                let existing: HashSet<String> = serde_json::from_str::<Value>(&output)
+                    .ok()
+                    .and_then(|value| value.as_array().cloned())
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|item| {
+                        item.get("observation_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .collect();
+                let mut hits: Vec<Value> = serde_json::from_str(&output).unwrap_or_default();
+                for wanted in expand_ids
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                {
+                    if existing.contains(wanted) {
+                        continue;
+                    }
+                    if let Some(unit) = units.iter().find(|unit| unit.id == wanted) {
+                        if !include_invalid && unit.status == "invalid" {
+                            return Err(format!(
                             "observation {wanted} is invalid; pass include_invalid=1 to inspect it"
                         ));
+                        }
+                        hits.push(json!({
+                            "observation_id": unit.id,
+                            "score": 0.0,
+                            "session_id": unit.session_id,
+                            "project": unit.project,
+                            "timestamp": unit.timestamp,
+                            "hook_type": unit.hook_type,
+                            "source_type": unit.source_type,
+                            "content": unit.content,
+                            "metadata": unit.metadata,
+                            "supersedes": Value::Null,
+                            "supersedes_reason": Value::Null,
+                        }));
                     }
-                    hits.push(json!({
-                        "observation_id": unit.id,
-                        "score": 0.0,
-                        "session_id": unit.session_id,
-                        "project": unit.project,
-                        "timestamp": unit.timestamp,
-                        "hook_type": unit.hook_type,
-                        "source_type": unit.source_type,
-                        "content": unit.content,
-                        "metadata": unit.metadata,
-                        "supersedes": Value::Null,
-                        "supersedes_reason": Value::Null,
-                    }));
+                }
+                output = format_values(hits, format);
+            } else if format != "full" && output != "No matching observations found." {
+                if let Ok(hits) = serde_json::from_str::<Vec<Value>>(&output) {
+                    output = format_values(hits, format);
                 }
             }
-            output = format_values(hits, format);
-        } else if format != "full" && output != "No matching observations found." {
-            if let Ok(hits) = serde_json::from_str::<Vec<Value>>(&output) {
-                output = format_values(hits, format);
-            }
+            return Ok(output);
         }
-        Ok(output)
+        Err("store changed repeatedly while searching".to_owned())
     }
 
     pub fn explain(&self, project: &str, query: &str) -> Result<String, String> {
@@ -735,7 +797,7 @@ impl NativeStore {
         let dense_indexed = project_filter
             .as_deref()
             .map(|name| {
-                self.read_dense_index(name)
+                self.read_latest_dense_index(name)
                     .map(|index| index.vectors.len())
                     .unwrap_or(0)
             })
@@ -754,31 +816,40 @@ impl NativeStore {
 
     pub fn rebuild_index(&self, project: &str, worker: &mut WorkerClient) -> Result<Value, String> {
         let project = project_slug(project);
-        let units = self.load_units(Some(&project))?;
-        let index = self.ensure_dense_index(&project, &units, worker)?;
-        Ok(json!({
-            "project": project,
-            "units": units.len(),
-            "dense_indexed": index.vectors.len(),
-            "dimension": index.dimension,
-            "backend": "rust-native-openvino",
-        }))
+        for _ in 0..3 {
+            let loaded = self.load_project(Some(&project))?;
+            match self.ensure_dense_index(&project, &loaded, worker) {
+                Ok(index) => {
+                    return Ok(json!({
+                        "project": project,
+                        "units": loaded.units.len(),
+                        "dense_indexed": index.vectors.len(),
+                        "dimension": index.dimension,
+                        "backend": "rust-native-openvino",
+                    }));
+                }
+                Err(err) if err == STALE_SNAPSHOT => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err("store changed repeatedly while rebuilding dense index".to_owned())
     }
 
     fn dense_scores(
         &self,
         query: &str,
         project: Option<&str>,
-        units: &[TraceUnit],
+        loaded: &LoadedProject,
         worker: &mut WorkerClient,
     ) -> Result<HashMap<String, f64>, String> {
+        let units = &loaded.units;
         if query.trim().is_empty() || units.is_empty() {
             return Ok(HashMap::new());
         }
         let Some(project) = project else {
             return Ok(HashMap::new());
         };
-        let mut index = self.ensure_dense_index(project, units, worker)?;
+        let mut index = self.ensure_dense_index(project, loaded, worker)?;
         let response = worker.embed(vec![query.to_owned()])?;
         if !response.ok {
             return Err(response
@@ -796,7 +867,7 @@ impl NativeStore {
         .map_err(|err| format!("decode dense query: {err}"))?;
         if index.dimension != query_vector.len() {
             self.invalidate_dense_index(project)?;
-            index = self.ensure_dense_index(project, units, worker)?;
+            index = self.ensure_dense_index(project, loaded, worker)?;
         }
         if index.dimension != query_vector.len() || !is_l2_normalized(&query_vector) {
             return Err(format!(
@@ -817,27 +888,61 @@ impl NativeStore {
     fn ensure_dense_index(
         &self,
         project: &str,
-        units: &[TraceUnit],
+        loaded: &LoadedProject,
         worker: &mut WorkerClient,
     ) -> Result<Arc<DenseIndex>, String> {
+        let units = &loaded.units;
         let expected_identity = worker.model_identity().to_owned();
         let current_ids: HashSet<String> = units.iter().map(|unit| unit.id.clone()).collect();
-        if let Some(cached) = self.cached_dense_index(project, &expected_identity, &current_ids)? {
+        if let Some(cached) = self.cached_dense_index(
+            project,
+            &loaded.generation,
+            &expected_identity,
+            &current_ids,
+        )? {
             return Ok(cached);
         }
         let _local_build_guard = self
             .dense_build_lock
             .lock()
             .map_err(|_| "lock dense build".to_owned())?;
-        let _writer_guard =
-            DenseWriterGuard::acquire(self.project_dir(project).join("rust_dense_index.lock"))?;
-        if let Some(cached) = self.cached_dense_index(project, &expected_identity, &current_ids)? {
+        let _writer_guard = match DenseWriterGuard::acquire(
+            self.project_dir(project).join("rust_dense_index.lock"),
+        ) {
+            Ok(guard) => guard,
+            Err(err) => {
+                if let Some(cached) = self.read_compatible_dense_index(project, loaded)? {
+                    if cached.model_identity == expected_identity
+                        && cached.vectors.len() == current_ids.len()
+                        && current_ids.iter().all(|id| cached.vectors.contains_key(id))
+                    {
+                        let mut cached = cached;
+                        cached.generation = loaded.generation.clone();
+                        let cached = Arc::new(cached);
+                        self.dense_cache
+                            .lock()
+                            .map_err(|_| "lock dense cache".to_owned())?
+                            .insert(project.to_owned(), Arc::clone(&cached));
+                        self.touch_dense_cache(project);
+                        return Ok(cached);
+                    }
+                }
+                return Err(err);
+            }
+        };
+        if let Some(cached) = self.cached_dense_index(
+            project,
+            &loaded.generation,
+            &expected_identity,
+            &current_ids,
+        )? {
             return Ok(cached);
         }
+        self.ensure_snapshot_current(project, loaded)?;
 
         let mut changed = false;
-        let mut index = match self.read_dense_index(project) {
-            Ok(index)
+        let mut index = match self.read_compatible_dense_index(project, loaded)? {
+            Some(index)
                 if index.version == DENSE_INDEX_VERSION
                     && index.model_identity == expected_identity
                     && index.normalization == DENSE_NORMALIZATION
@@ -855,10 +960,15 @@ impl NativeStore {
                     model_identity: expected_identity,
                     dimension: 0,
                     normalization: DENSE_NORMALIZATION.to_owned(),
+                    generation: loaded.generation.clone(),
                     vectors: HashMap::new(),
                 }
             }
         };
+        if index.generation != loaded.generation {
+            index.generation = loaded.generation.clone();
+            changed = true;
+        }
         let previous_len = index.vectors.len();
         index.vectors.retain(|id, _| current_ids.contains(id));
         changed |= previous_len != index.vectors.len();
@@ -909,6 +1019,7 @@ impl NativeStore {
             }
             changed = true;
         }
+        self.ensure_snapshot_current(project, loaded)?;
         if changed {
             self.write_dense_index(project, &index)?;
         }
@@ -924,6 +1035,7 @@ impl NativeStore {
     fn cached_dense_index(
         &self,
         project: &str,
+        generation: &GenerationSnapshot,
         expected_identity: &str,
         current_ids: &HashSet<String>,
     ) -> Result<Option<Arc<DenseIndex>>, String> {
@@ -934,6 +1046,7 @@ impl NativeStore {
             .get(project)
             .filter(|index| {
                 index.version == DENSE_INDEX_VERSION
+                    && index.generation == *generation
                     && index.model_identity == expected_identity
                     && index.normalization == DENSE_NORMALIZATION
                     && index.vectors.len() == current_ids.len()
@@ -946,10 +1059,85 @@ impl NativeStore {
         Ok(cached)
     }
 
-    fn read_dense_index(&self, project: &str) -> Result<DenseIndex, String> {
-        let path = self.project_dir(project).join("rust_dense_index.json");
-        let bytes = fs::read(&path).map_err(|err| format!("read dense index: {err}"))?;
-        serde_json::from_slice(&bytes).map_err(|err| format!("decode dense index: {err}"))
+    fn ensure_snapshot_current(&self, project: &str, loaded: &LoadedProject) -> Result<(), String> {
+        if self.project_generation(Some(project))? != loaded.generation
+            || self.store_signature(Some(project))? != loaded.signature
+        {
+            return Err(STALE_SNAPSHOT.to_owned());
+        }
+        Ok(())
+    }
+
+    fn read_compatible_dense_index(
+        &self,
+        project: &str,
+        loaded: &LoadedProject,
+    ) -> Result<Option<DenseIndex>, String> {
+        let dir = self.project_dir(project);
+        if !dir.exists() {
+            return Ok(None);
+        }
+        let current_generation = generation_number(&loaded.generation);
+        let mut paths: Vec<PathBuf> = fs::read_dir(&dir)
+            .map_err(|err| format!("read dense index directory: {err}"))?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                    return false;
+                };
+                name == "rust_dense_index.json"
+                    || (name.starts_with("rust_dense_index.g") && name.ends_with(".json"))
+            })
+            .collect();
+        paths.sort_by_key(|path| std::cmp::Reverse(dense_file_generation(path)));
+        for path in paths {
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(_) => continue,
+            };
+            let index: DenseIndex = match serde_json::from_slice(&bytes) {
+                Ok(index) => index,
+                Err(_) => continue,
+            };
+            let index_generation = generation_number(&index.generation);
+            if !index.generation.0.is_empty() && index_generation > current_generation {
+                continue;
+            }
+            if index.version == DENSE_INDEX_VERSION
+                && index.normalization == DENSE_NORMALIZATION
+                && (index.dimension == 0
+                    || index
+                        .vectors
+                        .values()
+                        .all(|vector| vector.len() == index.dimension && is_l2_normalized(vector)))
+            {
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
+    }
+
+    fn read_latest_dense_index(&self, project: &str) -> Result<DenseIndex, String> {
+        let dir = self.project_dir(project);
+        let mut paths: Vec<PathBuf> = fs::read_dir(&dir)
+            .map_err(|err| format!("read dense index directory: {err}"))?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                    return false;
+                };
+                name == "rust_dense_index.json"
+                    || (name.starts_with("rust_dense_index.g") && name.ends_with(".json"))
+            })
+            .collect();
+        paths.sort_by_key(|path| std::cmp::Reverse(dense_file_generation(path)));
+        for path in paths {
+            let bytes = fs::read(&path).map_err(|err| format!("read dense index: {err}"))?;
+            if let Ok(index) = serde_json::from_slice(&bytes) {
+                return Ok(index);
+            }
+        }
+        Err("no readable dense index".to_owned())
     }
 
     fn invalidate_dense_index(&self, project: &str) -> Result<(), String> {
@@ -959,18 +1147,16 @@ impl NativeStore {
         if let Ok(mut order) = self.dense_cache_order.lock() {
             order.retain(|current| current != project);
         }
-        let path = self.project_dir(project).join("rust_dense_index.json");
-        match fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(format!("remove stale dense index: {err}")),
-        }
+        Ok(())
     }
 
     fn write_dense_index(&self, project: &str, index: &DenseIndex) -> Result<(), String> {
         let dir = self.project_dir(project);
         fs::create_dir_all(&dir).map_err(|err| format!("create dense index directory: {err}"))?;
-        let path = dir.join("rust_dense_index.json");
+        let path = dir.join(format!(
+            "rust_dense_index.g{}.json",
+            generation_number(&index.generation)
+        ));
         let temp = dir.join(format!("rust_dense_index.{}.part", Uuid::new_v4().simple()));
         let bytes =
             serde_json::to_vec(index).map_err(|err| format!("encode dense index: {err}"))?;
@@ -996,6 +1182,7 @@ impl NativeStore {
             }
 
             let units = self.load_units_uncached(project)?;
+            let lexical = LexicalIndex::build(&units);
             let final_generation = self.project_generation(project)?;
             let final_signature = self.store_signature(project)?;
             if generation != final_generation || signature != final_signature {
@@ -1004,7 +1191,7 @@ impl NativeStore {
             let loaded = Arc::new(LoadedProject {
                 signature: final_signature,
                 generation: final_generation,
-                lexical: LexicalIndex::build(&units),
+                lexical,
                 units,
             });
             self.units_cache
@@ -1283,6 +1470,41 @@ fn file_signature(path: &PathBuf) -> Result<Option<FileSignature>, String> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(format!("stat {}: {err}", path.display())),
     }
+}
+
+fn generation_number(generation: &GenerationSnapshot) -> i64 {
+    generation.0.first().map(|(_, value)| *value).unwrap_or(0)
+}
+
+fn dense_file_generation(path: &Path) -> i64 {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("rust_dense_index.g"))
+        .and_then(|name| name.strip_suffix(".json"))
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(-1)
+}
+
+#[cfg(windows)]
+fn process_is_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    let mut exit_code = 0;
+    let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) } != 0;
+    unsafe { CloseHandle(handle) };
+    ok && exit_code == 259
+}
+
+#[cfg(not(windows))]
+fn process_is_alive(pid: u32) -> bool {
+    Path::new("/proc").join(pid.to_string()).exists()
 }
 
 fn default_observation() -> String {
@@ -1571,8 +1793,12 @@ pub fn trim_token_budget(text: String, token_budget: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{lexical_scores_with_index, LexicalIndex, NativeStore, TraceUnit};
+    use super::{
+        lexical_scores_with_index, DenseIndex, DenseWriterGuard, GenerationSnapshot, LexicalIndex,
+        NativeStore, TraceUnit,
+    };
     use serde_json::Value;
+    use std::collections::HashMap;
     use std::sync::Arc;
     use tempfile::tempdir;
 
@@ -1782,6 +2008,85 @@ mod tests {
         let fallback = lexical_scores_with_index("common common", &common_units, &common_index);
         assert_eq!(fallback["a"], 2.0);
         assert_eq!(fallback["b"], 2.0);
+    }
+
+    #[test]
+    fn dense_generation_publication_keeps_older_artifact() {
+        let root = tempdir().expect("temp store");
+        let store = NativeStore::new(root.path().to_path_buf()).expect("store init");
+        let make_index = |generation| DenseIndex {
+            version: super::DENSE_INDEX_VERSION,
+            model_identity: "test-model".to_owned(),
+            dimension: 0,
+            normalization: super::DENSE_NORMALIZATION.to_owned(),
+            generation: GenerationSnapshot(vec![("mmem".to_owned(), generation)]),
+            vectors: HashMap::new(),
+        };
+        store
+            .write_dense_index("mmem", &make_index(1))
+            .expect("publish generation one");
+        store
+            .write_dense_index("mmem", &make_index(2))
+            .expect("publish generation two");
+        let dense_dir = root.path().join("projects").join("mmem");
+        let generations = std::fs::read_dir(dense_dir)
+            .expect("read dense directory")
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("rust_dense_index.g"))
+            })
+            .count();
+        assert_eq!(generations, 2);
+        assert_eq!(
+            super::generation_number(
+                &store
+                    .read_latest_dense_index("mmem")
+                    .expect("read latest dense index")
+                    .generation
+            ),
+            2
+        );
+    }
+
+    #[test]
+    fn dense_writer_guard_releases_only_its_owned_lock() {
+        let root = tempdir().expect("temp store");
+        let lock = root.path().join("dense.lock");
+        {
+            let guard = DenseWriterGuard::acquire(lock.clone()).expect("acquire dense lock");
+            let owner: super::DenseLockOwner =
+                serde_json::from_slice(&std::fs::read(&lock).expect("read lock owner"))
+                    .expect("decode lock owner");
+            assert_eq!(owner.pid, std::process::id());
+            assert!(!owner.nonce.is_empty());
+            drop(guard);
+        }
+        assert!(!lock.exists());
+    }
+
+    #[test]
+    fn resident_cache_eviction_is_bounded() {
+        let root = tempdir().expect("temp store");
+        let mut store = NativeStore::new(root.path().to_path_buf()).expect("store init");
+        store.cache_limit = 1;
+        for (project, content) in [("one", "one alpha"), ("two", "two beta")] {
+            store
+                .observe(
+                    content.to_owned(),
+                    "session".to_owned(),
+                    project.to_owned(),
+                    "observation".to_owned(),
+                    "observation".to_owned(),
+                    serde_json::json!({}),
+                )
+                .expect("observe project");
+            store
+                .recall(content, project, 10, "full", false, false, None)
+                .expect("recall project");
+        }
+        assert!(store.units_cache.lock().expect("units cache").len() <= 1);
     }
 
     #[test]
