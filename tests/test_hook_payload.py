@@ -86,6 +86,7 @@ def test_cursor_lower_camel_post_tool_use_maps_to_stable_hook_type() -> None:
     assert record["hook_type"] == "post_tool_use"
     assert record["metadata"]["event"] == "PostToolUse"
     assert "hook_event_name" not in record["metadata"]
+    assert record["metadata"]["tool_response"] == '"all passed"'
 
 
 def test_cursor_tool_failure_preserves_failure_fields() -> None:

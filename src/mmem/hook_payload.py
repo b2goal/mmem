@@ -105,7 +105,7 @@ def build_observation(
     tool_name = _first(payload, "tool_name", "toolName", default="?")
     tool_input = _first(payload, "tool_input", "toolArgs", default={})
     tool_input_text = _json_text(tool_input, 800)
-    tool_response = _first(payload, "tool_response", "toolResult", default="")
+    tool_response = _first(payload, "tool_output", "tool_response", "toolResult", default="")
     tool_response_text = _json_text(tool_response, 1500)
     tool_meta = {
         "tool_name": tool_name,
