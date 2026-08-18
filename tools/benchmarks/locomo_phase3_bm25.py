@@ -12,8 +12,10 @@ import argparse
 import hashlib
 import importlib.metadata
 import json
+import math
 import os
 import platform
+import re
 import shutil
 import statistics
 import subprocess
@@ -24,6 +26,8 @@ from pathlib import Path
 from typing import Any
 
 from datasets import Dataset
+from rank_bm25 import BM25Okapi
+import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
@@ -34,6 +38,7 @@ from mmem.store import TraceStore  # noqa: E402
 CACHE = ROOT / ".cache" / "datasets" / "mteb___lo_co_mo"
 DATASET_FINGERPRINT = "02e2c3dea15d9fdfd1cd7a0f65f5f8ae2ed4c1ac"
 SUBSETS = ["single_hop", "multi_hop", "temporal_reasoning", "open_domain", "adversarial"]
+TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+")
 MCP_ENV_KEYS = [
     "MMEM_DATA_DIR",
     "MMEM_HOME",
@@ -76,9 +81,72 @@ def first_json(text: str) -> Any:
 
 
 def ndcg(ranking: list[str], relevant: set[str]) -> float:
-    dcg = sum(1.0 / __import__("math").log2(rank + 2) for rank, doc in enumerate(ranking) if doc in relevant)
-    ideal = sum(1.0 / __import__("math").log2(rank + 2) for rank in range(min(10, len(relevant))))
+    dcg = sum(1.0 / math.log2(rank + 2) for rank, doc in enumerate(ranking) if doc in relevant)
+    ideal = sum(1.0 / math.log2(rank + 2) for rank in range(min(10, len(relevant))))
     return dcg / ideal if ideal else 0.0
+
+
+def tokens(text: str) -> list[str]:
+    return [item.lower() for item in TOKEN_RE.findall(text)]
+
+
+def _quality_row(ranking: list[str], relevant: set[str]) -> dict[str, float]:
+    hits = set(ranking) & relevant
+    return {
+        "ndcg": ndcg(ranking, relevant),
+        "recall10": len(hits) / len(relevant),
+        "mrr": next((1.0 / (rank + 1) for rank, doc in enumerate(ranking) if doc in relevant), 0.0),
+        "hit10": float(bool(hits)),
+    }
+
+
+def _normalize_scores(scores: np.ndarray) -> np.ndarray:
+    minimum = float(scores.min())
+    maximum = float(scores.max())
+    if maximum <= minimum:
+        return np.ones_like(scores)
+    return (scores - minimum) / (maximum - minimum)
+
+
+def run_python_bm25_dense(
+    docs: list[str], doc_ids: list[str], queries: list[tuple[str, str, str]], qrels: dict[str, set[str]]
+) -> dict[str, Any]:
+    from mmem.embed import get_embedder
+
+    start = time.perf_counter()
+    embedder = get_embedder()
+    doc_matrix = np.asarray(embedder.embed(docs), dtype=np.float32)
+    build_ms = (time.perf_counter() - start) * 1000
+    bm25 = BM25Okapi([tokens(doc) for doc in docs])
+    metrics = {subset: {"n": 0, "ndcg": 0.0, "recall10": 0.0, "mrr": 0.0, "hit10": 0.0} for subset in SUBSETS}
+    timings: list[float] = []
+    per_query: list[dict[str, Any]] = []
+    for subset, query_id, text in queries:
+        started = time.perf_counter()
+        query_vector = np.asarray(embedder.embed([text])[0], dtype=np.float32)
+        lexical = np.asarray(bm25.get_scores(tokens(text)), dtype=np.float32)
+        dense = doc_matrix @ query_vector
+        fused = 0.55 * _normalize_scores(lexical) + 0.45 * _normalize_scores(dense)
+        order = np.argsort(-fused, kind="stable")
+        ranking = [doc_ids[index] for index in order if fused[index] > 0][:10]
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        timings.append(elapsed_ms)
+        row = {"subset": subset, "query_id": query_id, "latency_ms": elapsed_ms}
+        row.update(_quality_row(ranking, qrels[query_id]))
+        per_query.append(row)
+        stats = metrics[subset]
+        stats["n"] += 1
+        for metric in ("ndcg", "recall10", "mrr", "hit10"):
+            stats[metric] += row[metric]
+    timings.sort()
+    return {
+        "embedder": {"model": embedder.model, "backend": embedder.name, "dimension": embedder.dimension},
+        "build_ms": build_ms,
+        "latency_ms": {"p50": timings[len(timings) // 2], "p95": timings[int(len(timings) * 0.95)], "mean": statistics.fmean(timings)},
+        "quality": {subset: {key: value / stats["n"] for key, value in stats.items() if key != "n"} for subset, stats in metrics.items()},
+        "per_query": per_query,
+        "dense_matrix_bytes": int(doc_matrix.nbytes),
+    }
 
 
 def git_info() -> dict[str, Any]:
@@ -158,7 +226,81 @@ def compare_baseline(current: dict[str, Any], baseline_path: Path) -> dict[str, 
     }
 
 
-def run_benchmark(output: Path, baseline: Path | None) -> tuple[dict[str, Any], int]:
+def process_memory(pid: int) -> dict[str, int] | None:
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    class Counters(ctypes.Structure):
+        _fields_ = [
+            ("cb", ctypes.c_ulong),
+            ("PageFaultCount", ctypes.c_ulong),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+            ("PrivateUsage", ctypes.c_size_t),
+        ]
+
+    handle = ctypes.windll.kernel32.OpenProcess(0x0410, False, pid)
+    if not handle:
+        return None
+    try:
+        counters = Counters()
+        counters.cb = ctypes.sizeof(counters)
+        if not ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+            return None
+        return {
+            "working_set_bytes": int(counters.WorkingSetSize),
+            "peak_working_set_bytes": int(counters.PeakWorkingSetSize),
+            "private_bytes": int(counters.PrivateUsage),
+        }
+    finally:
+        ctypes.windll.kernel32.CloseHandle(handle)
+
+
+def native_memory_snapshot(home: Path, proc: subprocess.Popen[str]) -> dict[str, Any]:
+    pids = [proc.pid]
+    locator_path = home / "run" / "endpoint.json"
+    try:
+        locator = json.loads(locator_path.read_text(encoding="utf-8"))
+        pids.append(int(locator["pid"]))
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    samples = [memory for pid in dict.fromkeys(pids) if (memory := process_memory(pid)) is not None]
+    return {
+        "processes": samples,
+        "peak_working_set_bytes": max((item["peak_working_set_bytes"] for item in samples), default=0),
+        "private_bytes": max((item["private_bytes"] for item in samples), default=0),
+    }
+
+
+def dense_storage_stats(root: Path) -> dict[str, int]:
+    project = root / "projects" / "locomo"
+    files = [path for path in project.glob("rust_dense_*") if path.is_file()]
+    vector_bytes = sum(path.stat().st_size for path in files if path.name.startswith("rust_dense_vectors"))
+    ids_bytes = sum(path.stat().st_size for path in files if path.name.startswith("rust_dense_ids"))
+    return {
+        "artifact_files": len(files),
+        "artifact_bytes": sum(path.stat().st_size for path in files),
+        "vector_payload_bytes": vector_bytes,
+        "id_payload_bytes": ids_bytes,
+        "manifest_count": len(list(project.glob("rust_dense_index.g*.m*.a*.json"))),
+    }
+
+
+def run_benchmark(
+    output: Path,
+    baseline: Path | None,
+    *,
+    dense: bool = False,
+    backend: str = "fixed",
+    python_reference: bool = False,
+) -> tuple[dict[str, Any], int]:
     corpus = load_arrow("corpus", "single_hop")
     docs = [f"{row['title']}\n{row['text']}" for row in corpus]
     doc_ids = list(corpus["id"])
@@ -197,7 +339,7 @@ def run_benchmark(output: Path, baseline: Path | None) -> tuple[dict[str, Any], 
     env.update({
         "MMEM_DATA_DIR": str(root),
         "MMEM_HOME": str(home),
-        "MMEM_RUNTIME_WORKER_BACKEND": "fixed",
+        "MMEM_RUNTIME_WORKER_BACKEND": backend,
         "MMEM_PYTHON": sys.executable,
         "MMEM_HOST_IDLE_TTL_SECS": "600",
         "MMEM_MODEL_IDLE_TTL_SECS": "600",
@@ -247,10 +389,11 @@ def run_benchmark(output: Path, baseline: Path | None) -> tuple[dict[str, Any], 
         request_id = 1
         first_start = time.perf_counter()
         read_payload(call(request_id, "memory_recall", {
-            "query": queries[0][2], "project": "locomo", "dense": False, "limit": 10,
+            "query": queries[0][2], "project": "locomo", "dense": dense, "limit": 10,
         }))
         first_ms = (time.perf_counter() - first_start) * 1000
         request_id += 1
+        memory_samples = [native_memory_snapshot(home, proc)]
 
         timings: list[float] = []
         metrics = {
@@ -261,10 +404,11 @@ def run_benchmark(output: Path, baseline: Path | None) -> tuple[dict[str, Any], 
         for subset, query_id, text in queries:
             start = time.perf_counter()
             hits = read_payload(call(request_id, "memory_recall", {
-                "query": text, "project": "locomo", "dense": False, "limit": 10,
+                "query": text, "project": "locomo", "dense": dense, "limit": 10,
             }))
             elapsed_ms = (time.perf_counter() - start) * 1000
             timings.append(elapsed_ms)
+            memory_samples.append(native_memory_snapshot(home, proc))
             ranking = [hit["observation_id"] for hit in hits]
             relevant = {observation_ids[doc_id] for doc_id in qrels[query_id] if doc_id in observation_ids}
             reciprocal_rank = next((1.0 / (rank + 1) for rank, doc in enumerate(ranking) if doc in relevant), 0.0)
@@ -301,11 +445,22 @@ def run_benchmark(output: Path, baseline: Path | None) -> tuple[dict[str, Any], 
                 for subset, stats in metrics.items()
             },
             "per_query": per_query,
+            "storage": dense_storage_stats(root),
+            "memory": {
+                "samples": len(memory_samples),
+                "peak_working_set_bytes": max(
+                    (sample["peak_working_set_bytes"] for sample in memory_samples), default=0
+                ),
+                "private_bytes": max((sample["private_bytes"] for sample in memory_samples), default=0),
+                "mapped_payload_bytes": dense_storage_stats(root)["vector_payload_bytes"],
+            },
         }
+        if python_reference:
+            result["python_bm25_dense"] = run_python_bm25_dense(docs, doc_ids, queries, qrels)
         gate = compare_baseline(result, baseline) if baseline is not None else None
         manifest = {
             "schema_version": 1,
-            "benchmark": "locomo-phase3-native-resident-bm25",
+            "benchmark": "locomo-phase4-native-bm25-dense" if dense else "locomo-phase3-native-resident-bm25",
             "source": git_info(),
             "binary": {"path": str(binary.relative_to(ROOT)), "sha256": binary_sha256},
             "toolchain": {
@@ -321,7 +476,13 @@ def run_benchmark(output: Path, baseline: Path | None) -> tuple[dict[str, Any], 
                 "processor": platform.processor(),
                 "cpu_count": os.cpu_count(),
             },
-            "command": [sys.executable, str(Path(__file__).relative_to(ROOT)), "--output", str(output)],
+            "command": [
+                sys.executable,
+                str(Path(__file__).relative_to(ROOT)),
+                "--output",
+                str(output),
+                *( ["--dense", "--backend", backend, "--python-reference"] if dense else [] ),
+            ],
             "environment": {key: env.get(key, "") for key in MCP_ENV_KEYS},
             "dataset": {
                 "source": "MTEB LoCoMo test split",
@@ -335,7 +496,9 @@ def run_benchmark(output: Path, baseline: Path | None) -> tuple[dict[str, Any], 
                 "seed": "direct TraceStore append into an isolated SQLite/JSONL root; excluded from recall timings",
                 "first_recall": "request write through native MCP stdio until response; native process is spawned before timer",
                 "warm_queries": "same native MCP process, one request per query, after first recall; p50/p95/mean use response wall time",
-                "dense": False,
+                "dense": dense,
+                "worker_backend": backend,
+                "python_reference": python_reference,
                 "limit": 10,
             },
         }
@@ -357,8 +520,17 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--dense", action="store_true")
+    parser.add_argument("--backend", default="fixed")
+    parser.add_argument("--python-reference", action="store_true")
     args = parser.parse_args()
-    document, status = run_benchmark(args.output, args.baseline)
+    document, status = run_benchmark(
+        args.output,
+        args.baseline,
+        dense=args.dense,
+        backend=args.backend,
+        python_reference=args.python_reference,
+    )
     print(json.dumps({
         "output": str(args.output.resolve()),
         "query_count": document["result"]["query_count"],
