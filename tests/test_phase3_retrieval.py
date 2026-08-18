@@ -1,15 +1,37 @@
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
 
 from mmem.index import ProjectIndexer
 from mmem.ingest import observe
+from mmem.retrieval import Bm25Retriever
 from mmem.retrieval.dual_view import DualViewRetriever
 from mmem.retrieval.query_profile import build_query_profile
 from mmem.retrieval.routing import route_query
 from mmem.retrieval.scoring import fuse_scores, normalize_scores, personalized_pagerank
 from mmem.store import TraceStore
 from mmem.substrate import GraphStore
+
+
+def test_bm25_reuses_index_when_trace_and_status_are_unchanged(tmp_path) -> None:
+    from rank_bm25 import BM25Okapi
+
+    store = TraceStore(root=tmp_path)
+    observe(
+        store,
+        content="Rust resident snapshot",
+        session_id="s1",
+        project="demo",
+    )
+    retriever = Bm25Retriever(store)
+
+    with patch("mmem.retrieval.bm25.BM25Okapi", wraps=BM25Okapi) as build:
+        retriever.recall("resident snapshot", project="demo")
+        retriever.recall("Rust snapshot", project="demo")
+
+    assert build.call_count == 1
 
 
 def test_query_profile_extracts_keywords_and_temporal_cues() -> None:

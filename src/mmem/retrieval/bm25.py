@@ -64,7 +64,7 @@ class Bm25Retriever:
                 return []
             corpus = [_tokenize(unit.content) for unit in units]
             cached = (units, BM25Okapi(corpus))
-            self._index_cache[(project, sig)] = cached
+            self._index_cache[cache_key] = cached
         units, bm25 = cached
         if not units:
             return []
