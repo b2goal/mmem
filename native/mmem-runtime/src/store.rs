@@ -145,14 +145,38 @@ impl DenseIndex {
         )?;
         let byte_len = mapped.dimension.checked_mul(std::mem::size_of::<f32>())?;
         let end = start.checked_add(byte_len)?;
-        let bytes = mapped.mmap.get(start..end)?;
-        let mut dot = 0.0_f64;
-        for (index, value) in query.iter().enumerate() {
-            let offset = index * std::mem::size_of::<f32>();
-            let vector_value = f32::from_le_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?);
-            dot += f64::from(*value) * f64::from(vector_value);
+        let _bytes = mapped.mmap.get(start..end)?;
+        #[cfg(target_endian = "little")]
+        {
+            // The binary contract is little-endian f32 and mmap offsets are
+            // four-byte aligned. Decode the row once as a typed slice so the
+            // hot score loop does not rebuild/check a byte slice per value.
+            let vector = unsafe {
+                std::slice::from_raw_parts(
+                    mapped.mmap.as_ptr().add(start).cast::<f32>(),
+                    mapped.dimension,
+                )
+            };
+            Some(
+                query
+                    .iter()
+                    .zip(vector)
+                    .map(|(left, right)| f64::from(*left) * f64::from(*right))
+                    .sum(),
+            )
         }
-        Some(dot)
+        #[cfg(not(target_endian = "little"))]
+        {
+            let bytes = _bytes;
+            let mut dot = 0.0_f64;
+            for (index, value) in query.iter().enumerate() {
+                let offset = index * std::mem::size_of::<f32>();
+                let vector_value =
+                    f32::from_le_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?);
+                dot += f64::from(*value) * f64::from(vector_value);
+            }
+            Some(dot)
+        }
     }
 
     fn materialize_vectors(&mut self) -> Result<(), String> {
