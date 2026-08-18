@@ -1,0 +1,100 @@
+"""Parity/contract smoke tests for the optional native runtime binary."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from mmem.services import TOOL_NAMES
+
+
+ROOT = Path(__file__).resolve().parents[1]
+NATIVE_BINARY = ROOT / "native" / "target" / "debug" / "mmem.exe"
+
+
+def _run_native(args: list[str], *, data_dir: Path, input_text: str, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
+    if not NATIVE_BINARY.exists():
+        pytest.skip("native runtime binary is not built")
+    env = os.environ.copy()
+    env.update(
+        {
+            "MMEM_DATA_DIR": str(data_dir),
+            "MMEM_PYTHON": sys.executable,
+            "MMEM_RUNTIME_WORKER_BACKEND": "fixed",
+            "MMEM_HOST_IDLE_TTL_SECS": "1",
+            "MMEM_MODEL_IDLE_TTL_SECS": "1",
+        }
+    )
+    return subprocess.run(
+        [str(NATIVE_BINARY), *args],
+        cwd=ROOT,
+        input=input_text,
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def test_native_mcp_contract_and_write_retrieval(tmp_path: Path) -> None:
+    home = tmp_path / "runtime"
+    requests = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_observe",
+                "arguments": {"content": "native Rust parity trace", "project": "mmem", "session_id": "native-test"},
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_recall",
+                "arguments": {"query": "Rust parity", "project": "mmem", "dense": False},
+            },
+        },
+    ]
+    request_text = "\n".join(json.dumps(request) for request in requests) + "\n"
+    result = _run_native(["--home", str(home), "mcp"], data_dir=tmp_path / "data", input_text=request_text)
+    assert result.returncode == 0, result.stderr
+    responses = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    tools = responses[1]["result"]["tools"]
+    assert [tool["name"] for tool in tools] == TOOL_NAMES
+    assert all(tool["inputSchema"]["type"] == "object" for tool in tools)
+    assert responses[2]["result"]["isError"] is False
+    assert "native Rust parity trace" in responses[3]["result"]["content"][0]["text"]
+
+def test_native_hook_is_fail_open_and_persists_observation(tmp_path: Path) -> None:
+    home = tmp_path / "runtime"
+    payload = {
+        "event": "postToolUse",
+        "session_id": "native-hook-test",
+        "tool_name": "Shell",
+        "tool_input": {"command": "cargo test"},
+        "tool_output": "passed",
+        "cwd": str(ROOT),
+    }
+    result = _run_native(
+        ["--home", str(home), "hook"],
+        data_dir=tmp_path / "data",
+        input_text=json.dumps(payload),
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {}
+    traces = list((tmp_path / "data" / "projects").rglob("*.jsonl"))
+    assert len(traces) == 1
+    record = json.loads(traces[0].read_text(encoding="utf-8").splitlines()[0])
+    assert record["hook_type"] == "post_tool_use"
+    assert record["metadata"]["tool_name"] == "Shell"
