@@ -43,6 +43,7 @@ MCP_ENV_KEYS = [
     "MMEM_DATA_DIR",
     "MMEM_HOME",
     "MMEM_RUNTIME_WORKER_BACKEND",
+    "MMEM_NATIVE_DENSE_STORAGE",
     "MMEM_HOST_IDLE_TTL_SECS",
     "MMEM_MODEL_IDLE_TTL_SECS",
 ]
@@ -226,6 +227,98 @@ def compare_baseline(current: dict[str, Any], baseline_path: Path) -> dict[str, 
     }
 
 
+def compare_dense_format_baseline(current: dict[str, Any], baseline_path: Path) -> dict[str, Any]:
+    """Gate mmap against a matched same-harness heap run.
+
+    This deliberately separates the storage-format gate from the Python
+    cutover comparison.  The heap run has the same corpus, query order,
+    binary, worker backend, and process lifecycle, so the result is an
+    attributable pre-mmap comparator rather than a historical measurement.
+    """
+    if not baseline_path.is_file():
+        raise FileNotFoundError(f"dense format baseline is required: {baseline_path}")
+    baseline_doc = json.loads(baseline_path.read_text(encoding="utf-8"))
+    baseline = baseline_doc.get("result", baseline_doc)
+    failures: list[str] = []
+    if current["query_count"] != baseline["query_count"]:
+        failures.append("query_count does not match the matched heap run")
+    for subset, expected in baseline["quality"].items():
+        actual = current["quality"].get(subset)
+        if actual is None:
+            failures.append(f"missing quality subset {subset}")
+            continue
+        for metric in ("ndcg", "recall10", "mrr", "hit10"):
+            if abs(actual[metric] - expected[metric]) > 0.005:
+                failures.append(f"{subset}.{metric} changed by more than 0.005")
+
+    current_latency = current["latency_ms"]
+    baseline_latency = baseline["latency_ms"]
+    for metric, factor in (("p50", 1.25), ("p95", 1.25), ("mean", 1.25)):
+        if current_latency[metric] > baseline_latency[metric] * factor:
+            failures.append(f"{metric} latency exceeds {factor:.2f}x matched heap baseline")
+    for field, factor in (("first_recall_after_spawn_ms", 1.25), ("fresh_process_reload_ms", 1.25)):
+        current_value = current.get(field)
+        baseline_value = baseline.get(field)
+        if current_value is not None and baseline_value is not None and current_value > baseline_value * factor:
+            failures.append(f"{field} exceeds {factor:.2f}x matched heap baseline")
+
+    current_memory = current["memory"]
+    baseline_memory = baseline["memory"]
+    if current_memory["peak_working_set_bytes"] > baseline_memory["peak_working_set_bytes"] * 1.10:
+        failures.append("summed process-tree working set exceeds 1.10x matched heap baseline")
+    if current_memory["peak_private_bytes"] > baseline_memory["peak_private_bytes"] * 1.10:
+        failures.append("summed process-tree private bytes exceeds 1.10x matched heap baseline")
+
+    current_storage = current["storage"]
+    baseline_storage = baseline["storage"]
+    if current_storage["vector_payload_bytes"] != baseline_storage["vector_payload_bytes"]:
+        failures.append("mmap and heap vector artifact sizes differ")
+    if current_storage["id_payload_bytes"] != baseline_storage["id_payload_bytes"]:
+        failures.append("mmap and heap ID artifact sizes differ")
+
+    improvements = {
+        "fresh_process_reload": (
+            current.get("fresh_process_reload_ms") is not None
+            and baseline.get("fresh_process_reload_ms") is not None
+            and current["fresh_process_reload_ms"] < baseline["fresh_process_reload_ms"]
+        ),
+        "summed_working_set": current_memory["peak_working_set_bytes"] < baseline_memory["peak_working_set_bytes"],
+        "summed_private_bytes": current_memory["peak_private_bytes"] < baseline_memory["peak_private_bytes"],
+    }
+    if not any(improvements.values()):
+        failures.append("mmap shows no cold-load or summed-RSS improvement over matched heap baseline")
+    return {
+        "kind": "mmap-format",
+        "passed": not failures,
+        "quality_tolerance": 0.005,
+        "latency_limits": {"p50": 1.25, "p95": 1.25, "mean": 1.25, "first_recall": 1.25, "reload": 1.25},
+        "memory_limit": 1.10,
+        "improvements": improvements,
+        "baseline": str(baseline_path),
+        "failures": failures,
+    }
+
+
+def compare_dense_cutover(current: dict[str, Any], reference: dict[str, Any]) -> dict[str, Any]:
+    failures: list[str] = []
+    for subset, expected in reference["quality"].items():
+        actual = current["quality"].get(subset)
+        if actual is None:
+            failures.append(f"missing native quality subset {subset}")
+            continue
+        for metric in ("ndcg", "recall10", "mrr", "hit10"):
+            if abs(actual[metric] - expected[metric]) > 0.005:
+                failures.append(f"{subset}.{metric} differs by more than 0.005")
+    return {
+        "kind": "python-cutover",
+        "passed": not failures,
+        "quality_tolerance": 0.005,
+        "native_latency_ms": current["latency_ms"],
+        "python_latency_ms": reference["latency_ms"],
+        "failures": failures,
+    }
+
+
 def process_memory(pid: int) -> dict[str, int] | None:
     if os.name != "nt":
         return None
@@ -319,8 +412,11 @@ def native_memory_snapshot(home: Path, proc: subprocess.Popen[str]) -> dict[str,
     samples = [memory for pid in dict.fromkeys(pids) if (memory := process_memory(pid)) is not None]
     return {
         "processes": samples,
-        "peak_working_set_bytes": max((item["peak_working_set_bytes"] for item in samples), default=0),
-        "private_bytes": max((item["private_bytes"] for item in samples), default=0),
+        "working_set_bytes": sum(item["working_set_bytes"] for item in samples),
+        "private_bytes": sum(item["private_bytes"] for item in samples),
+        "process_peak_working_set_bytes": sum(
+            item["peak_working_set_bytes"] for item in samples
+        ),
     }
 
 
@@ -345,6 +441,7 @@ def run_benchmark(
     dense: bool = False,
     backend: str = "fixed",
     python_reference: bool = False,
+    storage: str = "mmap",
 ) -> tuple[dict[str, Any], int]:
     corpus = load_arrow("corpus", "single_hop")
     docs = [f"{row['title']}\n{row['text']}" for row in corpus]
@@ -385,6 +482,7 @@ def run_benchmark(
         "MMEM_DATA_DIR": str(root),
         "MMEM_HOME": str(home),
         "MMEM_RUNTIME_WORKER_BACKEND": backend,
+        "MMEM_NATIVE_DENSE_STORAGE": storage,
         "MMEM_PYTHON": sys.executable,
         "MMEM_HOST_IDLE_TTL_SECS": "600",
         "MMEM_MODEL_IDLE_TTL_SECS": "600",
@@ -500,6 +598,7 @@ def run_benchmark(
             request_id += 1
 
         timings.sort()
+        storage_stats = dense_storage_stats(root)
         result: dict[str, Any] = {
             "query_count": len(queries),
             "subset_counts": subset_counts,
@@ -517,29 +616,40 @@ def run_benchmark(
                 for subset, stats in metrics.items()
             },
             "per_query": per_query,
-            "storage": dense_storage_stats(root),
+            "storage": storage_stats,
             "memory": {
                 "samples": len(memory_samples),
                 "peak_working_set_bytes": max(
-                    (sample["peak_working_set_bytes"] for sample in memory_samples), default=0
+                    (sample["working_set_bytes"] for sample in memory_samples), default=0
                 ),
                 "private_bytes": max((sample["private_bytes"] for sample in memory_samples), default=0),
-                "mapped_payload_bytes": dense_storage_stats(root)["vector_payload_bytes"],
+                "mapped_file_bytes": storage_stats["vector_payload_bytes"],
+                "mapped_file_residency_bytes": None,
+                "accounting": "peak of summed current working/private bytes across the native process tree",
             },
         }
-        if dense:
-            result["historical_pre_mmap_rust"] = {
-                "source": "docs/LOCOMO-RUNTIME-COMPARISON.md historical full comparison, 2026-08-18",
-                "nDCG10": 0.4871,
-                "recall10": 0.6268,
-                "mrr10": 0.4622,
-                "hit10": 0.6827,
-                "warm_p50_ms": 631.8,
-                "warm_p95_ms": 686.4,
-            }
         if python_reference:
             result["python_bm25_dense"] = run_python_bm25_dense(docs, doc_ids, queries, qrels)
-        gate = compare_baseline(result, baseline) if baseline is not None else None
+            result["cutover_gate"] = compare_dense_cutover(result, result["python_bm25_dense"])
+        gate = None
+        if baseline is not None:
+            gate = (
+                compare_dense_format_baseline(result, baseline)
+                if dense
+                else compare_baseline(result, baseline)
+            )
+        command = [
+            sys.executable,
+            str(Path(__file__).relative_to(ROOT)),
+            "--output",
+            str(output),
+        ]
+        if baseline is not None:
+            command.extend(["--baseline", str(baseline)])
+        if dense:
+            command.extend(["--dense", "--backend", backend, "--storage", storage])
+            if python_reference:
+                command.append("--python-reference")
         manifest = {
             "schema_version": 1,
             "benchmark": "locomo-phase4-native-bm25-dense" if dense else "locomo-phase3-native-resident-bm25",
@@ -558,13 +668,7 @@ def run_benchmark(
                 "processor": platform.processor(),
                 "cpu_count": os.cpu_count(),
             },
-            "command": [
-                sys.executable,
-                str(Path(__file__).relative_to(ROOT)),
-                "--output",
-                str(output),
-                *( ["--dense", "--backend", backend, "--python-reference"] if dense else [] ),
-            ],
+            "command": command,
             "environment": {key: env.get(key, "") for key in MCP_ENV_KEYS},
             "dataset": {
                 "source": "MTEB LoCoMo test split",
@@ -582,6 +686,8 @@ def run_benchmark(
                 "dense": dense,
                 "worker_backend": backend,
                 "python_reference": python_reference,
+                "storage": storage,
+                "memory": "sum current working/private bytes across all process-tree members per sample; mapped_file_bytes is on-disk artifact bytes, not resident pages",
                 "limit": 10,
             },
         }
@@ -606,6 +712,7 @@ def main() -> int:
     parser.add_argument("--dense", action="store_true")
     parser.add_argument("--backend", default="fixed")
     parser.add_argument("--python-reference", action="store_true")
+    parser.add_argument("--storage", choices=("mmap", "heap"), default="mmap")
     args = parser.parse_args()
     document, status = run_benchmark(
         args.output,
@@ -613,6 +720,7 @@ def main() -> int:
         dense=args.dense,
         backend=args.backend,
         python_reference=args.python_reference,
+        storage=args.storage,
     )
     print(json.dumps({
         "output": str(args.output.resolve()),

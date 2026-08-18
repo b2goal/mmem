@@ -302,3 +302,25 @@ def test_python_rejects_corrupt_shared_dense_checksum(tmp_path: Path) -> None:
     vector_path.write_bytes(corrupted)
     with pytest.raises(ValueError, match="checksum"):
         store.read_native_artifact("mmem", manifest)
+
+
+def test_python_pruning_does_not_follow_manifest_path_outside_project(tmp_path: Path) -> None:
+    store = DenseStore(root=tmp_path / "data")
+    kwargs = {
+        "project": "mmem",
+        "model_identity": "python-fixture/v1",
+        "dimension": 2,
+        "unit_ids": ["python-a"],
+        "vectors": [[1.0, 0.0]],
+    }
+    first = store.write_native_artifact(content_generation=[["mmem", 1]], **kwargs)
+    store.write_native_artifact(content_generation=[["mmem", 2]], **kwargs)
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"must survive")
+    first_data = json.loads(first.read_text(encoding="utf-8"))
+    first_data["vectors_file"] = str(outside)
+    first.write_text(json.dumps(first_data), encoding="utf-8")
+
+    store.write_native_artifact(content_generation=[["mmem", 3]], **kwargs)
+
+    assert outside.read_bytes() == b"must survive"

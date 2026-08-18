@@ -20,22 +20,52 @@ class _NativeDenseWriterLock:
     def __init__(self, path: Path) -> None:
         self.path = path
         self.file = None
+        self._overlapped = None
+        self._kernel32 = None
 
     def __enter__(self) -> "_NativeDenseWriterLock":
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.file = self.path.open("a+b")
-        if self.file.seek(0, os.SEEK_END) == 0:
-            self.file.write(b"\0")
-            self.file.flush()
         timeout = float(os.environ.get("MMEM_DENSE_LOCK_TIMEOUT_SECS", "180"))
         deadline = time.monotonic() + max(timeout, 1.0)
         while True:
             self.file.seek(0)
             try:
                 if os.name == "nt":
+                    import ctypes
                     import msvcrt
+                    from ctypes import wintypes
 
-                    msvcrt.locking(self.file.fileno(), msvcrt.LK_NBLCK, 1)
+                    class Overlapped(ctypes.Structure):
+                        _fields_ = [
+                            ("Internal", ctypes.c_void_p),
+                            ("InternalHigh", ctypes.c_void_p),
+                            ("Offset", ctypes.c_ulong),
+                            ("OffsetHigh", ctypes.c_ulong),
+                            ("hEvent", ctypes.c_void_p),
+                        ]
+
+                    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                    kernel32.LockFileEx.argtypes = [
+                        wintypes.HANDLE,
+                        wintypes.DWORD,
+                        wintypes.DWORD,
+                        wintypes.DWORD,
+                        wintypes.DWORD,
+                        ctypes.POINTER(Overlapped),
+                    ]
+                    kernel32.LockFileEx.restype = wintypes.BOOL
+                    self._overlapped = Overlapped()
+                    self._kernel32 = kernel32
+                    if not kernel32.LockFileEx(
+                        msvcrt.get_osfhandle(self.file.fileno()),
+                        0x00000002 | 0x00000001,
+                        0,
+                        0xFFFFFFFF,
+                        0xFFFFFFFF,
+                        ctypes.byref(self._overlapped),
+                    ):
+                        raise ctypes.WinError()
                 else:
                     import fcntl
 
@@ -54,9 +84,30 @@ class _NativeDenseWriterLock:
         try:
             self.file.seek(0)
             if os.name == "nt":
+                import ctypes
                 import msvcrt
 
-                msvcrt.locking(self.file.fileno(), msvcrt.LK_UNLCK, 1)
+                kernel32 = self._kernel32
+                if kernel32 is None or self._overlapped is None:
+                    raise RuntimeError("dense writer lock was not acquired")
+                from ctypes import wintypes
+
+                kernel32.UnlockFileEx.argtypes = [
+                    wintypes.HANDLE,
+                    wintypes.DWORD,
+                    wintypes.DWORD,
+                    wintypes.DWORD,
+                    ctypes.POINTER(type(self._overlapped)),
+                ]
+                kernel32.UnlockFileEx.restype = wintypes.BOOL
+                if not kernel32.UnlockFileEx(
+                    msvcrt.get_osfhandle(self.file.fileno()),
+                    0,
+                    0xFFFFFFFF,
+                    0xFFFFFFFF,
+                    ctypes.byref(self._overlapped),
+                ):
+                    raise ctypes.WinError()
             else:
                 import fcntl
 
@@ -64,6 +115,8 @@ class _NativeDenseWriterLock:
         finally:
             self.file.close()
             self.file = None
+            self._overlapped = None
+            self._kernel32 = None
 
 
 def _sync_directory(path: Path) -> None:
@@ -328,6 +381,20 @@ class DenseStore:
     def _shared_name_is_safe(name: str) -> bool:
         return bool(name) and Path(name).name == name and "/" not in name and "\\" not in name
 
+    @staticmethod
+    def _shared_artifact_path(directory: Path, name: str) -> Path | None:
+        """Resolve a manifest filename only when it stays inside directory."""
+        if not DenseStore._shared_name_is_safe(name):
+            return None
+        try:
+            root = directory.resolve()
+            candidate = (root / name).resolve()
+        except OSError:
+            return None
+        if candidate.parent != root:
+            return None
+        return candidate
+
     def _shared_manifest_paths(self, project: str) -> list[Path]:
         return sorted(
             self._project_dir(project).glob("rust_dense_index.g*.m*.a*.json"),
@@ -361,8 +428,10 @@ class DenseStore:
         ids_name = manifest["ids_file"]
         if not self._shared_name_is_safe(vector_name) or not self._shared_name_is_safe(ids_name):
             raise ValueError("unsafe Rust dense artifact filename")
-        vector_path = manifest_path.parent / vector_name
-        ids_path = manifest_path.parent / ids_name
+        vector_path = self._shared_artifact_path(manifest_path.parent, vector_name)
+        ids_path = self._shared_artifact_path(manifest_path.parent, ids_name)
+        if vector_path is None or ids_path is None:
+            raise ValueError("Rust dense artifact path escapes project directory")
         ids_bytes = ids_path.read_bytes()
         if vector_path.stat().st_size != int(manifest["vectors_bytes"]) or len(ids_bytes) != int(manifest["ids_bytes"]):
             raise ValueError("Rust dense artifact size mismatch")
@@ -507,13 +576,27 @@ class DenseStore:
                 data = {}
             for name in (data.get("vectors_file", ""), data.get("ids_file", "")):
                 if name:
-                    (directory / name).unlink(missing_ok=True)
-            path.unlink(missing_ok=True)
+                    artifact = DenseStore._shared_artifact_path(directory, name)
+                    if artifact is not None:
+                        try:
+                            artifact.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
         for path in directory.iterdir():
             if marker in path.name and path.suffix == ".bin" and path.name not in retained_files:
-                path.unlink(missing_ok=True)
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             if path.suffix == ".part":
-                path.unlink(missing_ok=True)
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def score(self, query: str, project: str) -> dict[str, float]:
         if not self.has_index(project):

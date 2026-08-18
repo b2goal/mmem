@@ -1201,7 +1201,11 @@ impl NativeStore {
                     .map_err(|err| format!("read published dense manifest: {err}"))?,
             )
             .map_err(|err| format!("decode published dense manifest: {err}"))?;
-            self.load_mapped_dense_index(&self.project_dir(project), &manifest)?
+            if prefer_mapped_dense() {
+                self.load_mapped_dense_index(&self.project_dir(project), &manifest)?
+            } else {
+                index
+            }
         } else {
             index
         };
@@ -1292,7 +1296,10 @@ impl NativeStore {
                 && manifest.normalization == DENSE_NORMALIZATION
                 && expected_dimension.is_none_or(|dimension| manifest.dimension == dimension)
             {
-                if let Ok(index) = self.load_mapped_dense_index(&dir, &manifest) {
+                if let Ok(mut index) = self.load_mapped_dense_index(&dir, &manifest) {
+                    if !prefer_mapped_dense() && index.materialize_vectors().is_err() {
+                        continue;
+                    }
                     return Ok(Some(index));
                 }
             }
@@ -1315,7 +1322,10 @@ impl NativeStore {
         for path in paths {
             let bytes = fs::read(&path).map_err(|err| format!("read dense index: {err}"))?;
             if let Ok(manifest) = serde_json::from_slice::<DenseManifest>(&bytes) {
-                if let Ok(index) = self.load_mapped_dense_index(&dir, &manifest) {
+                if let Ok(mut index) = self.load_mapped_dense_index(&dir, &manifest) {
+                    if !prefer_mapped_dense() {
+                        index.materialize_vectors()?;
+                    }
                     return Ok(index);
                 }
             }
@@ -1413,8 +1423,12 @@ impl NativeStore {
         {
             if let Ok(bytes) = fs::read(&path) {
                 if let Ok(manifest) = serde_json::from_slice::<DenseManifest>(&bytes) {
-                    let _ = fs::remove_file(dir.join(manifest.vectors_file));
-                    let _ = fs::remove_file(dir.join(manifest.ids_file));
+                    if let Some(path) = safe_existing_artifact_path(&dir, &manifest.vectors_file) {
+                        let _ = fs::remove_file(path);
+                    }
+                    if let Some(path) = safe_existing_artifact_path(&dir, &manifest.ids_file) {
+                        let _ = fs::remove_file(path);
+                    }
                 }
             }
             let _ = fs::remove_file(path);
@@ -1457,8 +1471,10 @@ impl NativeStore {
         {
             return Err("dense manifest contract mismatch".to_owned());
         }
-        let vectors_path = dir.join(&manifest.vectors_file);
-        let ids_path = dir.join(&manifest.ids_file);
+        let vectors_path = safe_existing_artifact_path(dir, &manifest.vectors_file)
+            .ok_or_else(|| "dense vector artifact path escapes project directory".to_owned())?;
+        let ids_path = safe_existing_artifact_path(dir, &manifest.ids_file)
+            .ok_or_else(|| "dense ID artifact path escapes project directory".to_owned())?;
         let vectors_metadata =
             fs::metadata(&vectors_path).map_err(|err| format!("stat dense vectors: {err}"))?;
         let ids_metadata =
@@ -1906,6 +1922,22 @@ fn safe_artifact_name(name: &str) -> bool {
         && !name.contains('/')
         && !name.contains('\\')
         && Path::new(name).file_name().and_then(|value| value.to_str()) == Some(name)
+}
+
+fn safe_existing_artifact_path(dir: &Path, name: &str) -> Option<PathBuf> {
+    if !safe_artifact_name(name) {
+        return None;
+    }
+    let root = fs::canonicalize(dir).ok()?;
+    let candidate = root.join(name);
+    let resolved = fs::canonicalize(&candidate).ok()?;
+    (resolved.parent() == Some(root.as_path())).then_some(candidate)
+}
+
+fn prefer_mapped_dense() -> bool {
+    std::env::var("MMEM_NATIVE_DENSE_STORAGE")
+        .map(|value| value.trim().to_ascii_lowercase() != "heap")
+        .unwrap_or(true)
 }
 
 fn publish_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
