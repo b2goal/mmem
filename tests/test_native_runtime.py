@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from mmem.services import TOOL_NAMES
+from mmem.index.dense_store import DenseStore
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -248,3 +249,56 @@ def test_native_dense_recall_builds_versioned_index(tmp_path: Path) -> None:
     assert ids_path.read_bytes()[:8] == b"MMEMIDS1"
     assert vector_path.stat().st_size == metadata["vectors_bytes"]
     assert ids_path.stat().st_size == metadata["ids_bytes"]
+    python_manifest, ids, matrix = DenseStore(root=data_dir).read_native_artifact("mmem", index)
+    assert python_manifest["vectors_file"] == metadata["vectors_file"]
+    assert len(ids) == 1
+    assert matrix.shape == (1, metadata["dimension"])
+    assert float(matrix[0] @ matrix[0]) == pytest.approx(1.0, abs=1e-5)
+
+
+def test_native_reads_python_written_shared_dense_artifact(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    DenseStore(root=data_dir).write_native_artifact(
+        "mmem",
+        model_identity="python-fixture/v1",
+        dimension=2,
+        content_generation=[["mmem", 1]],
+        unit_ids=["python-a", "python-b"],
+        vectors=[[1.0, 0.0], [0.0, 1.0]],
+    )
+    request = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "zeromem_explain",
+            "arguments": {"project": "mmem", "query": "shared fixture"},
+        },
+    }
+    result = _run_native(
+        ["--home", str(tmp_path / "runtime"), "mcp"],
+        data_dir=data_dir,
+        input_text=json.dumps(request) + "\n",
+    )
+    assert result.returncode == 0, result.stderr
+    response = json.loads(result.stdout.strip())
+    payload = json.loads(response["result"]["content"][0]["text"])
+    assert payload["dense_indexed"] == 2
+
+
+def test_python_rejects_corrupt_shared_dense_checksum(tmp_path: Path) -> None:
+    store = DenseStore(root=tmp_path / "data")
+    manifest = store.write_native_artifact(
+        "mmem",
+        model_identity="python-fixture/v1",
+        dimension=2,
+        content_generation=[["mmem", 1]],
+        unit_ids=["python-a"],
+        vectors=[[1.0, 0.0]],
+    )
+    vector_path = manifest.parent / json.loads(manifest.read_text(encoding="utf-8"))["vectors_file"]
+    corrupted = bytearray(vector_path.read_bytes())
+    corrupted[-1] ^= 0x01
+    vector_path.write_bytes(corrupted)
+    with pytest.raises(ValueError, match="checksum"):
+        store.read_native_artifact("mmem", manifest)

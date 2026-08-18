@@ -323,6 +323,17 @@ fn atomic_replace(temp: &Path, destination: &Path) -> std::io::Result<()> {
     }
 }
 
+#[cfg(unix)]
+fn sync_parent_directory(path: &Path) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    File::open(parent)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_parent_directory(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 struct DenseWriterGuard {
     file: File,
 }
@@ -1183,9 +1194,17 @@ impl NativeStore {
             changed = true;
         }
         self.ensure_snapshot_current(project, loaded)?;
-        if changed {
-            self.write_dense_index(project, &index)?;
-        }
+        let index = if changed {
+            let manifest_path = self.write_dense_index(project, &index)?;
+            let manifest: DenseManifest = serde_json::from_slice(
+                &fs::read(&manifest_path)
+                    .map_err(|err| format!("read published dense manifest: {err}"))?,
+            )
+            .map_err(|err| format!("decode published dense manifest: {err}"))?;
+            self.load_mapped_dense_index(&self.project_dir(project), &manifest)?
+        } else {
+            index
+        };
         let index = Arc::new(index);
         self.dense_cache
             .lock()
@@ -1304,7 +1323,7 @@ impl NativeStore {
         Err("no readable dense index".to_owned())
     }
 
-    fn write_dense_index(&self, project: &str, index: &DenseIndex) -> Result<(), String> {
+    fn write_dense_index(&self, project: &str, index: &DenseIndex) -> Result<PathBuf, String> {
         let dir = self.project_dir(project);
         fs::create_dir_all(&dir).map_err(|err| format!("create dense index directory: {err}"))?;
         let contract =
@@ -1345,9 +1364,10 @@ impl NativeStore {
         };
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)
             .map_err(|err| format!("encode dense manifest: {err}"))?;
-        publish_bytes(&dir.join(manifest_name), &manifest_bytes)?;
+        let manifest_path = dir.join(&manifest_name);
+        publish_bytes(&manifest_path, &manifest_bytes)?;
         self.prune_dense_artifacts(project, &contract)?;
-        Ok(())
+        Ok(manifest_path)
     }
 
     fn prune_dense_artifacts(&self, project: &str, contract: &str) -> Result<(), String> {
@@ -1892,7 +1912,8 @@ fn publish_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
             .map_err(|err| format!("write dense artifact temp: {err}"))?;
         file.sync_all()
             .map_err(|err| format!("flush dense artifact temp: {err}"))?;
-        atomic_replace(&temp, path).map_err(|err| format!("publish dense artifact: {err}"))
+        atomic_replace(&temp, path).map_err(|err| format!("publish dense artifact: {err}"))?;
+        sync_parent_directory(path).map_err(|err| format!("sync dense artifact directory: {err}"))
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
@@ -2033,7 +2054,7 @@ fn sha256_bytes(bytes: &[u8]) -> String {
 fn sha256_file(path: &Path) -> Result<String, String> {
     let mut file = File::open(path).map_err(|err| format!("open artifact for checksum: {err}"))?;
     let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 1024 * 1024];
+    let mut buffer = vec![0_u8; 1024 * 1024];
     loop {
         let count = std::io::Read::read(&mut file, &mut buffer)
             .map_err(|err| format!("read artifact for checksum: {err}"))?;
