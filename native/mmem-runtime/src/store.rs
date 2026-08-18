@@ -794,9 +794,28 @@ impl NativeStore {
 
     pub fn rebuild_index(&self, project: &str, worker: &mut WorkerClient) -> Result<Value, String> {
         let project = project_slug(project);
+        let probe = worker.embed(vec!["__mmem_dense_dimension_probe__".to_owned()])?;
+        if !probe.ok {
+            return Err(probe
+                .error
+                .unwrap_or_else(|| "dense dimension probe failed".to_owned()));
+        }
+        let probe_vector: Vec<f32> = serde_json::from_value(
+            probe
+                .payload
+                .get("vectors")
+                .and_then(|value| value.get(0))
+                .cloned()
+                .unwrap_or(Value::Null),
+        )
+        .map_err(|err| format!("decode dense dimension probe: {err}"))?;
+        if probe_vector.is_empty() || !is_l2_normalized(&probe_vector) {
+            return Err("dense dimension probe returned an invalid vector".to_owned());
+        }
+        let expected_dimension = probe_vector.len();
         for _ in 0..3 {
             let loaded = self.load_project(Some(&project))?;
-            match self.ensure_dense_index(&project, &loaded, worker) {
+            match self.ensure_dense_index(&project, &loaded, worker, Some(expected_dimension)) {
                 Ok(index) => {
                     return Ok(json!({
                         "project": project,
@@ -827,7 +846,6 @@ impl NativeStore {
         let Some(project) = project else {
             return Ok(HashMap::new());
         };
-        let mut index = self.ensure_dense_index(project, loaded, worker)?;
         let response = worker.embed(vec![query.to_owned()])?;
         if !response.ok {
             return Err(response
@@ -843,13 +861,16 @@ impl NativeStore {
                 .unwrap_or(Value::Null),
         )
         .map_err(|err| format!("decode dense query: {err}"))?;
-        if index.dimension != query_vector.len() {
-            self.invalidate_dense_index(project)?;
-            index = self.ensure_dense_index(project, loaded, worker)?;
-        }
-        if index.dimension != query_vector.len() || !is_l2_normalized(&query_vector) {
+        if !is_l2_normalized(&query_vector) {
             return Err(format!(
-                "dense query vector contract mismatch: expected normalized dimension {}, got {}",
+                "dense query vector contract mismatch: expected normalized dimension, got {}",
+                query_vector.len()
+            ));
+        }
+        let index = self.ensure_dense_index(project, loaded, worker, Some(query_vector.len()))?;
+        if index.dimension != query_vector.len() {
+            return Err(format!(
+                "dense query vector contract mismatch: expected dimension {}, got {}",
                 index.dimension,
                 query_vector.len()
             ));
@@ -868,6 +889,7 @@ impl NativeStore {
         project: &str,
         loaded: &LoadedProject,
         worker: &mut WorkerClient,
+        expected_dimension: Option<usize>,
     ) -> Result<Arc<DenseIndex>, String> {
         let units = &loaded.units;
         let expected_identity = worker.model_identity().to_owned();
@@ -877,6 +899,7 @@ impl NativeStore {
             &loaded.content_generation,
             &expected_identity,
             &current_ids,
+            expected_dimension,
         )? {
             return Ok(cached);
         }
@@ -890,11 +913,15 @@ impl NativeStore {
             Ok(guard) => guard,
             Err(err) => {
                 self.ensure_snapshot_current(project, loaded)?;
-                if let Some(cached) =
-                    self.read_compatible_dense_index(project, loaded, &expected_identity)?
-                {
+                if let Some(cached) = self.read_compatible_dense_index(
+                    project,
+                    loaded,
+                    &expected_identity,
+                    expected_dimension,
+                )? {
                     if cached.model_identity == expected_identity
                         && cached.vectors.len() == current_ids.len()
+                        && expected_dimension.is_none_or(|dimension| cached.dimension == dimension)
                         && current_ids.iter().all(|id| cached.vectors.contains_key(id))
                     {
                         let mut cached = cached;
@@ -916,37 +943,43 @@ impl NativeStore {
             &loaded.content_generation,
             &expected_identity,
             &current_ids,
+            expected_dimension,
         )? {
             return Ok(cached);
         }
         self.ensure_snapshot_current(project, loaded)?;
 
         let mut changed = false;
-        let mut index =
-            match self.read_compatible_dense_index(project, loaded, &expected_identity)? {
-                Some(index)
-                    if index.version == DENSE_INDEX_VERSION
-                        && index.model_identity == expected_identity
-                        && index.normalization == DENSE_NORMALIZATION
-                        && (index.dimension == 0
-                            || index.vectors.values().all(|vector| {
-                                vector.len() == index.dimension && is_l2_normalized(vector)
-                            })) =>
-                {
-                    index
+        let mut index = match self.read_compatible_dense_index(
+            project,
+            loaded,
+            &expected_identity,
+            expected_dimension,
+        )? {
+            Some(index)
+                if index.version == DENSE_INDEX_VERSION
+                    && index.model_identity == expected_identity
+                    && index.normalization == DENSE_NORMALIZATION
+                    && expected_dimension.is_none_or(|dimension| index.dimension == dimension)
+                    && (index.dimension == 0
+                        || index.vectors.values().all(|vector| {
+                            vector.len() == index.dimension && is_l2_normalized(vector)
+                        })) =>
+            {
+                index
+            }
+            _ => {
+                changed = true;
+                DenseIndex {
+                    version: DENSE_INDEX_VERSION,
+                    model_identity: expected_identity,
+                    dimension: 0,
+                    normalization: DENSE_NORMALIZATION.to_owned(),
+                    content_generation: loaded.content_generation.clone(),
+                    vectors: HashMap::new(),
                 }
-                _ => {
-                    changed = true;
-                    DenseIndex {
-                        version: DENSE_INDEX_VERSION,
-                        model_identity: expected_identity,
-                        dimension: 0,
-                        normalization: DENSE_NORMALIZATION.to_owned(),
-                        content_generation: loaded.content_generation.clone(),
-                        vectors: HashMap::new(),
-                    }
-                }
-            };
+            }
+        };
         if index.content_generation != loaded.content_generation {
             index.content_generation = loaded.content_generation.clone();
             changed = true;
@@ -979,6 +1012,13 @@ impl NativeStore {
             let dimension = response
                 .dimension
                 .unwrap_or_else(|| vectors.first().map_or(0, Vec::len));
+            if expected_dimension.is_some_and(|expected| expected != dimension) {
+                return Err(format!(
+                    "dense worker dimension mismatch: expected {}, got {}",
+                    expected_dimension.unwrap_or(0),
+                    dimension
+                ));
+            }
             if dimension == 0
                 || vectors
                     .iter()
@@ -1020,6 +1060,7 @@ impl NativeStore {
         content_generation: &GenerationSnapshot,
         expected_identity: &str,
         current_ids: &HashSet<String>,
+        expected_dimension: Option<usize>,
     ) -> Result<Option<Arc<DenseIndex>>, String> {
         let cached = self
             .dense_cache
@@ -1031,6 +1072,7 @@ impl NativeStore {
                     && index.content_generation == *content_generation
                     && index.model_identity == expected_identity
                     && index.normalization == DENSE_NORMALIZATION
+                    && expected_dimension.is_none_or(|dimension| index.dimension == dimension)
                     && index.vectors.len() == current_ids.len()
                     && current_ids.iter().all(|id| index.vectors.contains_key(id))
             })
@@ -1056,6 +1098,7 @@ impl NativeStore {
         project: &str,
         loaded: &LoadedProject,
         expected_identity: &str,
+        expected_dimension: Option<usize>,
     ) -> Result<Option<DenseIndex>, String> {
         let dir = self.project_dir(project);
         if !dir.exists() {
@@ -1090,6 +1133,7 @@ impl NativeStore {
             if index.version == DENSE_INDEX_VERSION
                 && index.model_identity == expected_identity
                 && index.normalization == DENSE_NORMALIZATION
+                && expected_dimension.is_none_or(|dimension| index.dimension == dimension)
                 && (index.dimension == 0
                     || index
                         .vectors
@@ -1125,16 +1169,6 @@ impl NativeStore {
         Err("no readable dense index".to_owned())
     }
 
-    fn invalidate_dense_index(&self, project: &str) -> Result<(), String> {
-        if let Ok(mut cache) = self.dense_cache.lock() {
-            cache.remove(project);
-        }
-        if let Ok(mut order) = self.dense_cache_order.lock() {
-            order.retain(|current| current != project);
-        }
-        Ok(())
-    }
-
     fn write_dense_index(&self, project: &str, index: &DenseIndex) -> Result<(), String> {
         let dir = self.project_dir(project);
         fs::create_dir_all(&dir).map_err(|err| format!("create dense index directory: {err}"))?;
@@ -1148,8 +1182,45 @@ impl NativeStore {
         let temp = dir.join(format!("rust_dense_index.{}.part", Uuid::new_v4().simple()));
         let bytes =
             serde_json::to_vec(index).map_err(|err| format!("encode dense index: {err}"))?;
-        fs::write(&temp, bytes).map_err(|err| format!("write dense index: {err}"))?;
-        atomic_replace(&temp, &path).map_err(|err| format!("publish dense index: {err}"))
+        if let Err(err) = fs::write(&temp, bytes) {
+            let _ = fs::remove_file(&temp);
+            return Err(format!("write dense index: {err}"));
+        }
+        if let Err(err) = atomic_replace(&temp, &path) {
+            let _ = fs::remove_file(&temp);
+            return Err(format!("publish dense index: {err}"));
+        }
+        self.prune_dense_artifacts(project, &contract)?;
+        Ok(())
+    }
+
+    fn prune_dense_artifacts(&self, project: &str, contract: &str) -> Result<(), String> {
+        let dir = self.project_dir(project);
+        let marker = format!(".m{contract}.json");
+        let mut artifacts: Vec<(i64, PathBuf)> = fs::read_dir(&dir)
+            .map_err(|err| format!("read dense artifacts for pruning: {err}"))?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter_map(|path| {
+                let name = path.file_name()?.to_str()?;
+                if !name.starts_with("rust_dense_index.g") || !name.ends_with(&marker) {
+                    return None;
+                }
+                Some((dense_file_generation(&path), path))
+            })
+            .collect();
+        artifacts.sort_by(|left, right| right.0.cmp(&left.0));
+        for (_, path) in artifacts.into_iter().skip(2) {
+            let _ = fs::remove_file(path);
+        }
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|value| value.to_str()) == Some("part") {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn load_project(&self, project: Option<&str>) -> Result<Arc<LoadedProject>, String> {
@@ -1819,8 +1890,9 @@ pub fn trim_token_budget(text: String, token_budget: i64) -> String {
 mod tests {
     use super::{
         lexical_scores_with_index, DenseIndex, DenseWriterGuard, GenerationSnapshot, LexicalIndex,
-        NativeStore, TraceUnit,
+        LoadedProject, NativeStore, StoreSignature, TraceUnit,
     };
+    use fs4::fs_std::FileExt;
     use serde_json::Value;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -2038,25 +2110,33 @@ mod tests {
     fn dense_generation_publication_keeps_older_artifact() {
         let root = tempdir().expect("temp store");
         let store = NativeStore::new(root.path().to_path_buf()).expect("store init");
-        let make_index = |generation, model_identity: &str| DenseIndex {
+        let make_index = |generation, model_identity: &str, dimension| DenseIndex {
             version: super::DENSE_INDEX_VERSION,
             model_identity: model_identity.to_owned(),
-            dimension: 0,
+            dimension,
             normalization: super::DENSE_NORMALIZATION.to_owned(),
             content_generation: GenerationSnapshot(vec![("mmem".to_owned(), generation)]),
             vectors: HashMap::new(),
         };
         store
-            .write_dense_index("mmem", &make_index(1, "test-model-a"))
+            .write_dense_index("mmem", &make_index(1, "test-model-a", 2))
             .expect("publish generation one");
         store
-            .write_dense_index("mmem", &make_index(2, "test-model-a"))
+            .write_dense_index("mmem", &make_index(2, "test-model-a", 2))
             .expect("publish generation two");
         store
-            .write_dense_index("mmem", &make_index(2, "test-model-b"))
+            .write_dense_index("mmem", &make_index(2, "test-model-b", 2))
             .expect("publish second model contract");
+        store
+            .write_dense_index("mmem", &make_index(2, "test-model-a", 3))
+            .expect("publish second dimension contract");
+        for generation in 3..=8 {
+            store
+                .write_dense_index("mmem", &make_index(generation, "test-model-a", 2))
+                .expect("publish repeated generation");
+        }
         let dense_dir = root.path().join("projects").join("mmem");
-        let generations = std::fs::read_dir(dense_dir)
+        let generations = std::fs::read_dir(&dense_dir)
             .expect("read dense directory")
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
             .filter(|path| {
@@ -2065,7 +2145,37 @@ mod tests {
                     .is_some_and(|name| name.starts_with("rust_dense_index.g"))
             })
             .count();
-        assert_eq!(generations, 3);
+        assert_eq!(generations, 4);
+        let contract = super::dense_contract_key("test-model-a", "l2", 2);
+        let retained_for_contract = std::fs::read_dir(&dense_dir)
+            .expect("read retained dense artifacts")
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(&format!(".m{contract}.json")))
+            })
+            .count();
+        assert_eq!(retained_for_contract, 2);
+        assert!(!std::fs::read_dir(&dense_dir)
+            .expect("read temp artifacts")
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .any(|path| path.extension().and_then(|value| value.to_str()) == Some("part")));
+        let loaded = LoadedProject {
+            signature: StoreSignature {
+                database: None,
+                traces: Vec::new(),
+            },
+            generation: GenerationSnapshot(vec![("mmem".to_owned(), 1)]),
+            content_generation: GenerationSnapshot(vec![("mmem".to_owned(), 2)]),
+            units: Vec::new(),
+            lexical: LexicalIndex::build(&[]),
+        };
+        let selected = store
+            .read_compatible_dense_index("mmem", &loaded, "test-model-a", Some(3))
+            .expect("select dimension contract")
+            .expect("dimension artifact");
+        assert_eq!(selected.dimension, 3);
         assert_eq!(
             super::generation_number(
                 &store
@@ -2073,7 +2183,7 @@ mod tests {
                     .expect("read latest dense index")
                     .content_generation
             ),
-            2
+            8
         );
     }
 
@@ -2081,10 +2191,18 @@ mod tests {
     fn dense_writer_guard_releases_only_its_owned_lock() {
         let root = tempdir().expect("temp store");
         let lock = root.path().join("dense.lock");
-        {
-            let _guard = DenseWriterGuard::acquire(lock.clone()).expect("acquire dense lock");
-            assert!(lock.exists());
-        }
+        let contender = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&lock)
+            .expect("open contender");
+        let guard = DenseWriterGuard::acquire(lock.clone()).expect("acquire dense lock");
+        assert!(lock.exists());
+        assert!(!matches!(contender.try_lock_exclusive(), Ok(true)));
+        drop(guard);
+        assert!(matches!(contender.try_lock_exclusive(), Ok(true)));
+        contender.unlock().expect("unlock contender");
         assert!(lock.exists(), "kernel lock file is retained for safe reuse");
     }
 
@@ -2109,6 +2227,29 @@ mod tests {
                 .expect("recall project");
         }
         assert!(store.units_cache.lock().expect("units cache").len() <= 1);
+        let dense = |model: &str| {
+            Arc::new(DenseIndex {
+                version: super::DENSE_INDEX_VERSION,
+                model_identity: model.to_owned(),
+                dimension: 0,
+                normalization: super::DENSE_NORMALIZATION.to_owned(),
+                content_generation: GenerationSnapshot::default(),
+                vectors: HashMap::new(),
+            })
+        };
+        store
+            .dense_cache
+            .lock()
+            .expect("dense cache")
+            .insert("one".to_owned(), dense("one"));
+        store.touch_dense_cache("one");
+        store
+            .dense_cache
+            .lock()
+            .expect("dense cache")
+            .insert("two".to_owned(), dense("two"));
+        store.touch_dense_cache("two");
+        assert!(store.dense_cache.lock().expect("dense cache").len() <= 1);
     }
 
     #[test]
