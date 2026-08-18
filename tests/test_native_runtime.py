@@ -45,7 +45,8 @@ def _run_native(args: list[str], *, data_dir: Path, input_text: str, timeout: fl
 def test_native_mcp_contract_and_write_retrieval(tmp_path: Path) -> None:
     home = tmp_path / "runtime"
     requests = [
-        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2026-07-28"}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
         {
             "jsonrpc": "2.0",
@@ -72,6 +73,7 @@ def test_native_mcp_contract_and_write_retrieval(tmp_path: Path) -> None:
     responses = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
     tools = responses[1]["result"]["tools"]
     assert responses[0]["result"]["protocolVersion"] == "2026-07-28"
+    assert "project-scoped evidence memory" in responses[0]["result"]["instructions"]
     assert [tool["name"] for tool in tools] == TOOL_NAMES
     assert all(tool["inputSchema"]["type"] == "object" for tool in tools)
     assert all(tool["title"] == tool["name"] for tool in tools)
@@ -82,6 +84,45 @@ def test_native_mcp_contract_and_write_retrieval(tmp_path: Path) -> None:
     assert "required" not in explain_schema
     assert responses[2]["result"]["isError"] is False
     assert "native Rust parity trace" in responses[3]["result"]["content"][0]["text"]
+
+
+def test_native_mcp_rejects_unsupported_protocol_version(tmp_path: Path) -> None:
+    home = tmp_path / "runtime"
+    requests = [
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "1900-01-01"},
+        },
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+    ]
+    result = _run_native(
+        ["--home", str(home), "mcp"],
+        data_dir=tmp_path / "data",
+        input_text="\n".join(json.dumps(request) for request in requests) + "\n",
+    )
+    assert result.returncode == 0, result.stderr
+    responses = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    assert responses[0]["error"]["code"] == -32022
+    assert responses[0]["error"]["data"] == {
+        "supported": ["2026-07-28", "2025-11-25", "2025-06-18"],
+        "requested": "1900-01-01",
+    }
+    assert len(responses[1]["result"]["tools"]) == len(TOOL_NAMES)
+
+
+def test_native_mcp_returns_parse_error_without_polluting_stdout(tmp_path: Path) -> None:
+    home = tmp_path / "runtime"
+    result = _run_native(
+        ["--home", str(home), "mcp"],
+        data_dir=tmp_path / "data",
+        input_text="not-json\n",
+    )
+    assert result.returncode == 0, result.stderr
+    response = json.loads(result.stdout)
+    assert response["error"]["code"] == -32700
+    assert result.stderr == ""
 
 def test_native_hook_is_fail_open_and_persists_observation(tmp_path: Path) -> None:
     home = tmp_path / "runtime"

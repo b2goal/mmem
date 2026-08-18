@@ -7,7 +7,7 @@
 
 use crate::worker::WorkerClient;
 use chrono::{SecondsFormat, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -200,7 +200,7 @@ impl NativeStore {
         }
         let mut conn = self.connection()?;
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|err| format!("begin trace append: {err}"))?;
         tx.execute(
             "INSERT OR IGNORE INTO sessions (session_id, project, started_at, observation_count) VALUES (?1, ?2, ?3, 0)",
@@ -1134,6 +1134,7 @@ pub fn trim_token_budget(text: String, token_budget: i64) -> String {
 mod tests {
     use super::NativeStore;
     use serde_json::Value;
+    use std::sync::Arc;
     use tempfile::tempdir;
 
     #[test]
@@ -1180,5 +1181,50 @@ mod tests {
             .expect("reactivate");
         let sessions = store.sessions("mmem").expect("sessions");
         assert!(sessions.contains("session-1"));
+    }
+
+    #[test]
+    fn concurrent_appends_have_unique_monotonic_sequences() {
+        let root = Arc::new(tempdir().expect("temp store"));
+        let mut handles = Vec::new();
+        for index in 0..8 {
+            let root = Arc::clone(&root);
+            handles.push(std::thread::spawn(move || {
+                let store = NativeStore::new(root.path().to_path_buf()).expect("store init");
+                store
+                    .observe(
+                        format!("concurrent trace {index}"),
+                        "shared-session".to_owned(),
+                        "mmem".to_owned(),
+                        "observation".to_owned(),
+                        "observation".to_owned(),
+                        serde_json::json!({}),
+                    )
+                    .expect("observe");
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("append thread");
+        }
+
+        let trace_path = root
+            .path()
+            .join("projects")
+            .join("mmem")
+            .join("traces")
+            .join("shared-session.jsonl");
+        let mut sequences: Vec<i64> = std::fs::read_to_string(trace_path)
+            .expect("trace file")
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<Value>(line)
+                    .expect("trace json")
+                    .get("seq")
+                    .and_then(Value::as_i64)
+                    .expect("trace sequence")
+            })
+            .collect();
+        sequences.sort_unstable();
+        assert_eq!(sequences, (0..8).collect::<Vec<_>>());
     }
 }

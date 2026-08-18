@@ -12,6 +12,8 @@ use std::time::Duration;
 
 const EMPTY_RECALL: &str = "No matching observations found.";
 const MCP_PROTOCOL_VERSION: &str = "2026-07-28";
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2026-07-28", "2025-11-25", "2025-06-18"];
+const MCP_INSTRUCTIONS: &str = "Use mmem as project-scoped evidence memory. Recall prior decisions with memory_recall or memory_smart_search before relying on them. Use memory_observe for traces and memory_save only for explicit curated facts. Preserve provenance and follow any curation instructions in recall results.";
 const CURATION_PROMPT: &str = r#"<action_instructions>
 If any hit above is garbage, meta-envelope noise, or an outdated fact, you must curate it now:
 - Garbage / meta-envelope noise ([memory_*] args=...) -> memory_invalidate(observation_id=<id>, reason="<why>")
@@ -74,14 +76,7 @@ fn handle_request(home: &Path, request: &Value) -> Value {
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
     match method {
-        "initialize" => json!({
-            "jsonrpc": "2.0", "id": id,
-            "result": {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {"tools": {"listChanged": false}},
-                "serverInfo": {"name": "mmem", "version": env!("CARGO_PKG_VERSION")}
-            }
-        }),
+        "initialize" => initialize_response(id, request),
         "ping" => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
         "tools/list" => json!({
             "jsonrpc": "2.0", "id": id,
@@ -100,6 +95,41 @@ fn handle_request(home: &Path, request: &Value) -> Value {
             "error": {"code": -32601, "message": format!("Method not found: {method}")}
         }),
     }
+}
+
+fn initialize_response(id: Value, request: &Value) -> Value {
+    let requested = request
+        .get("params")
+        .and_then(|params| params.get("protocolVersion"))
+        .and_then(Value::as_str);
+    match requested {
+        Some(version) if !SUPPORTED_PROTOCOL_VERSIONS.contains(&version) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32022,
+                "message": "Unsupported protocol version",
+                "data": {"supported": SUPPORTED_PROTOCOL_VERSIONS, "requested": version}
+            }
+        }),
+        Some(version) => json!({
+            "jsonrpc": "2.0", "id": id,
+            "result": initialize_result(version)
+        }),
+        None => json!({
+            "jsonrpc": "2.0", "id": id,
+            "result": initialize_result(MCP_PROTOCOL_VERSION)
+        }),
+    }
+}
+
+fn initialize_result(protocol_version: &str) -> Value {
+    json!({
+        "protocolVersion": protocol_version,
+        "capabilities": {"tools": {"listChanged": false}},
+        "serverInfo": {"name": "mmem", "version": env!("CARGO_PKG_VERSION")},
+        "instructions": MCP_INSTRUCTIONS
+    })
 }
 
 fn call_tool(home: &Path, params: &Value) -> Result<String, String> {
