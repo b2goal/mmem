@@ -13,6 +13,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
 
 pub fn run(home: &Path) -> Result<(), String> {
     let mut raw = String::new();
@@ -42,7 +43,9 @@ pub fn run(home: &Path) -> Result<(), String> {
 
 pub fn drain(home: &Path) -> Result<(), String> {
     let path = dlq_path();
-    let Some(lock) = acquire_dlq_lock(Duration::from_secs(2)) else {
+    // Hold the lock through replay as well as the final merge. A second drain
+    // must not claim and replay the same `.draining` file concurrently.
+    let Some(_lock) = acquire_dlq_lock(Duration::from_secs(2)) else {
         return Err("hook DLQ is busy; retry drain".to_owned());
     };
     let mut draining_paths = draining_dlq_paths();
@@ -56,7 +59,6 @@ pub fn drain(home: &Path) -> Result<(), String> {
             }
         }
     }
-    drop(lock);
     if draining_paths.is_empty() {
         println!("{{\"drained\":0,\"remaining\":0}}");
         return Ok(());
@@ -79,12 +81,9 @@ pub fn drain(home: &Path) -> Result<(), String> {
         }
     }
 
-    // Re-acquire only for the short final merge. Appenders either wait for
-    // this lock or write a per-process pending file, so no line can disappear
-    // between reading the live queue and publishing survivors.
-    let Some(_lock) = acquire_dlq_lock(Duration::from_secs(2)) else {
-        return Err("hook DLQ became busy during drain; retry drain".to_owned());
-    };
+    // The lock is still held. Appenders either wait for it or publish a
+    // unique pending file atomically, so no line can disappear between
+    // reading the live queue and publishing survivors.
     let mut live_paths = vec![path.clone()];
     live_paths.extend(pending_dlq_paths());
     for live in live_paths {
@@ -406,9 +405,10 @@ fn append_dlq(record: &Value) {
         append_record(&path, &record);
         drop(lock);
     } else {
-        // Never race a drain by writing its claimed file. A per-process queue
-        // is safe to merge during the drain's final locked phase.
-        append_record(&pending_dlq_path(), &record);
+        // Never race a drain by writing its claimed file. Publish one unique
+        // pending file atomically; if the drain has already scanned the
+        // directory, this record remains for the next drain.
+        append_pending_record(&pending_dlq_path(), &record);
     }
 }
 
@@ -419,7 +419,11 @@ fn dlq_path() -> std::path::PathBuf {
 
 fn pending_dlq_path() -> PathBuf {
     let raw = std::env::var("MMEM_DATA_DIR").unwrap_or_else(|_| ".mmem-data".to_owned());
-    Path::new(&raw).join(format!("hook-dlq.pending.{}.jsonl", std::process::id()))
+    Path::new(&raw).join(format!(
+        "hook-dlq.pending.{}.{}.jsonl",
+        std::process::id(),
+        Uuid::new_v4()
+    ))
 }
 
 fn pending_dlq_paths() -> Vec<PathBuf> {
@@ -471,6 +475,21 @@ fn append_record(path: &Path, record: &Value) {
     }
 }
 
+fn append_pending_record(path: &Path, record: &Value) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(encoded) = serde_json::to_string(record) else {
+        return;
+    };
+    let temp = path.with_extension("part");
+    if std::fs::write(&temp, format!("{encoded}\n")).is_ok() {
+        if std::fs::rename(&temp, path).is_err() {
+            let _ = std::fs::remove_file(temp);
+        }
+    }
+}
+
 fn acquire_dlq_lock(wait: Duration) -> Option<DlqLock> {
     let path = dlq_path().with_file_name("hook-dlq.lock");
     if let Some(parent) = path.parent() {
@@ -484,12 +503,11 @@ fn acquire_dlq_lock(wait: Duration) -> Option<DlqLock> {
                 return Some(DlqLock(path));
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                let stale = std::fs::metadata(&path)
-                    .and_then(|metadata| metadata.modified())
+                let stale = std::fs::read_to_string(&path)
                     .ok()
-                    .and_then(|modified| modified.elapsed().ok())
-                    .map(|age| age >= Duration::from_secs(30))
-                    .unwrap_or(false);
+                    .and_then(|value| value.trim().parse::<u32>().ok())
+                    .map(|pid| !process_alive(pid))
+                    .unwrap_or(true);
                 if stale {
                     let _ = std::fs::remove_file(&path);
                 } else if std::time::Instant::now() >= deadline {
@@ -508,5 +526,26 @@ struct DlqLock(PathBuf);
 impl Drop for DlqLock {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn process_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return false;
+        }
+        unsafe { CloseHandle(handle) };
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        std::path::Path::new("/proc").join(pid.to_string()).exists()
     }
 }
