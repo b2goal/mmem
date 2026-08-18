@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "mmem": {
+      "command": "${workspaceFolder}/native/target/release/mmem.exe",
+      "args": ["mcp"],
+      "env": {
+        "MMEM_DATA_DIR": "${workspaceFolder}/.mmem-data",
+        "MMEM_PYTHON": "${workspaceFolder}/.venv/Scripts/python.exe",
+        "MMEM_RUNTIME_WORKER_BACKEND": "openvino",
+        "MMEM_EMBED_MODEL": "xuanthanh318/bge-m3-int4-asym-g64-openvino",
+        "MMEM_EMBED_MODEL_REVISION": "279093c2c54368c7da526d2dd79802141f8b34f6",
+        "MMEM_EMBED_BACKEND": "openvino",
+        "MMEM_OV_DEVICE": "GPU"
+      }
+    }
+  }
+}

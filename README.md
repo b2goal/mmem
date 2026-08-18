@@ -71,16 +71,19 @@ pytest
 
 ## Experimental Rust runtime
 
-The proposed Rust-host/Python-worker migration has a non-production Phase 1
-lifecycle proof under `native/mmem-runtime`. It does not replace the Python
-MCP/server path yet; build it only when validating host/worker lifecycle:
+The Rust host/Python-worker migration now includes native MCP, fail-open hooks,
+the shared JSONL/SQLite store, BM25 retrieval, and optional OpenVINO dense
+indexing under `native/mmem-runtime`. Python remains the rollback/oracle path;
+build the release binary before switching Cursor to `.cursor/mcp-rust.json`:
 
 ```bash
-cargo run --manifest-path native/mmem-runtime/Cargo.toml -- doctor --home .temp/runtime
-cargo run --manifest-path native/mmem-runtime/Cargo.toml -- embed --home .temp/runtime hello
+cargo build --manifest-path native/Cargo.toml --release
+cargo test --manifest-path native/Cargo.toml
 ```
 
-Install the fixed worker dependencies with `pip install -e ".[worker]"`.
+Use `.cursor/mcp-rust.json` for native MCP and the matching `mmem hook` command
+for native lifecycle hooks after the release binary is built. Install worker
+dependencies with `pip install -e ".[worker,openvino]"`.
 
 ## MCP tools
 
