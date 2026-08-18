@@ -1,44 +1,58 @@
 # Codex integration
 
-Codex's `command` MCP configuration uses stdio. A stdio host owns the child
-process, so a short-lived Codex session can start a fresh Python interpreter on
-each turn. This is expected transport behavior, not a memory-daemon crash.
+The native Rust runtime is integrated into this Codex project as an **opt-in
+project-scoped canary**. Python remains the oracle/rollback path, and the normal
+Cursor configs remain unchanged.
 
-For a long-lived local server, run mmem over Streamable HTTP:
-
-```powershell
-mmem-mcp-http --host 127.0.0.1 --port 3141
-```
-
-Configure Codex in `~/.codex/config.toml`:
+Codex reads project MCP settings from `.codex/config.toml` for trusted
+projects. The checked-in canary config registers `mmem_native_canary` over
+stdio and points it at the release binary:
 
 ```toml
-[mcp_servers.mmem]
-url = "http://127.0.0.1:3141/mcp"
-startup_timeout_sec = 30
-tool_timeout_sec = 120
+[mcp_servers.mmem_native_canary]
+command = "native/target/release/mmem.exe"
+args = ["mcp"]
+cwd = "D:\\projects\\mmem"
 ```
 
-The gateway is intentionally separate from the memory daemon:
+The canary deliberately uses separate runtime and data roots:
 
 ```text
-Codex ── Streamable HTTP ──> mmem MCP gateway (lightweight, persistent)
-                                  │
-                                  └── localhost HTTP ──> mmem daemon
-                                                        └── lazy heavy backend
+Codex ── stdio ──> native mmem.exe mcp
+                    │
+                    └── Rust host ── ZeroMQ ── Python model worker
+                        ├── .temp/codex-native-home
+                        └── .temp/codex-native-canary
 ```
 
-The gateway does not instantiate `MemoryService`; its tools use
-`DaemonService`, so the heavy embedding model remains in the daemon path. A
-daemon may be started by the first tool call and reused by later turns.
+This prevents native and Python processes from writing the production
+`.mmem-data` store while mixed-writer and crash-boundary parity are still being
+validated. Read-only tools are auto-approved; observe/save/invalidate/
+reactivate remain approval-gated.
 
-The stdio entry point remains supported for Cursor and other hosts that only
-accept local subprocess servers. Do not configure both transports under the
-same Codex server name.
+## Activation
 
-## Why HTTP here?
+Build the release binary and worker dependencies from the repository root:
 
-The MCP Python SDK supports both stdio and Streamable HTTP from the same tool
-server. Codex supports URL-based MCP entries, so the URL configuration removes
-the per-turn stdio process from the Codex path while preserving the existing
-tool schemas.
+```powershell
+& C:\Users\thanh\.cargo\bin\cargo.exe build --manifest-path native\Cargo.toml --release
+& C:\Users\thanh\.cargo\bin\cargo.exe test --manifest-path native\Cargo.toml
+& .\.venv\Scripts\python.exe -m pip check
+```
+
+Restart Codex after changing `.codex/config.toml`, then verify the native
+canary appears in `/mcp`. The first checks should be `memory_sessions`,
+`memory_recall` with `dense=false`, and `zeromem_explain`. Use the write tools
+only against the isolated canary store during this pilot.
+
+## Rollback and boundaries
+
+- Set `enabled = false` for `mmem_native_canary` and restart Codex to disable
+  the pilot.
+- Keep `.mcp.json` and `.cursor/mcp.json` on Python until native parity is
+  accepted.
+- Do not enable Codex hooks as part of this MCP activation; hooks are a second,
+  separately gated rollout.
+- Native retrieval does not yet port the complete Python graph/hierarchy
+  `DualViewRetriever` path, so compare ranked sets and provenance rather than
+  requiring exact ranking parity.

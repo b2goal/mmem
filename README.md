@@ -24,27 +24,14 @@ trust them in the host UI before enabling. They record `beforeSubmitPrompt`,
 fail-open and never call model inference directly. Use the MCP
 `memory_save` tool for an explicitly curated fact or decision.
 
-For Codex, use the persistent Streamable HTTP gateway so Codex does not spawn a
-new Python stdio process for each chat turn. Start it once in a long-lived
-terminal (or a user startup task):
+For Codex, this repository now includes an opt-in project-scoped native canary
+in `.codex/config.toml`. Build the release binary, restart Codex, and verify
+`mmem_native_canary` in `/mcp`. The canary uses `.temp/codex-native-home` and
+`.temp/codex-native-canary`, so it does not mix writes with the Python oracle
+store. See [`docs/CODEX-MCP.md`](docs/CODEX-MCP.md) for activation and rollback.
 
-```bash
-mmem-mcp-http --host 127.0.0.1 --port 3141
-```
-
-Then add this to `~/.codex/config.toml`:
-
-```toml
-[mcp_servers.mmem]
-url = "http://127.0.0.1:3141/mcp"
-startup_timeout_sec = 30
-tool_timeout_sec = 120
-```
-
-The HTTP gateway is lightweight. Tool calls reach the existing localhost
-daemon, which starts on demand; the embedding backend is not loaded while the
-gateway is idle. Keep the stdio configuration for clients that require a local
-subprocess, such as Cursor.
+Keep `.mcp.json` and `.cursor/mcp.json` on Python until native retrieval parity
+and mixed-writer crash tests are accepted.
 
 ## CLI
 

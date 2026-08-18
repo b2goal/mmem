@@ -1,0 +1,59 @@
+# Project-scoped Codex pilot for the native Rust runtime.
+# Keep this canary separate from the Python/Cursor store until mixed-writer
+# parity and crash-boundary tests are complete.
+
+[mcp_servers.mmem_native_canary]
+command = "native/target/release/mmem.exe"
+args = ["mcp"]
+cwd = "D:\\projects\\mmem"
+enabled = true
+required = false
+startup_timeout_sec = 30
+tool_timeout_sec = 120
+default_tools_approval_mode = "prompt"
+enabled_tools = [
+  "memory_invalidate",
+  "memory_observe",
+  "memory_reactivate",
+  "memory_recall",
+  "memory_save",
+  "memory_sessions",
+  "memory_smart_search",
+  "zeromem_explain",
+]
+
+[mcp_servers.mmem_native_canary.env]
+MMEM_HOME = ".temp/codex-native-home"
+MMEM_DATA_DIR = ".temp/codex-native-canary"
+MMEM_PYTHON = ".venv/Scripts/python.exe"
+MMEM_RUNTIME_WORKER_BACKEND = "openvino"
+MMEM_EMBED_BACKEND = "openvino"
+MMEM_EMBED_MODEL = "xuanthanh318/bge-m3-int4-asym-g64-openvino"
+MMEM_EMBED_MODEL_REVISION = "279093c2c54368c7da526d2dd79802141f8b34f6"
+MMEM_OV_DEVICE = "GPU"
+MMEM_HOST_IDLE_TTL_SECS = "60"
+MMEM_MODEL_IDLE_TTL_SECS = "300"
+
+[mcp_servers.mmem_native_canary.tools.memory_invalidate]
+approval_mode = "prompt"
+
+[mcp_servers.mmem_native_canary.tools.memory_observe]
+approval_mode = "prompt"
+
+[mcp_servers.mmem_native_canary.tools.memory_reactivate]
+approval_mode = "prompt"
+
+[mcp_servers.mmem_native_canary.tools.memory_save]
+approval_mode = "prompt"
+
+[mcp_servers.mmem_native_canary.tools.memory_recall]
+approval_mode = "auto"
+
+[mcp_servers.mmem_native_canary.tools.memory_sessions]
+approval_mode = "auto"
+
+[mcp_servers.mmem_native_canary.tools.memory_smart_search]
+approval_mode = "auto"
+
+[mcp_servers.mmem_native_canary.tools.zeromem_explain]
+approval_mode = "auto"
