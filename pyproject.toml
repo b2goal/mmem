@@ -31,6 +31,7 @@ openvino = [
 
 [project.scripts]
 mmem = "mmem.cli:main"
+mmem-mcp-http = "mmem.mcp.http_server:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

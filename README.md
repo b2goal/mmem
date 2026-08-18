@@ -18,6 +18,28 @@ python -m mmem.mcp
 
 Cursor config: `.cursor/mcp.json`
 
+For Codex, use the persistent Streamable HTTP gateway so Codex does not spawn a
+new Python stdio process for each chat turn. Start it once in a long-lived
+terminal (or a user startup task):
+
+```bash
+mmem-mcp-http --host 127.0.0.1 --port 3141
+```
+
+Then add this to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.mmem]
+url = "http://127.0.0.1:3141/mcp"
+startup_timeout_sec = 30
+tool_timeout_sec = 120
+```
+
+The HTTP gateway is lightweight. Tool calls reach the existing localhost
+daemon, which starts on demand; the embedding backend is not loaded while the
+gateway is idle. Keep the stdio configuration for clients that require a local
+subprocess, such as Cursor.
+
 ## CLI
 
 ```bash

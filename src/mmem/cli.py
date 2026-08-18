@@ -273,6 +273,14 @@ def _cmd_server_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_mcp_http(args: argparse.Namespace) -> int:
+    """Run a persistent Streamable HTTP MCP gateway for URL-based clients."""
+    from mmem.mcp.http_server import run_http
+
+    run_http(host=args.host, port=args.port, path=args.path)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="mmem")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -351,6 +359,18 @@ def main(argv: list[str] | None = None) -> int:
     stop_p.set_defaults(func=_cmd_server_stop)
     status_p = server_sub.add_parser("status", help="Show daemon health / stats")
     status_p.set_defaults(func=_cmd_server_status)
+
+    mcp_http_parser = subparsers.add_parser(
+        "mcp-http",
+        help="Run a persistent Streamable HTTP MCP gateway (for Codex URL config)",
+    )
+    mcp_http_parser.add_argument("--host", default=os.environ.get("MMEM_MCP_HTTP_HOST", "127.0.0.1"))
+    mcp_http_parser.add_argument(
+        "--port", type=int,
+        default=int(os.environ.get("MMEM_MCP_HTTP_PORT", "3141")),
+    )
+    mcp_http_parser.add_argument("--path", default=os.environ.get("MMEM_MCP_HTTP_PATH", "/mcp"))
+    mcp_http_parser.set_defaults(func=_cmd_mcp_http)
 
     eval_parser = subparsers.add_parser(
         "eval",
