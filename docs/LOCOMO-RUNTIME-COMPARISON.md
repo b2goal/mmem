@@ -144,6 +144,35 @@ digests plus raw per-query timings and metrics:
 Future runs can pass `--baseline` to enforce the recorded quality and latency
 no-regression gate.
 
+### Phase 4 shared mmap dense comparison
+
+Benchmark date: **2026-08-19**. This run uses the shared binary format with
+OpenVINO, the same 5,882-document corpus and 1,975 valid queries, and excludes
+graph/hierarchy so Python and Rust compare the same BM25+dense fusion contract.
+The Python reference uses the same 0.55 lexical / 0.45 dense min-max fusion.
+
+| Runtime | nDCG@10 | Recall@10 | MRR@10 | Hit@10 |
+|---|---:|---:|---:|---:|
+| Python matched BM25+dense | **48.99%** | **63.11%** | **46.51%** | **68.71%** |
+| Rust mmap BM25+dense | 48.73% | 62.72% | 46.24% | 68.30% |
+
+The quality delta is small and within the intended format-only parity gate.
+Rust's native warm p50 is **508.9 ms** and p95 **532.5 ms**, versus the
+historical pre-mmap Rust p50 **631.8 ms** and p95 **686.4 ms**. The first
+recall (model load plus dense build) is 50.89 s; a fresh host process reading
+the published mmap artifact takes 10.95 s for its first recall.
+
+The shared artifact is 24.3 MB: 24.09 MB vector payload plus 0.21 MB IDs and
+manifest data, versus the historical 71.8 MiB Rust JSON dense artifact. The
+process-tree sample reports 1.86 GB peak working set and 2.36 GB private bytes
+for the OpenVINO host/worker; mapped vector payload is reported separately.
+This memory figure includes the model worker and is not directly comparable to
+the vector-file size.
+
+The full raw comparison, including provenance, SHA-256 inputs/binary,
+fresh-process boundary, RSS samples and per-query metrics, is in
+[`locomo-phase4-dense-result.json`](benchmarks/locomo-phase4-dense-result.json).
+
 ## Decision and next steps
 
 Do not make Rust native the default retrieval backend yet. The quality signal
@@ -152,12 +181,12 @@ workflow and the native path still lacks hierarchy/graph parity.
 
 Recommended sequence:
 
-1. Replace the JSON dense index with a binary, memory-mappable float32 matrix
-   plus a compact ID table; keep the model identity and normalization contract.
-2. Run a matched Python BM25+dense-only ablation against Rust BM25+dense to
-   isolate implementation differences from the Python graph/hierarchy gain.
-3. Port or bridge graph, hierarchy, temporal filtering, and evidence closure
+1. Port or bridge graph, hierarchy, temporal filtering, and evidence closure
    into the native path, then repeat the full LoCoMo benchmark.
+2. Add candidate-first retrieval or a vectorized dense kernel only if the
+   daily warm-latency target requires it; preserve the matched quality gate.
+3. Add append segments/compaction only when growth benchmarks prove that full
+   generation rebuilds are the limiting cost.
 
 Suggested cutover gate for the next run: Rust warm p50 at or below the Python
 baseline, with Recall@10 and Hit@10 no lower than the Python oracle, while
