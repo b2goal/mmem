@@ -14,6 +14,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 use uuid::Uuid;
 
 const MEMORY_TOOLS: [&str; 8] = [
@@ -64,6 +66,8 @@ struct DenseIndex {
 #[derive(Debug, Clone)]
 pub struct NativeStore {
     pub root: PathBuf,
+    units_cache: Arc<Mutex<HashMap<Option<String>, Arc<LoadedProject>>>>,
+    dense_cache: Arc<Mutex<HashMap<String, Arc<DenseIndex>>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -72,6 +76,80 @@ struct ScoredUnit {
     score: f64,
     supersedes: Option<String>,
     supersedes_reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct LoadedProject {
+    signature: StoreSignature,
+    units: Vec<TraceUnit>,
+    lexical: LexicalIndex,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoreSignature {
+    database: Option<FileSignature>,
+    traces: Vec<FileSignature>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileSignature {
+    path: PathBuf,
+    length: u64,
+    modified: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone)]
+struct LexicalIndex {
+    term_frequencies: Vec<HashMap<String, usize>>,
+    document_lengths: Vec<usize>,
+    idf: HashMap<String, f64>,
+    avg_len: f64,
+}
+
+impl LexicalIndex {
+    fn build(units: &[TraceUnit]) -> Self {
+        let mut term_frequencies = Vec::with_capacity(units.len());
+        let mut document_lengths = Vec::with_capacity(units.len());
+        let mut document_frequency: HashMap<String, usize> = HashMap::new();
+
+        for unit in units {
+            let tokens = tokenize(&unit.content);
+            let mut frequencies = HashMap::new();
+            for token in tokens {
+                *frequencies.entry(token).or_insert(0) += 1;
+            }
+            for token in frequencies.keys() {
+                *document_frequency.entry(token.clone()).or_default() += 1;
+            }
+            document_lengths.push(frequencies.values().sum());
+            term_frequencies.push(frequencies);
+        }
+
+        let n = term_frequencies.len() as f64;
+        let avg_len = document_lengths.iter().sum::<usize>() as f64 / n.max(1.0);
+        let mut idf = HashMap::new();
+        for (token, frequency) in document_frequency {
+            let df = frequency as f64;
+            idf.insert(token, ((n - df + 0.5) / (df + 0.5)).ln());
+        }
+        let average_idf = if idf.is_empty() {
+            0.0
+        } else {
+            idf.values().sum::<f64>() / idf.len() as f64
+        };
+        for value in idf.values_mut() {
+            if *value < 0.0 {
+                *value = 0.25 * average_idf;
+            }
+        }
+
+        Self {
+            term_frequencies,
+            document_lengths,
+            idf,
+            avg_len,
+        }
+    }
 }
 
 impl NativeStore {
@@ -90,7 +168,11 @@ impl NativeStore {
 
     pub fn new(root: PathBuf) -> Result<Self, String> {
         fs::create_dir_all(&root).map_err(|err| format!("create native data root: {err}"))?;
-        let store = Self { root };
+        let store = Self {
+            root,
+            units_cache: Arc::new(Mutex::new(HashMap::new())),
+            dense_cache: Arc::new(Mutex::new(HashMap::new())),
+        };
         store.with_connection(|conn| {
             conn.execute_batch(
                 "
@@ -242,6 +324,7 @@ impl NativeStore {
         .map_err(|err| format!("update trace sequence: {err}"))?;
         tx.commit()
             .map_err(|err| format!("commit trace append: {err}"))?;
+        self.invalidate_project_cache(&unit.project);
         Ok(())
     }
 
@@ -301,6 +384,7 @@ impl NativeStore {
             params![merged, observation_id],
         )
         .map_err(|err| format!("reactivate unit: {err}"))?;
+        self.invalidate_all_project_caches();
         Ok(())
     }
 
@@ -329,6 +413,7 @@ impl NativeStore {
             params![observation_id, project, status, superseded_by, now_iso(), reason, invalidated_by],
         )
         .map_err(|err| format!("set curation status: {err}"))?;
+        self.invalidate_project_cache(project);
         Ok(())
     }
 
@@ -368,8 +453,9 @@ impl NativeStore {
         } else {
             Some(project_slug(project))
         };
-        let units = self.load_units(project_filter.as_deref())?;
-        let lexical = lexical_scores(query, &units);
+        let loaded = self.load_project(project_filter.as_deref())?;
+        let units = &loaded.units;
+        let lexical = lexical_scores_with_index(query, units, &loaded.lexical);
         let dense = if let Some(worker) = worker {
             self.dense_scores(query, project_filter.as_deref(), &units, worker)?
         } else {
@@ -379,7 +465,8 @@ impl NativeStore {
         let unit_map: HashMap<String, TraceUnit> =
             units.iter().cloned().map(|u| (u.id.clone(), u)).collect();
         let mut ranked: Vec<ScoredUnit> = units
-            .into_iter()
+            .iter()
+            .cloned()
             .filter_map(|unit| {
                 if !include_invalid && unit.status != "active" {
                     return None;
@@ -591,8 +678,26 @@ impl NativeStore {
         project: &str,
         units: &[TraceUnit],
         worker: &mut WorkerClient,
-    ) -> Result<DenseIndex, String> {
+    ) -> Result<Arc<DenseIndex>, String> {
         let expected_identity = worker.model_identity().to_owned();
+        let current_ids: HashSet<String> = units.iter().map(|unit| unit.id.clone()).collect();
+        if let Some(cached) = self
+            .dense_cache
+            .lock()
+            .map_err(|_| "lock dense cache".to_owned())?
+            .get(project)
+            .filter(|index| {
+                index.version == DENSE_INDEX_VERSION
+                    && index.model_identity == expected_identity
+                    && index.normalization == DENSE_NORMALIZATION
+                    && index.vectors.len() == current_ids.len()
+                    && current_ids.iter().all(|id| index.vectors.contains_key(id))
+            })
+        {
+            return Ok(Arc::clone(cached));
+        }
+
+        let mut changed = false;
         let mut index = match self.read_dense_index(project) {
             Ok(index)
                 if index.version == DENSE_INDEX_VERSION
@@ -605,16 +710,20 @@ impl NativeStore {
             {
                 index
             }
-            _ => DenseIndex {
-                version: DENSE_INDEX_VERSION,
-                model_identity: expected_identity,
-                dimension: 0,
-                normalization: DENSE_NORMALIZATION.to_owned(),
-                vectors: HashMap::new(),
-            },
+            _ => {
+                changed = true;
+                DenseIndex {
+                    version: DENSE_INDEX_VERSION,
+                    model_identity: expected_identity,
+                    dimension: 0,
+                    normalization: DENSE_NORMALIZATION.to_owned(),
+                    vectors: HashMap::new(),
+                }
+            }
         };
-        let current_ids: HashSet<String> = units.iter().map(|unit| unit.id.clone()).collect();
+        let previous_len = index.vectors.len();
         index.vectors.retain(|id, _| current_ids.contains(id));
+        changed |= previous_len != index.vectors.len();
         let missing: Vec<&TraceUnit> = units
             .iter()
             .filter(|unit| !index.vectors.contains_key(&unit.id))
@@ -660,8 +769,16 @@ impl NativeStore {
             for (unit, vector) in chunk.iter().zip(vectors) {
                 index.vectors.insert(unit.id.clone(), vector);
             }
+            changed = true;
         }
-        self.write_dense_index(project, &index)?;
+        if changed {
+            self.write_dense_index(project, &index)?;
+        }
+        let index = Arc::new(index);
+        self.dense_cache
+            .lock()
+            .map_err(|_| "lock dense cache".to_owned())?
+            .insert(project.to_owned(), Arc::clone(&index));
         Ok(index)
     }
 
@@ -672,6 +789,9 @@ impl NativeStore {
     }
 
     fn invalidate_dense_index(&self, project: &str) -> Result<(), String> {
+        if let Ok(mut cache) = self.dense_cache.lock() {
+            cache.remove(project);
+        }
         let path = self.project_dir(project).join("rust_dense_index.json");
         match fs::remove_file(path) {
             Ok(()) => Ok(()),
@@ -691,7 +811,37 @@ impl NativeStore {
         fs::rename(&temp, path).map_err(|err| format!("publish dense index: {err}"))
     }
 
+    fn load_project(&self, project: Option<&str>) -> Result<Arc<LoadedProject>, String> {
+        let key = project.map(str::to_owned);
+        let signature = self.store_signature(project)?;
+        if let Some(cached) = self
+            .units_cache
+            .lock()
+            .map_err(|_| "lock units cache".to_owned())?
+            .get(&key)
+            .filter(|cached| cached.signature == signature)
+        {
+            return Ok(Arc::clone(cached));
+        }
+
+        let units = self.load_units_uncached(project)?;
+        let loaded = Arc::new(LoadedProject {
+            signature,
+            lexical: LexicalIndex::build(&units),
+            units,
+        });
+        self.units_cache
+            .lock()
+            .map_err(|_| "lock units cache".to_owned())?
+            .insert(key, Arc::clone(&loaded));
+        Ok(loaded)
+    }
+
     fn load_units(&self, project: Option<&str>) -> Result<Vec<TraceUnit>, String> {
+        Ok(self.load_project(project)?.units.clone())
+    }
+
+    fn load_units_uncached(&self, project: Option<&str>) -> Result<Vec<TraceUnit>, String> {
         let projects_root = self.root.join("projects");
         if !projects_root.exists() {
             return Ok(Vec::new());
@@ -749,6 +899,62 @@ impl NativeStore {
             }
         }
         Ok(units)
+    }
+
+    fn store_signature(&self, project: Option<&str>) -> Result<StoreSignature, String> {
+        let database = file_signature(&self.root.join("mmem.db"))?;
+        let projects_root = self.root.join("projects");
+        if !projects_root.exists() {
+            return Ok(StoreSignature {
+                database,
+                traces: Vec::new(),
+            });
+        }
+
+        let mut project_dirs: Vec<PathBuf> = fs::read_dir(&projects_root)
+            .map_err(|err| format!("read projects for signature: {err}"))?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.is_dir())
+            .filter(|path| {
+                project.map_or(true, |wanted| {
+                    path.file_name().and_then(|name| name.to_str()) == Some(wanted)
+                })
+            })
+            .collect();
+        project_dirs.sort();
+
+        let mut traces = Vec::new();
+        for project_dir in project_dirs {
+            let trace_dir = project_dir.join("traces");
+            if !trace_dir.exists() {
+                continue;
+            }
+            let mut files: Vec<PathBuf> = fs::read_dir(&trace_dir)
+                .map_err(|err| format!("read traces for signature: {err}"))?
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("jsonl"))
+                .collect();
+            files.sort();
+            for path in files {
+                if let Some(signature) = file_signature(&path)? {
+                    traces.push(signature);
+                }
+            }
+        }
+        Ok(StoreSignature { database, traces })
+    }
+
+    fn invalidate_project_cache(&self, project: &str) {
+        if let Ok(mut cache) = self.units_cache.lock() {
+            cache.remove(&Some(project.to_owned()));
+            cache.remove(&None);
+        }
+    }
+
+    fn invalidate_all_project_caches(&self) {
+        if let Ok(mut cache) = self.units_cache.lock() {
+            cache.clear();
+        }
     }
 
     fn statuses(&self) -> Result<HashMap<String, StatusRow>, String> {
@@ -826,6 +1032,18 @@ struct StatusRow {
     status: String,
     superseded_by: Option<String>,
     invalidated_reason: Option<String>,
+}
+
+fn file_signature(path: &PathBuf) -> Result<Option<FileSignature>, String> {
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(Some(FileSignature {
+            path: path.clone(),
+            length: metadata.len(),
+            modified: metadata.modified().ok(),
+        })),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("stat {}: {err}", path.display())),
+    }
 }
 
 fn default_observation() -> String {
@@ -906,52 +1124,32 @@ fn tokenize(text: &str) -> Vec<String> {
     tokens
 }
 
-fn lexical_scores(query: &str, units: &[TraceUnit]) -> HashMap<String, f64> {
+fn lexical_scores_with_index(
+    query: &str,
+    units: &[TraceUnit],
+    index: &LexicalIndex,
+) -> HashMap<String, f64> {
     let query_tokens = tokenize(query);
     if query_tokens.is_empty() || units.is_empty() {
         return HashMap::new();
     }
-    let documents: Vec<Vec<String>> = units.iter().map(|unit| tokenize(&unit.content)).collect();
-    let n = documents.len() as f64;
-    let avg_len = documents.iter().map(|doc| doc.len()).sum::<usize>() as f64 / n.max(1.0);
-    let mut document_frequency: HashMap<String, usize> = HashMap::new();
-    for document in &documents {
-        for token in document.iter().collect::<HashSet<_>>() {
-            *document_frequency.entry(token.clone()).or_default() += 1;
-        }
-    }
     let k1 = 1.5;
     let b = 0.75;
-    let epsilon = 0.25;
-    let mut idf = HashMap::new();
-    for (token, frequency) in &document_frequency {
-        let df = *frequency as f64;
-        idf.insert(token.clone(), ((n - df + 0.5) / (df + 0.5)).ln());
-    }
-    let average_idf = if idf.is_empty() {
-        0.0
-    } else {
-        idf.values().sum::<f64>() / idf.len() as f64
-    };
-    for value in idf.values_mut() {
-        if *value < 0.0 {
-            *value = epsilon * average_idf;
-        }
-    }
     let mut output = HashMap::new();
-    for (unit, document) in units.iter().zip(documents) {
-        let mut counts = HashMap::new();
-        for token in document.iter() {
-            *counts.entry(token).or_insert(0usize) += 1;
-        }
+    for (position, unit) in units.iter().enumerate() {
+        let Some(counts) = index.term_frequencies.get(position) else {
+            continue;
+        };
+        let document_len = index.document_lengths[position];
         let mut score = 0.0;
         for token in &query_tokens {
             let tf = *counts.get(token).unwrap_or(&0) as f64;
             if tf == 0.0 {
                 continue;
             }
-            let idf = *idf.get(token).unwrap_or(&0.0);
-            let denominator = tf + k1 * (1.0 - b + b * document.len() as f64 / avg_len.max(1.0));
+            let idf = *index.idf.get(token).unwrap_or(&0.0);
+            let denominator =
+                tf + k1 * (1.0 - b + b * document_len as f64 / index.avg_len.max(1.0));
             score += idf * (tf * (k1 + 1.0) / denominator);
         }
         if score > 0.0 {
@@ -959,11 +1157,13 @@ fn lexical_scores(query: &str, units: &[TraceUnit]) -> HashMap<String, f64> {
         }
     }
     if output.is_empty() {
-        for unit in units {
-            let tokens: HashSet<String> = tokenize(&unit.content).into_iter().collect();
+        for (position, unit) in units.iter().enumerate() {
+            let Some(tokens) = index.term_frequencies.get(position) else {
+                continue;
+            };
             let overlap = query_tokens
                 .iter()
-                .filter(|token| tokens.contains(*token))
+                .filter(|token| tokens.contains_key(*token))
                 .count() as f64;
             if overlap > 0.0 {
                 output.insert(unit.id.clone(), overlap);
@@ -1181,6 +1381,51 @@ mod tests {
             .expect("reactivate");
         let sessions = store.sessions("mmem").expect("sessions");
         assert!(sessions.contains("session-1"));
+    }
+
+    #[test]
+    fn resident_snapshot_refreshes_after_append_and_status_change() {
+        let root = tempdir().expect("temp store");
+        let store = NativeStore::new(root.path().to_path_buf()).expect("store init");
+        let _first = store
+            .observe(
+                "alpha resident snapshot".to_owned(),
+                "session-1".to_owned(),
+                "mmem".to_owned(),
+                "observation".to_owned(),
+                "observation".to_owned(),
+                serde_json::json!({}),
+            )
+            .expect("first observe");
+        assert_eq!(
+            store
+                .recall("beta", "mmem", 10, "full", false, false, None)
+                .expect("initial recall"),
+            "No matching observations found."
+        );
+
+        let second = store
+            .observe(
+                "beta appended after snapshot".to_owned(),
+                "session-1".to_owned(),
+                "mmem".to_owned(),
+                "observation".to_owned(),
+                "observation".to_owned(),
+                serde_json::json!({}),
+            )
+            .expect("second observe");
+        let refreshed = store
+            .recall("beta", "mmem", 10, "full", false, false, None)
+            .expect("refreshed recall");
+        assert!(refreshed.contains(&second));
+
+        store
+            .invalidate(&second, "test status refresh", "", "tester")
+            .expect("invalidate appended unit");
+        let hidden = store
+            .recall("beta", "mmem", 10, "full", false, false, None)
+            .expect("status-refreshed recall");
+        assert!(!hidden.contains(&second));
     }
 
     #[test]
