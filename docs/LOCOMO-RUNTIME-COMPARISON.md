@@ -156,18 +156,25 @@ The Python reference uses the same 0.55 lexical / 0.45 dense min-max fusion.
 | Python matched BM25+dense | **48.99%** | **63.11%** | **46.51%** | **68.71%** |
 | Rust mmap BM25+dense | 48.73% | 62.72% | 46.24% | 68.30% |
 
-The quality delta is small and within the intended format-only parity gate.
-Rust's native warm p50 is **508.9 ms** and p95 **532.5 ms**, versus the
-historical pre-mmap Rust p50 **631.8 ms** and p95 **686.4 ms**. The first
-recall (model load plus dense build) is 50.89 s; a fresh host process reading
-the published mmap artifact takes 10.95 s for its first recall.
+The quality delta is small and the matched mmap format gate passed. The final
+Rust native warm p50 is **210.5 ms**, p95 **649.5 ms**, and mean **340.1 ms**;
+the matched heap run is 210.9/654.3/339.9 ms. The p95 tail is therefore shared
+OpenVINO/MCP runtime variance rather than an mmap-only regression. The first
+recall (model load plus dense build) is 55.58 s; a fresh host process reading
+the published mmap artifact takes 10.39 s for its first recall.
 
 The shared artifact is 24.3 MB: 24.09 MB vector payload plus 0.21 MB IDs and
 manifest data, versus the historical 71.8 MiB Rust JSON dense artifact. The
-process-tree sample reports 1.86 GB peak working set and 2.36 GB private bytes
-for the OpenVINO host/worker; mapped vector payload is reported separately.
-This memory figure includes the model worker and is not directly comparable to
+summed process-tree sample reports 1.886 GB peak working set and 2.393 GB
+private bytes for the OpenVINO host/worker, versus 1.885 GB and 2.422 GB in the
+matched heap run. The 24.09 MB mapped vector figure is on-disk artifact bytes,
+not resident mapped pages; mapped-file residency is not claimed by this run.
+The memory totals include the model worker and are not directly comparable to
 the vector-file size.
+
+The machine-readable result records `gate.passed=true` for the mmap format
+gate and a separate `cutover_gate.passed=false`: the shared format is accepted,
+but Python remains the faster/quality oracle for now (Python p50 25.1 ms).
 
 The full raw comparison, including provenance, SHA-256 inputs/binary,
 fresh-process boundary, RSS samples and per-query metrics, is in
@@ -175,29 +182,30 @@ fresh-process boundary, RSS samples and per-query metrics, is in
 
 ## Decision and next steps
 
-Do not make Rust native the default retrieval backend yet. The quality signal
-is encouraging, but the current warm latency is too high for the daily memory
-workflow and the native path still lacks hierarchy/graph parity.
+Do not make Rust native the default retrieval backend yet. The shared mmap
+format is now validated, but Python remains much faster in the matched dense
+reference and the native path still lacks hierarchy/graph parity.
 
 Recommended sequence:
 
 1. Port or bridge graph, hierarchy, temporal filtering, and evidence closure
    into the native path, then repeat the full LoCoMo benchmark.
-2. Add candidate-first retrieval or a vectorized dense kernel only if the
-   daily warm-latency target requires it; preserve the matched quality gate.
+2. Add candidate-first retrieval or a vectorized dense kernel to close the
+   remaining daily warm-latency gap; preserve the separate format and quality
+   gates.
 3. Add append segments/compaction only when growth benchmarks prove that full
    generation rebuilds are the limiting cost.
 
 Suggested cutover gate for the next run: Rust warm p50 at or below the Python
 baseline, with Recall@10 and Hit@10 no lower than the Python oracle, while
-preserving the current nDCG/MRR advantage.
+preserving the current nDCG/MRR parity.
 
 ## Reproducibility notes
 
 The benchmark used isolated roots under `.temp/` and did not modify the active
-Codex memory store. The raw comparison artifact was retained at
-`.temp/locomo-compare-run/result.json` during the run; generated corpus/index
-directories and the scratch harness were removed afterward.
+Codex memory store. The reproducible harness is committed at
+`tools/benchmarks/locomo_phase3_bm25.py`; generated corpus/index directories
+remain scratch-only and the committed result is linked above.
 
 This result is a single full-dataset run. It is suitable for architecture
 direction, not for confidence intervals or final production SLO claims.
