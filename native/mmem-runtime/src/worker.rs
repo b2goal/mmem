@@ -1,0 +1,174 @@
+use crate::protocol::{decode, encode, WorkerRequest, WorkerResponse};
+use serde_json::json;
+use std::io;
+use std::net::TcpListener;
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+pub struct WorkerClient {
+    socket: zmq::Socket,
+    child: Child,
+    model_identity: String,
+}
+
+impl WorkerClient {
+    pub fn spawn(
+        python: &str,
+        model_identity: &str,
+        startup_timeout: Duration,
+    ) -> Result<Self, String> {
+        let port = reserve_port().map_err(|err| format!("reserve worker port: {err}"))?;
+        let endpoint = format!("tcp://127.0.0.1:{port}");
+        let nonce = Uuid::new_v4().to_string();
+
+        let child = Command::new(python)
+            .args([
+                "-m",
+                "mmem.model_worker",
+                "--endpoint",
+                &endpoint,
+                "--nonce",
+                &nonce,
+            ])
+            .env("MMEM_WORKER_NONCE", &nonce)
+            .env("MMEM_PROTOCOL_VERSION", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| format!("spawn Python model worker: {err}"))?;
+
+        let context = zmq::Context::new();
+        let socket = context
+            .socket(zmq::DEALER)
+            .map_err(|err| format!("create ZeroMQ DEALER: {err}"))?;
+        socket
+            .set_identity(format!("mmem-host-{}", Uuid::new_v4()).as_bytes())
+            .map_err(|err| format!("set ZeroMQ identity: {err}"))?;
+        socket
+            .set_linger(0)
+            .map_err(|err| format!("set ZeroMQ linger: {err}"))?;
+        socket
+            .set_sndtimeo(250)
+            .map_err(|err| format!("set ZeroMQ send timeout: {err}"))?;
+        socket
+            .set_rcvtimeo(250)
+            .map_err(|err| format!("set ZeroMQ receive timeout: {err}"))?;
+        socket
+            .connect(&endpoint)
+            .map_err(|err| format!("connect ZeroMQ worker endpoint: {err}"))?;
+
+        let mut client = Self {
+            socket,
+            child,
+            model_identity: model_identity.to_owned(),
+        };
+        let deadline = Instant::now() + startup_timeout;
+        loop {
+            match client.exchange(WorkerRequest::new(
+                "hello",
+                model_identity,
+                json!({"nonce": nonce}),
+            )) {
+                Ok(response) if response.ok => {
+                    if response.version() != 1 {
+                        return Err("worker protocol version mismatch".to_owned());
+                    }
+                    client
+                        .socket
+                        .set_sndtimeo(120_000)
+                        .map_err(|err| format!("set ZeroMQ request timeout: {err}"))?;
+                    client
+                        .socket
+                        .set_rcvtimeo(120_000)
+                        .map_err(|err| format!("set ZeroMQ response timeout: {err}"))?;
+                    return Ok(client);
+                }
+                Ok(response) => return Err(response.error.unwrap_or_else(|| "worker hello failed".to_owned())),
+                Err(err) if Instant::now() < deadline => {
+                    if let Ok(Some(status)) = client.child.try_wait() {
+                        return Err(format!("worker exited during startup: {status}"));
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(err) => {
+                    let _ = client.child.kill();
+                    let _ = client.child.wait();
+                    return Err(format!("worker hello timeout: {err}"));
+                }
+            }
+        }
+    }
+
+    pub fn embed(&mut self, texts: Vec<String>) -> Result<WorkerResponse, String> {
+        self.exchange(WorkerRequest::new(
+            "embed",
+            &self.model_identity,
+            json!({"kind": "inline", "texts": texts}),
+        ))
+    }
+
+    pub fn shutdown(mut self, grace: Duration) {
+        let timeout_ms = grace.as_millis().min(i32::MAX as u128) as i32;
+        let _ = self.socket.set_sndtimeo(timeout_ms);
+        let _ = self.socket.set_rcvtimeo(timeout_ms);
+        let _ = self.exchange(WorkerRequest::new(
+            "shutdown",
+            &self.model_identity,
+            json!({}),
+        ));
+        reap_child(&mut self.child, grace);
+    }
+
+    fn exchange(&mut self, request: WorkerRequest) -> Result<WorkerResponse, String> {
+        let request_id = request.request_id.clone();
+        let encoded = encode(&request)?;
+        self.socket
+            .send(encoded, 0)
+            .map_err(|err| format!("ZeroMQ send failed: {err}"))?;
+        let response = self
+            .socket
+            .recv_bytes(0)
+            .map_err(|err| format!("ZeroMQ receive failed: {err}"))?;
+        let response: WorkerResponse = decode(&response)?;
+        if response.request_id != request_id {
+            return Err(format!(
+                "worker response id mismatch: expected {request_id}, got {}",
+                response.request_id
+            ));
+        }
+        Ok(response)
+    }
+}
+
+impl WorkerResponse {
+    fn version(&self) -> u8 {
+        self.version
+    }
+}
+
+impl Drop for WorkerClient {
+    fn drop(&mut self) {
+        reap_child(&mut self.child, Duration::from_millis(250));
+    }
+}
+
+fn reserve_port() -> io::Result<u16> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    Ok(listener.local_addr()?.port())
+}
+
+fn reap_child(child: &mut Child, grace: Duration) {
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => thread::sleep(Duration::from_millis(25)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}

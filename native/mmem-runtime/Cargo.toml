@@ -1,0 +1,18 @@
+[package]
+name = "mmem-runtime"
+version = "0.1.0"
+edition = "2021"
+description = "Lifecycle proof for the mmem Rust host and Python model worker"
+license = "MIT"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive", "env"] }
+rmp-serde = "1.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+uuid = { version = "1.10", features = ["v4"] }
+zmq = { version = "0.10", features = ["vendored"] }
+
+[[bin]]
+name = "mmem"
+path = "src/main.rs"
