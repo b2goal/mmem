@@ -704,6 +704,15 @@ def run_benchmark(
         if proc is not None:
             if proc.stdin is not None:
                 proc.stdin.close()
+            subprocess.run(
+                [str(binary), "--home", str(home), "stop"],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
             proc.terminate()
             proc.wait(timeout=15)
         shutil.rmtree(root, ignore_errors=True)
