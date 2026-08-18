@@ -227,6 +227,52 @@ def test_mcp_create_server_injects_service() -> None:
     assert calls == []  # no module-level service was constructed at import
 
 
+def test_mcp_write_tools_persist_observe_and_curated_save(store: TraceStore) -> None:
+    server = _make_mcp_server(store)
+
+    observed = json.loads(
+        _call_tool_text(
+            server,
+            "memory_observe",
+            {
+                "content": "Cursor hook observed a successful pytest run",
+                "project": "demo",
+                "session_id": "mcp-session",
+                "hook_type": "post_tool_use",
+                "metadata_json": json.dumps({"tool_name": "Shell", "exit_code": 0}),
+            },
+        )
+    )
+    saved = json.loads(
+        _call_tool_text(
+            server,
+            "memory_save",
+            {
+                "content": "Use MCP memory_save for curated architectural decisions",
+                "project": "demo",
+                "session_id": "mcp-session",
+                "type": "architecture",
+                "concepts": "mcp, hooks",
+            },
+        )
+    )
+
+    assert observed["observation_id"]
+    assert saved["observation_id"]
+    units = {unit.id: unit for unit in store.load_units(project="demo")}
+    assert units[observed["observation_id"]].hook_type == "post_tool_use"
+    assert units[saved["observation_id"]].source_type == "curated"
+    assert units[saved["observation_id"]].metadata["memory_type"] == "architecture"
+
+
+def test_mcp_tool_schemas_are_object_roots_and_deterministic(store: TraceStore) -> None:
+    server = _make_mcp_server(store)
+    tools = server._tool_manager.list_tools()
+    names = [tool.name for tool in tools]
+    assert names == sorted(names)
+    assert all(tool.parameters.get("type") == "object" for tool in tools)
+
+
 # ---------------- JIT curation prompt (replaces curate-on-recall skill) ----------------
 
 def _call_tool_text(server, name: str, arguments: dict) -> str:

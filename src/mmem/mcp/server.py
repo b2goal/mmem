@@ -265,7 +265,11 @@ def create_server(service=None) -> MCPServer:
         """Debug graph/hierarchy index stats and routing state for a query."""
         return service.explain(query=query, project=project)
 
-    return server
+    # The SDK preserves registration order. Rebuild the server with the
+    # registered Tool objects sorted so tools/list remains deterministic even
+    # when the function definitions above are reorganized.
+    ordered_tools = sorted(server._tool_manager.list_tools(), key=lambda tool: tool.name)
+    return MCPServer("mmem", tools=ordered_tools)
 
 
 def main() -> None:
