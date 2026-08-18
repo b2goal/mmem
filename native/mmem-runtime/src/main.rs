@@ -1,9 +1,9 @@
-mod host;
 mod hook;
+mod host;
 mod mcp;
 mod paths;
-mod protocol;
 mod process_owner;
+mod protocol;
 mod store;
 mod worker;
 
@@ -16,7 +16,11 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 #[derive(Debug, Parser)]
-#[command(name = "mmem", version, about = "mmem Rust host, MCP, and hook runtime")]
+#[command(
+    name = "mmem",
+    version,
+    about = "mmem Rust host, MCP, and hook runtime"
+)]
 struct Cli {
     #[arg(long, global = true, env = "MMEM_HOME")]
     home: Option<PathBuf>,
@@ -43,7 +47,11 @@ enum Command {
     /// Run the native MCP stdio adapter.
     Mcp,
     /// Run one fail-open lifecycle hook from stdin.
-    Hook,
+    Hook {
+        /// Replay records retained by the fail-open hook DLQ.
+        #[arg(long)]
+        drain: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -71,31 +79,60 @@ fn run(cli: Cli) -> Result<(), String> {
         ),
         Command::Embed { texts } => {
             ensure(&home, Duration::from_secs(30))?;
-            let _ = send(&home, control_request("lease_acquire", json!({})))?;
+            let lease = send(&home, control_request("lease_acquire", json!({})))?;
+            let lease_id = lease
+                .payload
+                .get("lease_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned();
             let response = send(&home, control_request("embed", json!({"texts": texts})))?;
-            let _ = send(&home, control_request("lease_release", json!({}))); 
+            let _ = send(
+                &home,
+                control_request("lease_release", json!({"lease_id": lease_id})),
+            );
             if !response.ok {
                 return Err(response.error.unwrap_or_else(|| "embed failed".to_owned()));
             }
-            println!("{}", serde_json::to_string(&response.payload).map_err(|err| format!("encode embed result: {err}"))?);
+            println!(
+                "{}",
+                serde_json::to_string(&response.payload)
+                    .map_err(|err| format!("encode embed result: {err}"))?
+            );
             Ok(())
         }
         Command::Doctor => {
             let payload = match send(&home, control_request("health", json!({}))) {
-                Ok(response) => json!({"home": home, "host": response.payload, "reachable": response.ok}),
-                Err(error) => json!({"home": home, "host": null, "reachable": false, "error": error}),
+                Ok(response) => {
+                    json!({"home": home, "host": response.payload, "reachable": response.ok})
+                }
+                Err(error) => {
+                    json!({"home": home, "host": null, "reachable": false, "error": error})
+                }
             };
-            println!("{}", serde_json::to_string_pretty(&payload).map_err(|err| format!("encode doctor result: {err}"))?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload)
+                    .map_err(|err| format!("encode doctor result: {err}"))?
+            );
             Ok(())
         }
         Command::Stop => {
             let response = send(&home, control_request("stop", json!({})))?;
             if !response.ok {
-                return Err(response.error.unwrap_or_else(|| "host stop failed".to_owned()));
+                return Err(response
+                    .error
+                    .unwrap_or_else(|| "host stop failed".to_owned()));
             }
             Ok(())
         }
         Command::Mcp => mcp::run(&home),
-        Command::Hook => hook::run(&home),
+        Command::Hook { drain } => {
+            if drain {
+                hook::drain(&home)
+            } else {
+                hook::run(&home)
+            }
+        }
     }
 }

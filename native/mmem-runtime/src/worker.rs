@@ -1,5 +1,5 @@
-use crate::protocol::{decode, encode, WorkerRequest, WorkerResponse};
 use crate::process_owner::ProcessOwner;
+use crate::protocol::{decode, encode, WorkerRequest, WorkerResponse};
 use serde_json::json;
 use std::io;
 use std::net::TcpListener;
@@ -38,7 +38,8 @@ impl WorkerClient {
             .env("MMEM_PROTOCOL_VERSION", "1")
             .env(
                 "MMEM_WORKER_BACKEND",
-                std::env::var("MMEM_RUNTIME_WORKER_BACKEND").unwrap_or_else(|_| "openvino".to_owned()),
+                std::env::var("MMEM_RUNTIME_WORKER_BACKEND")
+                    .unwrap_or_else(|_| "openvino".to_owned()),
             )
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -96,17 +97,23 @@ impl WorkerClient {
                     if response.version() != 1 {
                         return Err("worker protocol version mismatch".to_owned());
                     }
-                    client
-                        .socket
-                        .set_sndtimeo(120_000)
-                        .map_err(|err| format!("set ZeroMQ request timeout: {err}"))?;
-                    client
-                        .socket
-                        .set_rcvtimeo(120_000)
-                        .map_err(|err| format!("set ZeroMQ response timeout: {err}"))?;
+                    let actual_identity = response
+                        .payload
+                        .get("model_identity")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    if actual_identity != model_identity {
+                        return Err(format!(
+                            "worker model identity mismatch: expected {model_identity}, got {actual_identity}"
+                        ));
+                    }
                     return Ok(client);
                 }
-                Ok(response) => return Err(response.error.unwrap_or_else(|| "worker hello failed".to_owned())),
+                Ok(response) => {
+                    return Err(response
+                        .error
+                        .unwrap_or_else(|| "worker hello failed".to_owned()))
+                }
                 Err(_err) if Instant::now() < deadline => {
                     debug_log(&format!("worker hello retry: {_err}"));
                     if let Ok(Some(status)) = client.child.try_wait() {
@@ -124,14 +131,36 @@ impl WorkerClient {
     }
 
     pub fn embed(&mut self, texts: Vec<String>) -> Result<WorkerResponse, String> {
+        let request = WorkerRequest::new(
+            "embed",
+            &self.model_identity,
+            json!({"kind": "inline", "texts": texts}),
+        )
+        .with_deadline_ms(worker_deadline_ms());
+        let request_id = request.request_id.clone();
+        match self.exchange(request, Duration::from_millis(worker_deadline_ms())) {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                let _ = self.cancel(&request_id);
+                Err(error)
+            }
+        }
+    }
+
+    pub fn cancel(&mut self, target_request_id: &str) -> Result<WorkerResponse, String> {
         self.exchange(
             WorkerRequest::new(
-                "embed",
+                "cancel",
                 &self.model_identity,
-                json!({"kind": "inline", "texts": texts}),
-            ),
-            Duration::from_secs(120),
+                json!({"request_id": target_request_id}),
+            )
+            .with_deadline_ms(1_000),
+            Duration::from_secs(1),
         )
+    }
+
+    pub fn model_identity(&self) -> &str {
+        &self.model_identity
     }
 
     pub fn shutdown(mut self, grace: Duration) {
@@ -145,9 +174,20 @@ impl WorkerClient {
         reap_child(&mut self.child, grace);
     }
 
-    fn exchange(&mut self, request: WorkerRequest, wait: Duration) -> Result<WorkerResponse, String> {
+    fn exchange(
+        &mut self,
+        request: WorkerRequest,
+        wait: Duration,
+    ) -> Result<WorkerResponse, String> {
         let request_id = request.request_id.clone();
         let encoded = encode(&request)?;
+        let timeout_ms = wait.as_millis().clamp(1, i32::MAX as u128) as i32;
+        self.socket
+            .set_sndtimeo(timeout_ms)
+            .map_err(|err| format!("set ZeroMQ send timeout: {err}"))?;
+        self.socket
+            .set_rcvtimeo(timeout_ms.min(1_000))
+            .map_err(|err| format!("set ZeroMQ receive timeout: {err}"))?;
         self.socket
             .send(encoded, 0)
             .map_err(|err| format!("ZeroMQ send failed: {err}"))?;
@@ -207,4 +247,12 @@ fn debug_log(message: &str) {
     if std::env::var_os("MMEM_RUNTIME_DEBUG").is_some() {
         eprintln!("[mmem-runtime] {message}");
     }
+}
+
+fn worker_deadline_ms() -> u64 {
+    std::env::var("MMEM_WORKER_DEADLINE_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(120_000)
 }

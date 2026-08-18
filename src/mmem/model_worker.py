@@ -12,10 +12,14 @@ import argparse
 import hashlib
 import math
 import os
+from concurrent.futures import ThreadPoolExecutor
+from time import monotonic
 from typing import Any
 
 PROTOCOL_VERSION = 1
 DIMENSION = 4
+DEFAULT_MODEL = "xuanthanh318/bge-m3-int4-asym-g64-openvino"
+DEFAULT_REVISION = "279093c2c54368c7da526d2dd79802141f8b34f6"
 
 
 def _vector_for_text(text: str) -> list[float]:
@@ -55,14 +59,17 @@ def _get_backend() -> Any:
     return _backend
 
 
-def _model_identity(request: dict[str, Any]) -> str:
+def _model_identity() -> str:
     backend_name = _backend_name()
     if backend_name == "fixed":
         return "fixed/hash/v1"
-    requested = request.get("model_identity")
-    if isinstance(requested, str) and requested:
-        return requested
-    return os.environ.get("MMEM_EMBED_MODEL", "xuanthanh318/bge-m3-int4-asym-g64-openvino")
+    model = os.environ.get("MMEM_EMBED_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
+    revision = (
+        os.environ.get("MMEM_EMBED_MODEL_REVISION", "").strip()
+        or os.environ.get("MMEM_OV_MODEL_REVISION", "").strip()
+        or (DEFAULT_REVISION if model == DEFAULT_MODEL else "unversioned")
+    )
+    return f"{backend_name}/{model}/{revision}"
 
 
 def _dimension() -> int:
@@ -90,13 +97,20 @@ def _handle(request: dict[str, Any], nonce: str) -> tuple[dict[str, Any], bool]:
         request_nonce = (request.get("payload") or {}).get("nonce")
         if request_nonce != nonce:
             return _response(request, ok=False, error="worker nonce mismatch"), False
+        actual_identity = _model_identity()
+        if request.get("model_identity") != actual_identity:
+            return _response(
+                request,
+                ok=False,
+                error=f"worker model identity mismatch: expected {actual_identity}",
+            ), False
         return _response(
             request,
             ok=True,
             payload={
                 "service": "mmem-python-worker",
                 "capabilities": ["hello", "health", "warmup", "embed", "cancel", "shutdown"],
-                "model_identity": _model_identity(request),
+                "model_identity": actual_identity,
                 "backend": _backend_name(),
             },
         ), False
@@ -144,22 +158,83 @@ def run(endpoint: str, nonce: str) -> int:
     socket = context.socket(zmq.ROUTER)
     socket.setsockopt(zmq.LINGER, 0)
     socket.bind(endpoint)
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mmem-inference")
+    active: dict[str, Any] | None = None
     try:
         while True:
+            if active is not None:
+                future = active["future"]
+                if future.done():
+                    try:
+                        response, should_stop = future.result()
+                    except Exception as exc:  # worker errors stay typed on the wire
+                        response, should_stop = _response(active["request"], ok=False, error=str(exc)), False
+                    if not active["suppressed"]:
+                        socket.send_multipart([active["identity"], msgpack.packb(response, use_bin_type=True)])
+                    active = None
+                    if should_stop:
+                        break
+                elif not active["deadline_sent"] and monotonic() >= active["deadline"]:
+                    active["deadline_sent"] = True
+                    active["suppressed"] = True
+                    timeout_response = _response(
+                        active["request"],
+                        ok=False,
+                        error="worker request deadline exceeded",
+                    )
+                    socket.send_multipart([active["identity"], msgpack.packb(timeout_response, use_bin_type=True)])
+
+            if socket.poll(50) == 0:
+                continue
             frames = socket.recv_multipart()
             if len(frames) < 2:
                 continue
             identity, body = frames[0], frames[-1]
             try:
                 request = msgpack.unpackb(body, raw=False)
+            except Exception as exc:
+                request = {"request_id": "unknown"}
+                response, should_stop = _response(request, ok=False, error=f"decode request failed: {exc}"), False
+                socket.send_multipart([identity, msgpack.packb(response, use_bin_type=True)])
+                continue
+
+            op = request.get("op")
+            if op == "cancel":
+                target = (request.get("payload") or {}).get("request_id")
+                matched = active is not None and target == active["request"].get("request_id")
+                if matched:
+                    active["suppressed"] = True
+                response = _response(request, ok=True, payload={"cancelled": bool(matched), "request_id": target})
+                socket.send_multipart([identity, msgpack.packb(response, use_bin_type=True)])
+                continue
+            if active is not None and op == "embed":
+                response = _response(request, ok=False, error="worker busy with another request")
+                socket.send_multipart([identity, msgpack.packb(response, use_bin_type=True)])
+                continue
+            if op == "embed":
+                deadline_ms = request.get("deadline_ms", 120_000)
+                try:
+                    deadline_ms = max(int(deadline_ms), 1)
+                except (TypeError, ValueError):
+                    deadline_ms = 120_000
+                active = {
+                    "identity": identity,
+                    "request": request,
+                    "future": executor.submit(_handle, request, nonce),
+                    "deadline": monotonic() + deadline_ms / 1000.0,
+                    "deadline_sent": False,
+                    "suppressed": False,
+                }
+                continue
+            try:
                 response, should_stop = _handle(request, nonce)
             except Exception as exc:  # worker errors stay typed on the wire
-                request = {"request_id": "unknown"}
                 response, should_stop = _response(request, ok=False, error=str(exc)), False
             socket.send_multipart([identity, msgpack.packb(response, use_bin_type=True)])
             if should_stop:
                 break
     finally:
+        executor.shutdown(wait=False, cancel_futures=True)
         socket.close(0)
         context.term()
     return 0

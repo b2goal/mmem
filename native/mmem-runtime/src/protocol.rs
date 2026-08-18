@@ -35,6 +35,11 @@ impl WorkerRequest {
             payload,
         }
     }
+
+    pub fn with_deadline_ms(mut self, deadline_ms: u64) -> Self {
+        self.deadline_ms = deadline_ms.max(1);
+        self
+    }
 }
 
 pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {

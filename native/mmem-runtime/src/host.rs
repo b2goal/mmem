@@ -3,6 +3,7 @@ use crate::store::{trim_token_budget, NativeStore};
 use crate::worker::WorkerClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -43,11 +44,12 @@ pub struct HostState {
     pub started: Instant,
     pub last_activity: Instant,
     pub last_model_activity: Option<Instant>,
-    pub active_leases: u32,
+    pub active_leases: HashMap<String, Instant>,
     pub in_flight: bool,
     pub stopping: bool,
     pub host_idle_ttl: Duration,
     pub model_idle_ttl: Duration,
+    pub lease_ttl: Duration,
     pub worker: Option<WorkerClient>,
     pub store: NativeStore,
     pub instance_id: String,
@@ -69,7 +71,8 @@ pub fn send(home: &Path, request: ControlRequest) -> Result<ControlResponse, Str
     stream
         .set_read_timeout(Some(Duration::from_secs(125)))
         .map_err(|err| format!("set host read timeout: {err}"))?;
-    let encoded = serde_json::to_vec(&request).map_err(|err| format!("encode control request: {err}"))?;
+    let encoded =
+        serde_json::to_vec(&request).map_err(|err| format!("encode control request: {err}"))?;
     stream
         .write_all(&encoded)
         .and_then(|_| stream.shutdown(Shutdown::Write))
@@ -94,7 +97,8 @@ pub fn ensure(home: &Path, timeout: Duration) -> Result<Locator, String> {
         }
 
         if try_acquire_lock(home)? {
-            let executable = std::env::current_exe().map_err(|err| format!("find mmem runtime: {err}"))?;
+            let executable =
+                std::env::current_exe().map_err(|err| format!("find mmem runtime: {err}"))?;
             if let Err(err) = CommandExt::spawn_host(&executable, home) {
                 let _ = remove_lock(home);
                 return Err(err);
@@ -123,7 +127,8 @@ pub fn run(
 ) -> Result<(), String> {
     let store = NativeStore::from_env()?;
     fs::create_dir_all(run_dir(home)).map_err(|err| format!("create runtime directory: {err}"))?;
-    let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|err| format!("bind host endpoint: {err}"))?;
+    let listener =
+        TcpListener::bind(("127.0.0.1", 0)).map_err(|err| format!("bind host endpoint: {err}"))?;
     listener
         .set_nonblocking(true)
         .map_err(|err| format!("set host listener mode: {err}"))?;
@@ -147,21 +152,24 @@ pub fn run(
         started: Instant::now(),
         last_activity: Instant::now(),
         last_model_activity: None,
-        active_leases: 0,
+        active_leases: HashMap::new(),
         in_flight: false,
         stopping: false,
         host_idle_ttl,
         model_idle_ttl,
+        lease_ttl: env_duration_secs("MMEM_LEASE_TTL_SECS", 30),
         worker: None,
         store,
         instance_id: locator.instance_id.clone(),
     };
 
     loop {
+        expire_leases(&mut state);
         match listener.accept() {
             Ok((mut stream, _)) => {
                 let response = handle_connection(&mut stream, &mut state, python);
-                let encoded = serde_json::to_vec(&response).map_err(|err| format!("encode host response: {err}"))?;
+                let encoded = serde_json::to_vec(&response)
+                    .map_err(|err| format!("encode host response: {err}"))?;
                 let _ = stream.write_all(&encoded);
                 let _ = stream.shutdown(Shutdown::Both);
             }
@@ -181,28 +189,54 @@ pub fn run(
     Ok(())
 }
 
-fn handle_connection(stream: &mut TcpStream, state: &mut HostState, python: &str) -> ControlResponse {
+fn handle_connection(
+    stream: &mut TcpStream,
+    state: &mut HostState,
+    python: &str,
+) -> ControlResponse {
     let mut body = Vec::new();
     let request_id = match stream.read_to_end(&mut body) {
         Ok(_) => "unknown".to_owned(),
-        Err(err) => return error_response("unknown".to_owned(), format!("read control request: {err}")),
+        Err(err) => {
+            return error_response("unknown".to_owned(), format!("read control request: {err}"))
+        }
     };
     let request: ControlRequest = match serde_json::from_slice(&body) {
         Ok(request) => request,
         Err(err) => return error_response(request_id, format!("invalid control request: {err}")),
     };
     if request.version != CONTROL_PROTOCOL_VERSION {
-        return error_response(request.request_id, "control protocol version mismatch".to_owned());
+        return error_response(
+            request.request_id,
+            "control protocol version mismatch".to_owned(),
+        );
     }
+    expire_leases(state);
     state.last_activity = Instant::now();
     match request.op.as_str() {
         "health" => ok_response(request.request_id, health_payload(state)),
         "lease_acquire" => {
-            state.active_leases += 1;
-            ok_response(request.request_id, health_payload(state))
+            let lease_id = string_or(&request.payload, "lease_id", &Uuid::new_v4().to_string());
+            state
+                .active_leases
+                .insert(lease_id.clone(), Instant::now() + state.lease_ttl);
+            ok_response(
+                request.request_id,
+                json!({
+                    "lease_id": lease_id,
+                    "lease_ttl_ms": state.lease_ttl.as_millis(),
+                    "health": health_payload(state),
+                }),
+            )
         }
         "lease_release" => {
-            state.active_leases = state.active_leases.saturating_sub(1);
+            if let Some(lease_id) = request.payload.get("lease_id").and_then(Value::as_str) {
+                state.active_leases.remove(lease_id);
+            } else if let Some(lease_id) = state.active_leases.keys().next().cloned() {
+                // Backwards compatibility for old shims. New callers always
+                // release by token so an unrelated lease cannot be removed.
+                state.active_leases.remove(&lease_id);
+            }
             ok_response(request.request_id, health_payload(state))
         }
         "stop" => {
@@ -216,18 +250,31 @@ fn handle_connection(stream: &mut TcpStream, state: &mut HostState, python: &str
         "memory_reactivate" => memory_reactivate(request.request_id, request.payload, state),
         "memory_sessions" => memory_sessions(request.request_id, request.payload, state),
         "memory_recall" => memory_recall(request.request_id, request.payload, state, python),
-        "memory_smart_search" => memory_smart_search(request.request_id, request.payload, state, python),
+        "memory_smart_search" => {
+            memory_smart_search(request.request_id, request.payload, state, python)
+        }
         "zeromem_explain" => zeromem_explain(request.request_id, request.payload, state),
         "index_rebuild" => index_rebuild(request.request_id, request.payload, state, python),
-        _ => error_response(request.request_id, format!("unknown host operation: {}", request.op)),
+        _ => error_response(
+            request.request_id,
+            format!("unknown host operation: {}", request.op),
+        ),
     }
 }
 
-fn embed(request_id: String, payload: Value, state: &mut HostState, python: &str) -> ControlResponse {
-    let texts = payload
-        .get("texts")
-        .and_then(Value::as_array)
-        .map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>());
+fn embed(
+    request_id: String,
+    payload: Value,
+    state: &mut HostState,
+    python: &str,
+) -> ControlResponse {
+    let texts = payload.get("texts").and_then(Value::as_array).map(|items| {
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    });
     let Some(texts) = texts else {
         return error_response(request_id, "embed payload requires texts[]".to_owned());
     };
@@ -237,7 +284,12 @@ fn embed(request_id: String, payload: Value, state: &mut HostState, python: &str
     let response = match result {
         Ok(()) => match state.worker.as_mut().expect("worker exists").embed(texts) {
             Ok(response) if response.ok => ok_response(request_id, response.payload),
-            Ok(response) => error_response(request_id, response.error.unwrap_or_else(|| "worker embed failed".to_owned())),
+            Ok(response) => error_response(
+                request_id,
+                response
+                    .error
+                    .unwrap_or_else(|| "worker embed failed".to_owned()),
+            ),
             Err(err) => {
                 shutdown_worker(state);
                 error_response(request_id, err)
@@ -246,15 +298,19 @@ fn embed(request_id: String, payload: Value, state: &mut HostState, python: &str
         Err(err) => error_response(request_id, err),
     };
     state.in_flight = false;
-    state.last_model_activity = Some(Instant::now());
     response
 }
 
 fn ensure_worker(state: &mut HostState, python: &str) -> Result<(), String> {
     if state.worker.is_none() {
         let model_identity = runtime_model_identity();
-        state.worker = Some(WorkerClient::spawn(python, &model_identity, Duration::from_secs(120))?);
+        state.worker = Some(WorkerClient::spawn(
+            python,
+            &model_identity,
+            Duration::from_secs(120),
+        )?);
     }
+    state.last_model_activity = Some(Instant::now());
     Ok(())
 }
 
@@ -265,7 +321,10 @@ fn memory_observe(request_id: String, payload: Value, state: &mut HostState) -> 
         string_field(&payload, "project"),
         string_or(&payload, "hook_type", "observation"),
         string_or(&payload, "source_type", "observation"),
-        payload.get("metadata").cloned().unwrap_or_else(|| json!({})),
+        payload
+            .get("metadata")
+            .cloned()
+            .unwrap_or_else(|| json!({})),
     );
     match result {
         Ok(observation_id) => ok_response(request_id, json!({"observation_id": observation_id})),
@@ -322,9 +381,18 @@ fn memory_sessions(request_id: String, payload: Value, state: &mut HostState) ->
     }
 }
 
-fn memory_recall(request_id: String, payload: Value, state: &mut HostState, python: &str) -> ControlResponse {
+fn memory_recall(
+    request_id: String,
+    payload: Value,
+    state: &mut HostState,
+    python: &str,
+) -> ControlResponse {
     let project = string_field(&payload, "project");
-    let use_dense = payload.get("dense").and_then(Value::as_bool).unwrap_or(true) && !project.is_empty();
+    let use_dense = payload
+        .get("dense")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+        && !project.is_empty();
     state.in_flight = true;
     let result = if use_dense {
         ensure_worker(state, python).and_then(|()| {
@@ -350,51 +418,97 @@ fn memory_recall(request_id: String, payload: Value, state: &mut HostState, pyth
         )
     };
     state.in_flight = false;
+    if use_dense {
+        state.last_model_activity = Some(Instant::now());
+    }
     match result {
-        Ok(result) => ok_response(request_id, json!({"result": trim_token_budget(result, i64_field(&payload, "token_budget", 0))})),
+        Ok(result) => ok_response(
+            request_id,
+            json!({"result": trim_token_budget(result, i64_field(&payload, "token_budget", 0))}),
+        ),
         Err(err) => error_response(request_id, err),
     }
 }
 
-fn memory_smart_search(request_id: String, payload: Value, state: &mut HostState, python: &str) -> ControlResponse {
+fn memory_smart_search(
+    request_id: String,
+    payload: Value,
+    state: &mut HostState,
+    python: &str,
+) -> ControlResponse {
     let project = string_field(&payload, "project");
-    let use_dense = payload.get("dense").and_then(Value::as_bool).unwrap_or(true) && !project.is_empty();
+    let use_dense = payload
+        .get("dense")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+        && !project.is_empty();
     state.in_flight = true;
     let result = if use_dense {
         ensure_worker(state, python).and_then(|()| {
             state.store.smart_search(
-                &string_field(&payload, "query"), &project, usize_field(&payload, "limit", 10),
-                &string_field(&payload, "expand_ids"), &string_or(&payload, "format", "full"), bool_field(&payload, "include_invalid"),
-                bool_field(&payload, "include_meta"), state.worker.as_mut(),
+                &string_field(&payload, "query"),
+                &project,
+                usize_field(&payload, "limit", 10),
+                &string_field(&payload, "expand_ids"),
+                &string_or(&payload, "format", "full"),
+                bool_field(&payload, "include_invalid"),
+                bool_field(&payload, "include_meta"),
+                state.worker.as_mut(),
             )
         })
     } else {
         state.store.smart_search(
-            &string_field(&payload, "query"), &project, usize_field(&payload, "limit", 10),
-            &string_field(&payload, "expand_ids"), &string_or(&payload, "format", "full"), bool_field(&payload, "include_invalid"),
-            bool_field(&payload, "include_meta"), None,
+            &string_field(&payload, "query"),
+            &project,
+            usize_field(&payload, "limit", 10),
+            &string_field(&payload, "expand_ids"),
+            &string_or(&payload, "format", "full"),
+            bool_field(&payload, "include_invalid"),
+            bool_field(&payload, "include_meta"),
+            None,
         )
     };
     state.in_flight = false;
+    if use_dense {
+        state.last_model_activity = Some(Instant::now());
+    }
     match result {
-        Ok(result) => ok_response(request_id, json!({"result": trim_token_budget(result, i64_field(&payload, "token_budget", 0))})),
+        Ok(result) => ok_response(
+            request_id,
+            json!({"result": trim_token_budget(result, i64_field(&payload, "token_budget", 0))}),
+        ),
         Err(err) => error_response(request_id, err),
     }
 }
 
 fn zeromem_explain(request_id: String, payload: Value, state: &mut HostState) -> ControlResponse {
-    match state.store.explain(&string_field(&payload, "project"), &string_field(&payload, "query")) {
+    match state.store.explain(
+        &string_field(&payload, "project"),
+        &string_field(&payload, "query"),
+    ) {
         Ok(result) => ok_response(request_id, json!({"result": result})),
         Err(err) => error_response(request_id, err),
     }
 }
 
-fn index_rebuild(request_id: String, payload: Value, state: &mut HostState, python: &str) -> ControlResponse {
+fn index_rebuild(
+    request_id: String,
+    payload: Value,
+    state: &mut HostState,
+    python: &str,
+) -> ControlResponse {
     let project = string_field(&payload, "project");
     if project.is_empty() {
         return error_response(request_id, "index rebuild requires project".to_owned());
     }
-    let result = ensure_worker(state, python).and_then(|()| state.store.rebuild_index(&project, state.worker.as_mut().expect("worker exists")));
+    state.in_flight = true;
+    let result = ensure_worker(state, python).and_then(|()| {
+        state
+            .store
+            .rebuild_index(&project, state.worker.as_mut().expect("worker exists"))
+    });
+    state.in_flight = false;
+    state.last_model_activity = Some(Instant::now());
     match result {
         Ok(result) => ok_response(request_id, json!({"result": result})),
         Err(err) => error_response(request_id, err),
@@ -402,12 +516,20 @@ fn index_rebuild(request_id: String, payload: Value, state: &mut HostState, pyth
 }
 
 fn string_field(payload: &Value, key: &str) -> String {
-    payload.get(key).and_then(Value::as_str).unwrap_or("").to_owned()
+    payload
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned()
 }
 
 fn string_or(payload: &Value, key: &str, fallback: &str) -> String {
     let value = string_field(payload, key);
-    if value.is_empty() { fallback.to_owned() } else { value }
+    if value.is_empty() {
+        fallback.to_owned()
+    } else {
+        value
+    }
 }
 
 fn bool_field(payload: &Value, key: &str) -> bool {
@@ -415,7 +537,11 @@ fn bool_field(payload: &Value, key: &str) -> bool {
 }
 
 fn usize_field(payload: &Value, key: &str, fallback: usize) -> usize {
-    payload.get(key).and_then(Value::as_u64).map(|value| value as usize).unwrap_or(fallback)
+    payload
+        .get(key)
+        .and_then(Value::as_u64)
+        .map(|value| value as usize)
+        .unwrap_or(fallback)
 }
 
 fn i64_field(payload: &Value, key: &str, fallback: i64) -> i64 {
@@ -430,7 +556,7 @@ fn health_payload(state: &HostState) -> Value {
         "state": if state.stopping { "draining" } else { "ready" },
         "pid": std::process::id(),
         "uptime_ms": state.started.elapsed().as_millis(),
-        "active_leases": state.active_leases,
+        "active_leases": state.active_leases.len(),
         "in_flight": state.in_flight,
         "worker_ready": state.worker.is_some(),
         "worker_backend": std::env::var("MMEM_RUNTIME_WORKER_BACKEND").unwrap_or_else(|_| "openvino".to_owned()),
@@ -438,16 +564,13 @@ fn health_payload(state: &HostState) -> Value {
 }
 
 fn runtime_model_identity() -> String {
-    if let Ok(identity) = std::env::var("MMEM_RUNTIME_MODEL_IDENTITY") {
-        if !identity.trim().is_empty() {
-            return identity;
-        }
-    }
-    if std::env::var("MMEM_RUNTIME_WORKER_BACKEND").unwrap_or_default() == "fixed" {
+    let backend =
+        std::env::var("MMEM_RUNTIME_WORKER_BACKEND").unwrap_or_else(|_| "openvino".to_owned());
+    if backend == "fixed" {
         return "fixed/hash/v1".to_owned();
     }
     format!(
-        "openvino/{}/{}",
+        "{backend}/{}/{}",
         std::env::var("MMEM_EMBED_MODEL")
             .unwrap_or_else(|_| "xuanthanh318/bge-m3-int4-asym-g64-openvino".to_owned()),
         std::env::var("MMEM_EMBED_MODEL_REVISION")
@@ -464,7 +587,7 @@ fn valid_health(locator: &Locator, response: &ControlResponse) -> bool {
 }
 
 fn maybe_unload_worker(state: &mut HostState) {
-    if state.in_flight || state.active_leases > 0 {
+    if state.in_flight || !state.active_leases.is_empty() {
         return;
     }
     if let Some(last) = state.last_model_activity {
@@ -476,7 +599,7 @@ fn maybe_unload_worker(state: &mut HostState) {
 
 fn host_expired(state: &HostState) -> bool {
     !state.stopping
-        && state.active_leases == 0
+        && state.active_leases.is_empty()
         && !state.in_flight
         && state.host_idle_ttl > Duration::ZERO
         && state.last_activity.elapsed() >= state.host_idle_ttl
@@ -524,7 +647,8 @@ fn write_locator(home: &Path, locator: &Locator) -> Result<(), String> {
     let dir = run_dir(home);
     fs::create_dir_all(&dir).map_err(|err| format!("create locator directory: {err}"))?;
     let temp = dir.join(format!("endpoint.{}.part", locator.instance_id));
-    let bytes = serde_json::to_vec_pretty(locator).map_err(|err| format!("encode locator: {err}"))?;
+    let bytes =
+        serde_json::to_vec_pretty(locator).map_err(|err| format!("encode locator: {err}"))?;
     fs::write(&temp, bytes).map_err(|err| format!("write locator: {err}"))?;
     fs::rename(&temp, locator_path(home)).map_err(|err| format!("publish locator: {err}"))
 }
@@ -545,17 +669,21 @@ fn remove_locator_if(path: &Path, instance_id: &str) -> Result<(), String> {
 }
 
 fn try_acquire_lock(home: &Path) -> Result<bool, String> {
-    fs::create_dir_all(run_dir(home)).map_err(|err| format!("create host lock directory: {err}"))?;
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(lock_path(home))
-    {
+    fs::create_dir_all(run_dir(home))
+        .map_err(|err| format!("create host lock directory: {err}"))?;
+    let path = lock_path(home);
+    match OpenOptions::new().write(true).create_new(true).open(&path) {
         Ok(mut file) => {
             let _ = writeln!(file, "{}", std::process::id());
             Ok(true)
         }
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            if lock_is_stale(&path) {
+                let _ = fs::remove_file(&path);
+                return try_acquire_lock(home);
+            }
+            Ok(false)
+        }
         Err(err) => Err(format!("create host lock: {err}")),
     }
 }
@@ -573,6 +701,27 @@ fn unix_seconds() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+fn expire_leases(state: &mut HostState) {
+    let now = Instant::now();
+    state.active_leases.retain(|_, deadline| *deadline > now);
+}
+
+fn env_duration_secs(name: &str, fallback: u64) -> Duration {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or_else(|| Duration::from_secs(fallback))
+}
+
+fn lock_is_stale(path: &Path) -> bool {
+    let ttl = env_duration_secs("MMEM_HOST_LOCK_TTL_SECS", 60);
+    match fs::metadata(path).and_then(|metadata| metadata.modified()) {
+        Ok(modified) => modified.elapsed().map(|age| age >= ttl).unwrap_or(false),
+        Err(_) => false,
+    }
 }
 
 struct CommandExt;
