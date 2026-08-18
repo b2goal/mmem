@@ -263,6 +263,50 @@ def process_memory(pid: int) -> dict[str, int] | None:
         ctypes.windll.kernel32.CloseHandle(handle)
 
 
+def process_tree_pids(roots: list[int]) -> list[int]:
+    if os.name != "nt":
+        return roots
+    import ctypes
+
+    class Entry(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", ctypes.c_ulong),
+            ("cntUsage", ctypes.c_ulong),
+            ("th32ProcessID", ctypes.c_ulong),
+            ("th32DefaultHeapID", ctypes.c_void_p),
+            ("th32ModuleID", ctypes.c_ulong),
+            ("cntThreads", ctypes.c_ulong),
+            ("th32ParentProcessID", ctypes.c_ulong),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", ctypes.c_ulong),
+            ("szExeFile", ctypes.c_wchar * 260),
+        ]
+
+    snapshot = ctypes.windll.kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+    if snapshot == -1:
+        return roots
+    try:
+        entry = Entry()
+        entry.dwSize = ctypes.sizeof(entry)
+        parents: dict[int, int] = {}
+        if ctypes.windll.kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
+            while True:
+                parents[int(entry.th32ProcessID)] = int(entry.th32ParentProcessID)
+                if not ctypes.windll.kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
+                    break
+        result = set(roots)
+        changed = True
+        while changed:
+            changed = False
+            for pid, parent in parents.items():
+                if parent in result and pid not in result:
+                    result.add(pid)
+                    changed = True
+        return sorted(result)
+    finally:
+        ctypes.windll.kernel32.CloseHandle(snapshot)
+
+
 def native_memory_snapshot(home: Path, proc: subprocess.Popen[str]) -> dict[str, Any]:
     pids = [proc.pid]
     locator_path = home / "run" / "endpoint.json"
@@ -271,6 +315,7 @@ def native_memory_snapshot(home: Path, proc: subprocess.Popen[str]) -> dict[str,
         pids.append(int(locator["pid"]))
     except (OSError, KeyError, TypeError, ValueError):
         pass
+    pids = process_tree_pids(list(dict.fromkeys(pids)))
     samples = [memory for pid in dict.fromkeys(pids) if (memory := process_memory(pid)) is not None]
     return {
         "processes": samples,
@@ -354,18 +399,21 @@ def run_benchmark(
             observation_ids[doc_id] = unit.id
         seed_ms = (time.perf_counter() - seed_start) * 1000
 
-        proc = subprocess.Popen(
-            [str(binary), "mcp"],
-            cwd=ROOT,
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-        )
+        def spawn_process() -> subprocess.Popen[str]:
+            return subprocess.Popen(
+                [str(binary), "mcp"],
+                cwd=ROOT,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+
+        proc = spawn_process()
 
         def call(request_id: int, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             if proc is None or proc.stdin is None or proc.stdout is None:
@@ -394,6 +442,29 @@ def run_benchmark(
         first_ms = (time.perf_counter() - first_start) * 1000
         request_id += 1
         memory_samples = [native_memory_snapshot(home, proc)]
+        fresh_reload_ms = None
+        if dense:
+            if proc.stdin is not None:
+                proc.stdin.close()
+            subprocess.run(
+                [str(binary), "--home", str(home), "stop"],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            proc.terminate()
+            proc.wait(timeout=15)
+            reload_start = time.perf_counter()
+            proc = spawn_process()
+            read_payload(call(request_id, "memory_recall", {
+                "query": queries[0][2], "project": "locomo", "dense": True, "limit": 10,
+            }))
+            fresh_reload_ms = (time.perf_counter() - reload_start) * 1000
+            request_id += 1
+            memory_samples.append(native_memory_snapshot(home, proc))
 
         timings: list[float] = []
         metrics = {
@@ -435,6 +506,7 @@ def run_benchmark(
             "excluded_queries": excluded,
             "seed_ms_excluded_from_recall": seed_ms,
             "first_recall_after_spawn_ms": first_ms,
+            "fresh_process_reload_ms": fresh_reload_ms,
             "latency_ms": {
                 "p50": timings[len(timings) // 2],
                 "p95": timings[int(len(timings) * 0.95)],
@@ -455,6 +527,16 @@ def run_benchmark(
                 "mapped_payload_bytes": dense_storage_stats(root)["vector_payload_bytes"],
             },
         }
+        if dense:
+            result["historical_pre_mmap_rust"] = {
+                "source": "docs/LOCOMO-RUNTIME-COMPARISON.md historical full comparison, 2026-08-18",
+                "nDCG10": 0.4871,
+                "recall10": 0.6268,
+                "mrr10": 0.4622,
+                "hit10": 0.6827,
+                "warm_p50_ms": 631.8,
+                "warm_p95_ms": 686.4,
+            }
         if python_reference:
             result["python_bm25_dense"] = run_python_bm25_dense(docs, doc_ids, queries, qrels)
         gate = compare_baseline(result, baseline) if baseline is not None else None
@@ -495,6 +577,7 @@ def run_benchmark(
             "measurement": {
                 "seed": "direct TraceStore append into an isolated SQLite/JSONL root; excluded from recall timings",
                 "first_recall": "request write through native MCP stdio until response; native process is spawned before timer",
+                "fresh_process_reload": "stop the first host, spawn a fresh native MCP/host process, then time one dense recall against the published mmap artifact",
                 "warm_queries": "same native MCP process, one request per query, after first recall; p50/p95/mean use response wall time",
                 "dense": dense,
                 "worker_backend": backend,
@@ -535,6 +618,7 @@ def main() -> int:
         "output": str(args.output.resolve()),
         "query_count": document["result"]["query_count"],
         "first_recall_after_spawn_ms": document["result"]["first_recall_after_spawn_ms"],
+        "fresh_process_reload_ms": document["result"].get("fresh_process_reload_ms"),
         "latency_ms": document["result"]["latency_ms"],
         "gate": document["gate"],
     }, indent=2))
