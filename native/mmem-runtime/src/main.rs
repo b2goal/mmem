@@ -16,7 +16,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 #[derive(Debug, Parser)]
-#[command(name = "mmem", version, about = "mmem Rust runtime lifecycle proof")]
+#[command(name = "mmem", version, about = "mmem Rust host, MCP, and hook runtime")]
 struct Cli {
     #[arg(long, global = true, env = "MMEM_HOME")]
     home: Option<PathBuf>,
@@ -40,9 +40,9 @@ enum Command {
     },
     Doctor,
     Stop,
-    /// Reserved for the later Rust MCP adapter phase.
+    /// Run the native MCP stdio adapter.
     Mcp,
-    /// Reserved for the later Rust hook adapter phase.
+    /// Run one fail-open lifecycle hook from stdin.
     Hook,
 }
 

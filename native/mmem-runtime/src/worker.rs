@@ -42,7 +42,11 @@ impl WorkerClient {
             )
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(if std::env::var_os("MMEM_RUNTIME_DEBUG").is_some() {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            })
             .spawn()
             .map_err(|err| format!("spawn Python model worker: {err}"))?;
 
