@@ -26,6 +26,8 @@ const MEMORY_TOOLS: [&str; 8] = [
     "memory_reactivate",
     "zeromem_explain",
 ];
+const DENSE_INDEX_VERSION: u8 = 2;
+const DENSE_NORMALIZATION: &str = "l2";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TraceUnit {
@@ -55,6 +57,7 @@ struct DenseIndex {
     version: u8,
     model_identity: String,
     dimension: usize,
+    normalization: String,
     vectors: HashMap<String, Vec<f32>>,
 }
 
@@ -134,7 +137,11 @@ impl NativeStore {
             content,
             hook_type,
             source_type,
-            metadata: if metadata.is_object() { metadata } else { json!({}) },
+            metadata: if metadata.is_object() {
+                metadata
+            } else {
+                json!({})
+            },
             seq: None,
             status: "active".to_owned(),
             superseded_by: None,
@@ -164,7 +171,11 @@ impl NativeStore {
         let project = project_slug(&project);
         let id = self.observe(
             content,
-            if session_id.is_empty() { "manual".to_owned() } else { session_id.clone() },
+            if session_id.is_empty() {
+                "manual".to_owned()
+            } else {
+                session_id.clone()
+            },
             project.clone(),
             "memory_save".to_owned(),
             "curated".to_owned(),
@@ -229,7 +240,8 @@ impl NativeStore {
             params![unit.session_id, unit.project],
         )
         .map_err(|err| format!("update trace sequence: {err}"))?;
-        tx.commit().map_err(|err| format!("commit trace append: {err}"))?;
+        tx.commit()
+            .map_err(|err| format!("commit trace append: {err}"))?;
         Ok(())
     }
 
@@ -261,7 +273,12 @@ impl NativeStore {
         )
     }
 
-    pub fn reactivate(&self, observation_id: &str, session_id: &str, reason: &str) -> Result<(), String> {
+    pub fn reactivate(
+        &self,
+        observation_id: &str,
+        session_id: &str,
+        reason: &str,
+    ) -> Result<(), String> {
         if self.find_project(observation_id)?.is_none() {
             return Err(format!("unknown observation_id: {observation_id}"));
         }
@@ -346,7 +363,11 @@ impl NativeStore {
         include_meta: bool,
         worker: Option<&mut WorkerClient>,
     ) -> Result<String, String> {
-        let project_filter = if project.is_empty() { None } else { Some(project_slug(project)) };
+        let project_filter = if project.is_empty() {
+            None
+        } else {
+            Some(project_slug(project))
+        };
         let units = self.load_units(project_filter.as_deref())?;
         let lexical = lexical_scores(query, &units);
         let dense = if let Some(worker) = worker {
@@ -355,7 +376,8 @@ impl NativeStore {
             HashMap::new()
         };
         let scores = fuse_scores(&lexical, &dense);
-        let unit_map: HashMap<String, TraceUnit> = units.iter().cloned().map(|u| (u.id.clone(), u)).collect();
+        let unit_map: HashMap<String, TraceUnit> =
+            units.iter().cloned().map(|u| (u.id.clone(), u)).collect();
         let mut ranked: Vec<ScoredUnit> = units
             .into_iter()
             .filter_map(|unit| {
@@ -369,10 +391,15 @@ impl NativeStore {
                 if score <= 0.0 {
                     return None;
                 }
-                Some(ScoredUnit { unit, score, supersedes: None, supersedes_reason: None })
+                Some(ScoredUnit {
+                    unit,
+                    score,
+                    supersedes: None,
+                    supersedes_reason: None,
+                })
             })
             .collect();
-        ranked.sort_by(|left, right| right.score.total_cmp(&left.score).then_with(|| left.unit.id.cmp(&right.unit.id)));
+        ranked.sort_by(|left, right| right.score.total_cmp(&left.score));
 
         if !include_invalid {
             let superseded = unit_map
@@ -409,7 +436,15 @@ impl NativeStore {
         include_meta: bool,
         worker: Option<&mut WorkerClient>,
     ) -> Result<String, String> {
-        let mut output = self.recall(query, project, limit, "full", include_invalid, include_meta, worker)?;
+        let mut output = self.recall(
+            query,
+            project,
+            limit,
+            "full",
+            include_invalid,
+            include_meta,
+            worker,
+        )?;
         if !expand_ids.trim().is_empty() && !project.is_empty() {
             let units = self.load_units(Some(&project_slug(project)))?;
             let existing: HashSet<String> = serde_json::from_str::<Value>(&output)
@@ -417,16 +452,26 @@ impl NativeStore {
                 .and_then(|value| value.as_array().cloned())
                 .unwrap_or_default()
                 .iter()
-                .filter_map(|item| item.get("observation_id").and_then(Value::as_str).map(str::to_owned))
+                .filter_map(|item| {
+                    item.get("observation_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
                 .collect();
             let mut hits: Vec<Value> = serde_json::from_str(&output).unwrap_or_default();
-            for wanted in expand_ids.split(',').map(str::trim).filter(|id| !id.is_empty()) {
+            for wanted in expand_ids
+                .split(',')
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
                 if existing.contains(wanted) {
                     continue;
                 }
                 if let Some(unit) = units.iter().find(|unit| unit.id == wanted) {
                     if !include_invalid && unit.status == "invalid" {
-                        return Err(format!("observation {wanted} is invalid; pass include_invalid=1 to inspect it"));
+                        return Err(format!(
+                            "observation {wanted} is invalid; pass include_invalid=1 to inspect it"
+                        ));
                     }
                     hits.push(json!({
                         "observation_id": unit.id,
@@ -453,11 +498,19 @@ impl NativeStore {
     }
 
     pub fn explain(&self, project: &str, query: &str) -> Result<String, String> {
-        let project_filter = if project.is_empty() { None } else { Some(project_slug(project)) };
+        let project_filter = if project.is_empty() {
+            None
+        } else {
+            Some(project_slug(project))
+        };
         let units = self.load_units(project_filter.as_deref())?;
         let dense_indexed = project_filter
             .as_deref()
-            .map(|name| self.read_dense_index(name).map(|index| index.vectors.len()).unwrap_or(0))
+            .map(|name| {
+                self.read_dense_index(name)
+                    .map(|index| index.vectors.len())
+                    .unwrap_or(0)
+            })
             .unwrap_or(0);
         let payload = json!({
             "backend": "rust-native",
@@ -497,15 +550,33 @@ impl NativeStore {
         let Some(project) = project else {
             return Ok(HashMap::new());
         };
-        let index = self.ensure_dense_index(project, units, worker)?;
+        let mut index = self.ensure_dense_index(project, units, worker)?;
         let response = worker.embed(vec![query.to_owned()])?;
         if !response.ok {
-            return Err(response.error.unwrap_or_else(|| "dense query failed".to_owned()));
+            return Err(response
+                .error
+                .unwrap_or_else(|| "dense query failed".to_owned()));
         }
         let query_vector: Vec<f32> = serde_json::from_value(
-            response.payload.get("vectors").and_then(|value| value.get(0)).cloned().unwrap_or(Value::Null),
+            response
+                .payload
+                .get("vectors")
+                .and_then(|value| value.get(0))
+                .cloned()
+                .unwrap_or(Value::Null),
         )
         .map_err(|err| format!("decode dense query: {err}"))?;
+        if index.dimension != query_vector.len() {
+            self.invalidate_dense_index(project)?;
+            index = self.ensure_dense_index(project, units, worker)?;
+        }
+        if index.dimension != query_vector.len() || !is_l2_normalized(&query_vector) {
+            return Err(format!(
+                "dense query vector contract mismatch: expected normalized dimension {}, got {}",
+                index.dimension,
+                query_vector.len()
+            ));
+        }
         let mut scores = HashMap::new();
         for unit in units {
             if let Some(vector) = index.vectors.get(&unit.id) {
@@ -521,24 +592,71 @@ impl NativeStore {
         units: &[TraceUnit],
         worker: &mut WorkerClient,
     ) -> Result<DenseIndex, String> {
-        let mut index = self.read_dense_index(project).unwrap_or_else(|_| DenseIndex {
-            version: 1,
-            model_identity: std::env::var("MMEM_RUNTIME_MODEL_IDENTITY").unwrap_or_else(|_| "openvino".to_owned()),
-            dimension: 0,
-            vectors: HashMap::new(),
-        });
-        let missing: Vec<&TraceUnit> = units.iter().filter(|unit| !index.vectors.contains_key(&unit.id)).collect();
+        let expected_identity = worker.model_identity().to_owned();
+        let mut index = match self.read_dense_index(project) {
+            Ok(index)
+                if index.version == DENSE_INDEX_VERSION
+                    && index.model_identity == expected_identity
+                    && index.normalization == DENSE_NORMALIZATION
+                    && (index.dimension == 0
+                        || index.vectors.values().all(|vector| {
+                            vector.len() == index.dimension && is_l2_normalized(vector)
+                        })) =>
+            {
+                index
+            }
+            _ => DenseIndex {
+                version: DENSE_INDEX_VERSION,
+                model_identity: expected_identity,
+                dimension: 0,
+                normalization: DENSE_NORMALIZATION.to_owned(),
+                vectors: HashMap::new(),
+            },
+        };
+        let current_ids: HashSet<String> = units.iter().map(|unit| unit.id.clone()).collect();
+        index.vectors.retain(|id, _| current_ids.contains(id));
+        let missing: Vec<&TraceUnit> = units
+            .iter()
+            .filter(|unit| !index.vectors.contains_key(&unit.id))
+            .collect();
         for chunk in missing.chunks(32) {
             let response = worker.embed(chunk.iter().map(|unit| unit.content.clone()).collect())?;
             if !response.ok {
-                return Err(response.error.unwrap_or_else(|| "dense index update failed".to_owned()));
+                return Err(response
+                    .error
+                    .unwrap_or_else(|| "dense index update failed".to_owned()));
             }
-            let vectors: Vec<Vec<f32>> = serde_json::from_value(response.payload.get("vectors").cloned().unwrap_or(Value::Null))
-                .map_err(|err| format!("decode dense index vectors: {err}"))?;
+            let vectors: Vec<Vec<f32>> = serde_json::from_value(
+                response
+                    .payload
+                    .get("vectors")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            )
+            .map_err(|err| format!("decode dense index vectors: {err}"))?;
             if vectors.len() != chunk.len() {
                 return Err("dense worker returned a vector count mismatch".to_owned());
             }
-            index.dimension = response.dimension.unwrap_or_else(|| vectors.first().map_or(0, Vec::len));
+            let dimension = response
+                .dimension
+                .unwrap_or_else(|| vectors.first().map_or(0, Vec::len));
+            if dimension == 0
+                || vectors
+                    .iter()
+                    .any(|vector| vector.len() != dimension || !is_l2_normalized(vector))
+            {
+                return Err(
+                    "dense worker returned vectors outside the normalized dimension contract"
+                        .to_owned(),
+                );
+            }
+            if index.dimension != 0 && index.dimension != dimension {
+                return Err(format!(
+                    "dense index dimension changed from {} to {}",
+                    index.dimension, dimension
+                ));
+            }
+            index.dimension = dimension;
             for (unit, vector) in chunk.iter().zip(vectors) {
                 index.vectors.insert(unit.id.clone(), vector);
             }
@@ -553,12 +671,22 @@ impl NativeStore {
         serde_json::from_slice(&bytes).map_err(|err| format!("decode dense index: {err}"))
     }
 
+    fn invalidate_dense_index(&self, project: &str) -> Result<(), String> {
+        let path = self.project_dir(project).join("rust_dense_index.json");
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(format!("remove stale dense index: {err}")),
+        }
+    }
+
     fn write_dense_index(&self, project: &str, index: &DenseIndex) -> Result<(), String> {
         let dir = self.project_dir(project);
         fs::create_dir_all(&dir).map_err(|err| format!("create dense index directory: {err}"))?;
         let path = dir.join("rust_dense_index.json");
         let temp = dir.join("rust_dense_index.json.part");
-        let bytes = serde_json::to_vec(index).map_err(|err| format!("encode dense index: {err}"))?;
+        let bytes =
+            serde_json::to_vec(index).map_err(|err| format!("encode dense index: {err}"))?;
         fs::write(&temp, bytes).map_err(|err| format!("write dense index: {err}"))?;
         fs::rename(&temp, path).map_err(|err| format!("publish dense index: {err}"))
     }
@@ -572,7 +700,11 @@ impl NativeStore {
             .map_err(|err| format!("read projects: {err}"))?
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
             .filter(|path| path.is_dir())
-            .filter(|path| project.map_or(true, |wanted| path.file_name().and_then(|name| name.to_str()) == Some(wanted)))
+            .filter(|path| {
+                project.map_or(true, |wanted| {
+                    path.file_name().and_then(|name| name.to_str()) == Some(wanted)
+                })
+            })
             .collect();
         project_dirs.sort();
         let statuses = self.statuses()?;
@@ -590,13 +722,15 @@ impl NativeStore {
                 .collect();
             files.sort();
             for file in files {
-                let reader = BufReader::new(File::open(&file).map_err(|err| format!("open trace: {err}"))?);
+                let reader =
+                    BufReader::new(File::open(&file).map_err(|err| format!("open trace: {err}"))?);
                 for line in reader.lines() {
                     let line = line.map_err(|err| format!("read trace: {err}"))?;
                     if line.trim().is_empty() {
                         continue;
                     }
-                    let mut unit: TraceUnit = serde_json::from_str(&line).map_err(|err| format!("decode trace unit: {err}"))?;
+                    let mut unit: TraceUnit = serde_json::from_str(&line)
+                        .map_err(|err| format!("decode trace unit: {err}"))?;
                     if unit.seq.is_none() {
                         let key = (unit.project.clone(), unit.session_id.clone());
                         let next = sequence.entry(key).or_insert(0);
@@ -620,7 +754,9 @@ impl NativeStore {
     fn statuses(&self) -> Result<HashMap<String, StatusRow>, String> {
         let conn = self.connection()?;
         let mut stmt = conn
-            .prepare("SELECT observation_id, status, superseded_by, invalidated_reason FROM unit_status")
+            .prepare(
+                "SELECT observation_id, status, superseded_by, invalidated_reason FROM unit_status",
+            )
             .map_err(|err| format!("prepare statuses: {err}"))?;
         let rows = stmt
             .query_map([], |row| {
@@ -643,7 +779,11 @@ impl NativeStore {
     }
 
     fn find_project(&self, observation_id: &str) -> Result<Option<String>, String> {
-        Ok(self.load_units(None)?.into_iter().find(|unit| unit.id == observation_id).map(|unit| unit.project))
+        Ok(self
+            .load_units(None)?
+            .into_iter()
+            .find(|unit| unit.id == observation_id)
+            .map(|unit| unit.project))
     }
 
     fn connection(&self) -> Result<Connection, String> {
@@ -654,7 +794,10 @@ impl NativeStore {
         Ok(conn)
     }
 
-    fn with_connection<T>(&self, action: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
+    fn with_connection<T>(
+        &self,
+        action: impl FnOnce(&Connection) -> Result<T, String>,
+    ) -> Result<T, String> {
         let path = self.root.join("mmem.db");
         let conn = Connection::open(path).map_err(|err| format!("open native db: {err}"))?;
         conn.busy_timeout(std::time::Duration::from_secs(30))
@@ -667,8 +810,14 @@ impl NativeStore {
     }
 
     fn trace_path(&self, project: &str, session_id: &str) -> PathBuf {
-        let session = if session_id.is_empty() { "no-session" } else { session_id };
-        self.project_dir(project).join("traces").join(format!("{}.jsonl", safe_component(session)))
+        let session = if session_id.is_empty() {
+            "no-session"
+        } else {
+            session_id
+        };
+        self.project_dir(project)
+            .join("traces")
+            .join(format!("{}.jsonl", safe_component(session)))
     }
 }
 
@@ -691,7 +840,10 @@ fn project_slug(project: &str) -> String {
     let value = if project.trim().is_empty() {
         std::env::current_dir()
             .ok()
-            .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+            .and_then(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
             .unwrap_or_else(|| "default".to_owned())
     } else {
         project.to_owned()
@@ -712,11 +864,20 @@ fn safe_component(value: &str) -> String {
         output = output.replace("..", "_");
     }
     let output = output.trim_matches(|ch| ch == '.' || ch == '_').to_owned();
-    if output.is_empty() { "default".to_owned() } else { output }
+    if output.is_empty() {
+        "default".to_owned()
+    } else {
+        output
+    }
 }
 
 fn split_csv(value: &str) -> Vec<String> {
-    value.split(',').map(str::trim).filter(|part| !part.is_empty()).map(str::to_owned).collect()
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 fn session_json(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
@@ -759,6 +920,24 @@ fn lexical_scores(query: &str, units: &[TraceUnit]) -> HashMap<String, f64> {
             *document_frequency.entry(token.clone()).or_default() += 1;
         }
     }
+    let k1 = 1.5;
+    let b = 0.75;
+    let epsilon = 0.25;
+    let mut idf = HashMap::new();
+    for (token, frequency) in &document_frequency {
+        let df = *frequency as f64;
+        idf.insert(token.clone(), ((n - df + 0.5) / (df + 0.5)).ln());
+    }
+    let average_idf = if idf.is_empty() {
+        0.0
+    } else {
+        idf.values().sum::<f64>() / idf.len() as f64
+    };
+    for value in idf.values_mut() {
+        if *value < 0.0 {
+            *value = epsilon * average_idf;
+        }
+    }
     let mut output = HashMap::new();
     for (unit, document) in units.iter().zip(documents) {
         let mut counts = HashMap::new();
@@ -771,10 +950,9 @@ fn lexical_scores(query: &str, units: &[TraceUnit]) -> HashMap<String, f64> {
             if tf == 0.0 {
                 continue;
             }
-            let df = *document_frequency.get(token).unwrap_or(&0) as f64;
-            let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
-            let denominator = tf + 1.2 * (1.0 - 0.75 + 0.75 * document.len() as f64 / avg_len.max(1.0));
-            score += idf * (tf * 2.2 / denominator);
+            let idf = *idf.get(token).unwrap_or(&0.0);
+            let denominator = tf + k1 * (1.0 - b + b * document.len() as f64 / avg_len.max(1.0));
+            score += idf * (tf * (k1 + 1.0) / denominator);
         }
         if score > 0.0 {
             output.insert(unit.id.clone(), score);
@@ -783,7 +961,10 @@ fn lexical_scores(query: &str, units: &[TraceUnit]) -> HashMap<String, f64> {
     if output.is_empty() {
         for unit in units {
             let tokens: HashSet<String> = tokenize(&unit.content).into_iter().collect();
-            let overlap = query_tokens.iter().filter(|token| tokens.contains(*token)).count() as f64;
+            let overlap = query_tokens
+                .iter()
+                .filter(|token| tokens.contains(*token))
+                .count() as f64;
             if overlap > 0.0 {
                 output.insert(unit.id.clone(), overlap);
             }
@@ -792,19 +973,37 @@ fn lexical_scores(query: &str, units: &[TraceUnit]) -> HashMap<String, f64> {
     output
 }
 
-fn fuse_scores(lexical: &HashMap<String, f64>, dense: &HashMap<String, f64>) -> HashMap<String, f64> {
+fn fuse_scores(
+    lexical: &HashMap<String, f64>,
+    dense: &HashMap<String, f64>,
+) -> HashMap<String, f64> {
     if dense.is_empty() {
         return lexical.clone();
     }
-    let lexical_max = lexical.values().copied().fold(0.0, f64::max).max(1e-9);
-    let dense_max = dense.values().copied().fold(0.0, f64::max).max(1e-9);
+    let lexical_norm = normalize_scores(lexical);
+    let dense_norm = normalize_scores(dense);
     let ids: HashSet<String> = lexical.keys().chain(dense.keys()).cloned().collect();
     ids.into_iter()
         .map(|id| {
-            let lexical_score = lexical.get(&id).copied().unwrap_or(0.0) / lexical_max;
-            let dense_score = dense.get(&id).copied().unwrap_or(0.0).max(0.0) / dense_max;
+            let lexical_score = lexical_norm.get(&id).copied().unwrap_or(0.0);
+            let dense_score = dense_norm.get(&id).copied().unwrap_or(0.0);
             (id, 0.55 * lexical_score + 0.45 * dense_score)
         })
+        .collect()
+}
+
+fn normalize_scores(scores: &HashMap<String, f64>) -> HashMap<String, f64> {
+    if scores.is_empty() {
+        return HashMap::new();
+    }
+    let minimum = scores.values().copied().fold(f64::INFINITY, f64::min);
+    let maximum = scores.values().copied().fold(f64::NEG_INFINITY, f64::max);
+    if maximum <= minimum {
+        return scores.keys().map(|key| (key.clone(), 1.0)).collect();
+    }
+    scores
+        .iter()
+        .map(|(key, value)| (key.clone(), (value - minimum) / (maximum - minimum)))
         .collect()
 }
 
@@ -812,12 +1011,28 @@ fn cosine(left: &[f32], right: &[f32]) -> f64 {
     if left.len() != right.len() {
         return 0.0;
     }
-    left.iter().zip(right).map(|(a, b)| (*a as f64) * (*b as f64)).sum()
+    left.iter()
+        .zip(right)
+        .map(|(a, b)| (*a as f64) * (*b as f64))
+        .sum()
+}
+
+fn is_l2_normalized(vector: &[f32]) -> bool {
+    let norm = vector
+        .iter()
+        .map(|value| (*value as f64) * (*value as f64))
+        .sum::<f64>()
+        .sqrt();
+    norm.is_finite() && (norm - 1.0).abs() <= 1e-3
 }
 
 fn is_meta_observation(content: &str) -> bool {
-    let Some(rest) = content.strip_prefix('[') else { return false };
-    let Some((tool, suffix)) = rest.split_once(']') else { return false };
+    let Some(rest) = content.strip_prefix('[') else {
+        return false;
+    };
+    let Some((tool, suffix)) = rest.split_once(']') else {
+        return false;
+    };
     suffix.starts_with(" args=") && MEMORY_TOOLS.contains(&tool.split("__").last().unwrap_or(tool))
 }
 
@@ -872,7 +1087,10 @@ fn format_values(values: Vec<Value>, format: &str) -> String {
         return values
             .iter()
             .map(|value| {
-                let id = value.get("observation_id").and_then(Value::as_str).unwrap_or("");
+                let id = value
+                    .get("observation_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
                 let score = value.get("score").and_then(Value::as_f64).unwrap_or(0.0);
                 let content = value.get("content").and_then(Value::as_str).unwrap_or("");
                 let short_id: String = id.chars().take(8).collect();
@@ -882,7 +1100,8 @@ fn format_values(values: Vec<Value>, format: &str) -> String {
             .collect::<Vec<_>>()
             .join("\n");
     }
-    serde_json::to_string_pretty(&values).unwrap_or_else(|_| "No matching observations found.".to_owned())
+    serde_json::to_string_pretty(&values)
+        .unwrap_or_else(|_| "No matching observations found.".to_owned())
 }
 
 fn status_summary(units: &[TraceUnit]) -> Value {
@@ -949,10 +1168,16 @@ mod tests {
         let hits: Vec<Value> = serde_json::from_str(&recalled).expect("JSON recall");
         assert_eq!(hits[0]["observation_id"], second);
         assert_eq!(hits[0]["source_type"], "curated");
-        store.invalidate(&first, "test invalidation", "", "tester").expect("invalidate");
-        let hidden = store.recall("trace store", "mmem", 10, "full", false, false, None).expect("hidden recall");
+        store
+            .invalidate(&first, "test invalidation", "", "tester")
+            .expect("invalidate");
+        let hidden = store
+            .recall("trace store", "mmem", 10, "full", false, false, None)
+            .expect("hidden recall");
         assert!(!hidden.contains(&first));
-        store.reactivate(&first, "tester", "undo test").expect("reactivate");
+        store
+            .reactivate(&first, "tester", "undo test")
+            .expect("reactivate");
         let sessions = store.sessions("mmem").expect("sessions");
         assert!(sessions.contains("session-1"));
     }
