@@ -48,6 +48,7 @@ pub struct HostState {
     pub host_idle_ttl: Duration,
     pub model_idle_ttl: Duration,
     pub worker: Option<WorkerClient>,
+    pub instance_id: String,
 }
 
 pub fn control_request(op: &str, payload: Value) -> ControlRequest {
@@ -83,7 +84,7 @@ pub fn ensure(home: &Path, timeout: Duration) -> Result<Locator, String> {
     loop {
         if let Some(locator) = read_locator(home)? {
             if let Ok(response) = send(home, control_request("health", json!({}))) {
-                if response.ok {
+                if valid_health(&locator, &response) {
                     return Ok(locator);
                 }
             }
@@ -92,13 +93,16 @@ pub fn ensure(home: &Path, timeout: Duration) -> Result<Locator, String> {
 
         if try_acquire_lock(home)? {
             let executable = std::env::current_exe().map_err(|err| format!("find mmem runtime: {err}"))?;
-            CommandExt::spawn_host(&executable, home)?;
+            if let Err(err) = CommandExt::spawn_host(&executable, home) {
+                let _ = remove_lock(home);
+                return Err(err);
+            }
         }
 
         while Instant::now() < deadline {
             if let Some(locator) = read_locator(home)? {
                 if let Ok(response) = send(home, control_request("health", json!({}))) {
-                    if response.ok {
+                    if valid_health(&locator, &response) {
                         return Ok(locator);
                     }
                 }
@@ -146,6 +150,7 @@ pub fn run(
         host_idle_ttl,
         model_idle_ttl,
         worker: None,
+        instance_id: locator.instance_id.clone(),
     };
 
     loop {
@@ -246,6 +251,7 @@ fn health_payload(state: &HostState) -> Value {
     json!({
         "service": "mmem-rust-host",
         "protocol_version": CONTROL_PROTOCOL_VERSION,
+        "instance_id": state.instance_id,
         "state": if state.stopping { "draining" } else { "ready" },
         "pid": std::process::id(),
         "uptime_ms": state.started.elapsed().as_millis(),
@@ -253,6 +259,14 @@ fn health_payload(state: &HostState) -> Value {
         "in_flight": state.in_flight,
         "worker_ready": state.worker.is_some(),
     })
+}
+
+fn valid_health(locator: &Locator, response: &ControlResponse) -> bool {
+    response.ok
+        && response.payload.get("service").and_then(Value::as_str) == Some("mmem-rust-host")
+        && response.payload.get("pid").and_then(Value::as_u64) == Some(locator.pid as u64)
+        && response.payload.get("instance_id").and_then(Value::as_str)
+            == Some(locator.instance_id.as_str())
 }
 
 fn maybe_unload_worker(state: &mut HostState) {
