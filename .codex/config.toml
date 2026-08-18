@@ -31,8 +31,8 @@ MMEM_EMBED_BACKEND = "openvino"
 MMEM_EMBED_MODEL = "xuanthanh318/bge-m3-int4-asym-g64-openvino"
 MMEM_EMBED_MODEL_REVISION = "279093c2c54368c7da526d2dd79802141f8b34f6"
 MMEM_OV_DEVICE = "GPU"
-MMEM_HOST_IDLE_TTL_SECS = "60"
-MMEM_MODEL_IDLE_TTL_SECS = "300"
+MMEM_HOST_IDLE_TTL_SECS = "600"
+MMEM_MODEL_IDLE_TTL_SECS = "600"
 
 [mcp_servers.mmem_native_canary.tools.memory_invalidate]
 approval_mode = "prompt"
