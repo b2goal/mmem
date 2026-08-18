@@ -266,7 +266,9 @@ def compare_dense_format_baseline(current: dict[str, Any], baseline_path: Path) 
     baseline_memory = baseline["memory"]
     if current_memory["peak_working_set_bytes"] > baseline_memory["peak_working_set_bytes"] * 1.10:
         failures.append("summed process-tree working set exceeds 1.10x matched heap baseline")
-    if current_memory["peak_private_bytes"] > baseline_memory["peak_private_bytes"] * 1.10:
+    current_private = current_memory.get("peak_private_bytes", current_memory["private_bytes"])
+    baseline_private = baseline_memory.get("peak_private_bytes", baseline_memory["private_bytes"])
+    if current_private > baseline_private * 1.10:
         failures.append("summed process-tree private bytes exceeds 1.10x matched heap baseline")
 
     current_storage = current["storage"]
@@ -283,7 +285,7 @@ def compare_dense_format_baseline(current: dict[str, Any], baseline_path: Path) 
             and current["fresh_process_reload_ms"] < baseline["fresh_process_reload_ms"]
         ),
         "summed_working_set": current_memory["peak_working_set_bytes"] < baseline_memory["peak_working_set_bytes"],
-        "summed_private_bytes": current_memory["peak_private_bytes"] < baseline_memory["peak_private_bytes"],
+        "summed_private_bytes": current_private < baseline_private,
     }
     if not any(improvements.values()):
         failures.append("mmap shows no cold-load or summed-RSS improvement over matched heap baseline")
@@ -623,6 +625,9 @@ def run_benchmark(
                     (sample["working_set_bytes"] for sample in memory_samples), default=0
                 ),
                 "private_bytes": max((sample["private_bytes"] for sample in memory_samples), default=0),
+                "peak_private_bytes": max(
+                    (sample["private_bytes"] for sample in memory_samples), default=0
+                ),
                 "mapped_file_bytes": storage_stats["vector_payload_bytes"],
                 "mapped_file_residency_bytes": None,
                 "accounting": "peak of summed current working/private bytes across the native process tree",
