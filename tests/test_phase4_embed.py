@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from mmem.config import dense_seed_in_retrieval, embed_model
+from mmem.config import DEFAULT_EMBED_MODEL_REVISION, dense_seed_in_retrieval, embed_model, embed_model_revision
 from mmem.embed import HashEmbeddingBackend, cosine_similarity, reset_embedder
 from mmem.embed.factory import create_embedder
 from mmem.index import DenseStore, ProjectIndexer
@@ -20,14 +20,24 @@ def _reset_embedder() -> None:
     reset_embedder()
 
 
-def test_embed_model_default_is_paper_faithful_bge_m3(monkeypatch) -> None:
+def test_embed_model_default_is_pinned_openvino_bge_m3(monkeypatch) -> None:
     monkeypatch.delenv("MMEM_EMBED_MODEL", raising=False)
-    assert embed_model() == "BAAI/bge-m3"
+    monkeypatch.delenv("MMEM_EMBED_MODEL_REVISION", raising=False)
+    monkeypatch.delenv("MMEM_OV_MODEL_REVISION", raising=False)
+    assert embed_model() == "xuanthanh318/bge-m3-int4-asym-g64-openvino"
+    assert embed_model_revision() == DEFAULT_EMBED_MODEL_REVISION
 
 
 def test_embed_model_override_wins(monkeypatch) -> None:
     monkeypatch.setenv("MMEM_EMBED_MODEL", "intfloat/multilingual-e5-small")
     assert embed_model() == "intfloat/multilingual-e5-small"
+    assert embed_model_revision() == ""
+
+
+def test_embed_model_revision_override_wins(monkeypatch) -> None:
+    monkeypatch.setenv("MMEM_EMBED_MODEL", "custom/model")
+    monkeypatch.setenv("MMEM_EMBED_MODEL_REVISION", "abc123")
+    assert embed_model_revision() == "abc123"
 
 
 def test_dense_seed_on_for_auto_backend(monkeypatch) -> None:

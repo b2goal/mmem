@@ -10,6 +10,9 @@ from pathlib import Path
 # project/session value can never escape the data root.
 _SAFE_COMPONENT_RE = re.compile(r"[^A-Za-z0-9._-]")
 
+DEFAULT_EMBED_MODEL = "xuanthanh318/bge-m3-int4-asym-g64-openvino"
+DEFAULT_EMBED_MODEL_REVISION = "279093c2c54368c7da526d2dd79802141f8b34f6"
+
 
 def safe_component(value: str, *, fallback: str = "default") -> str:
     """Sanitize a user-supplied value for use as a single path component."""
@@ -55,14 +58,31 @@ def project_slug(explicit: str | None = None, cwd: Path | None = None) -> str:
 
 
 def embed_model() -> str:
-    # Default is the paper-faithful multilingual model (BAAI/bge-m3, 1024-dim).
-    # intfloat/multilingual-e5-small is the documented light alternative;
-    # MMEM_EMBED_MODEL overrides both.
-    return os.environ.get("MMEM_EMBED_MODEL", "BAAI/bge-m3").strip()
+    # The default is a pre-converted OpenVINO dense-only BGE-M3 artifact. The
+    # upstream BAAI/bge-m3 model remains selectable through MMEM_EMBED_MODEL.
+    return os.environ.get("MMEM_EMBED_MODEL", DEFAULT_EMBED_MODEL).strip()
+
+
+def embed_model_revision(model_name: str | None = None) -> str:
+    """Return the pinned model revision, when one is configured.
+
+    The default artifact is pinned so a later Hub update cannot silently make
+    existing dense indexes incompatible. Custom model IDs may opt into the
+    same behavior with either revision environment variable.
+    """
+    explicit = (
+        os.environ.get("MMEM_EMBED_MODEL_REVISION", "").strip()
+        or os.environ.get("MMEM_OV_MODEL_REVISION", "").strip()
+    )
+    if explicit:
+        return explicit
+    if (model_name or embed_model()) == DEFAULT_EMBED_MODEL:
+        return DEFAULT_EMBED_MODEL_REVISION
+    return ""
 
 
 def embed_backend() -> str:
-    return os.environ.get("MMEM_EMBED_BACKEND", "auto").strip().lower()
+    return os.environ.get("MMEM_EMBED_BACKEND", "openvino").strip().lower()
 
 
 def use_openvino() -> bool:

@@ -4,17 +4,20 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from mmem.config import embed_model
+from mmem.config import embed_model, embed_model_revision
 from mmem.embed.base import EmbeddingBackend, HashEmbeddingBackend
 
 
 class SentenceTransformersBackend:
     name = "sentence-transformers"
+    revision = ""
 
     def __init__(self, model_name: str) -> None:
         from sentence_transformers import SentenceTransformer
 
-        self.model = model_name
+        self.model_name = model_name
+        self.revision = embed_model_revision(model_name)
+        self.model = f"{model_name}@{self.revision}" if self.revision else model_name
         self._model = SentenceTransformer(model_name)
         sample = self._model.encode(["warmup"], normalize_embeddings=True)
         self.dimension = int(sample.shape[1])
@@ -25,15 +28,12 @@ class SentenceTransformersBackend:
 
 
 class OpenVINOEmbeddingBackend:
-    """OpenVINO quantized embedding with a persistent local export cache.
+    """OpenVINO dense embedding backend.
 
-    The PyTorch model is converted to OpenVINO IR once and weight-compressed
-    (nncf.compress_weights: INT8_ASYM by default, INT4_SYM g128 + scale
-    estimation when MMEM_OV_INT4=1), then cached on disk (MMEM_OV_CACHE, default
-    .cache/ov). Subsequent loads compile the cached IR in seconds instead of
-    loading ~10GB of fp32 weights. Pooling follows the model's own
-    sentence-transformers config (bge-m3 uses CLS + L2 normalize), so vectors
-    match the sentence-transformers backend closely enough that rankings hold.
+    Pre-converted repositories containing ``openvino/openvino_model.xml`` are
+    loaded directly. This is the production path for the pinned INT4 ASYM g64
+    BGE-M3 artifact. Re-export and local NNCF compression remain as a legacy
+    fallback for upstream model IDs that do not ship an OpenVINO IR.
     """
 
     name = "openvino"
@@ -60,8 +60,10 @@ class OpenVINOEmbeddingBackend:
             self.quant_mode = "int4"
         else:
             self.quant_mode = "int8" if ov_int8_enabled() else None
-        self._tokenizer = AutoTokenizer.from_pretrained(model_name)
-        self._pooling = _pooling_mode(model_name)
+        self._model_root = _resolve_model_root(model_name, self.revision)
+        self._tokenizer = AutoTokenizer.from_pretrained(self._model_root, local_files_only=True)
+        self._preconverted = (self._model_root / "openvino" / "openvino_model.xml").exists()
+        self._pooling = None if self._preconverted else _pooling_mode_from_root(self._model_root)
         export_root = Path(ov_cache_dir()) / safe_component(model_name) / (self.quant_mode or "fp32")
         self._export_root = export_root
         self._compiled = self._load_or_export()
@@ -72,6 +74,9 @@ class OpenVINOEmbeddingBackend:
         import openvino as ov
 
         core = ov.Core()
+        preconverted_xml = self._model_root / "openvino" / "openvino_model.xml"
+        if preconverted_xml.exists():
+            return self._compile(core, preconverted_xml)
         xml_path = self._export_root / "model.xml"
         if xml_path.exists():
             return self._compile(core, xml_path)
@@ -96,7 +101,7 @@ class OpenVINOEmbeddingBackend:
         from sentence_transformers import SentenceTransformer
 
         # One-time fp32 conversion (slow); released after caching.
-        st = SentenceTransformer(self.model)
+        st = SentenceTransformer(self.model_name)
         hf_model = st._first_module().auto_model
         ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]])
         attention = torch.ones_like(ids)
@@ -206,18 +211,78 @@ class OpenVINOEmbeddingBackend:
             max_length=self.max_length,
             return_tensors="np",
         )
-        outputs = self._compiled([inputs["input_ids"], inputs["attention_mask"]])
-        last_hidden = outputs[0]  # [batch, seq, dim]
-        if self._pooling == "cls":
-            pooled = last_hidden[:, 0, :]
+        if self._preconverted:
+            outputs = self._compiled(
+                {
+                    "input_ids": inputs["input_ids"],
+                    "attention_mask": inputs["attention_mask"],
+                }
+            )
+            pooled = self._extract_preconverted_embedding(outputs)
         else:
-            mask = inputs["attention_mask"][:, :, None]
-            pooled = (last_hidden * mask).sum(axis=1) / mask.sum(axis=1)
+            outputs = self._compiled([inputs["input_ids"], inputs["attention_mask"]])
+            last_hidden = outputs[0]  # [batch, seq, dim]
+            if self._pooling == "cls":
+                pooled = last_hidden[:, 0, :]
+            else:
+                mask = inputs["attention_mask"][:, :, None]
+                pooled = (last_hidden * mask).sum(axis=1) / mask.sum(axis=1)
         norms = np.linalg.norm(pooled, axis=1, keepdims=True)
         norms[norms == 0] = 1.0
         normalized = pooled / norms
         for position, index in enumerate(indices):
             vectors[index] = normalized[position]
+
+    def _extract_preconverted_embedding(self, outputs):
+        """Read the model's named sentence embedding output.
+
+        The pinned artifact exposes ``sentence_embedding``. The fallback to the
+        first output keeps the loader compatible with equivalent IR exports
+        whose output port has no friendly name.
+        """
+        import numpy as np
+
+        try:
+            embedding = outputs[self._compiled.output("sentence_embedding")]
+        except (KeyError, RuntimeError, TypeError):
+            if isinstance(outputs, dict):
+                embedding = next(iter(outputs.values()))
+            else:
+                embedding = outputs[0]
+        embedding = np.asarray(embedding, dtype=np.float32)
+        if embedding.ndim == 1:
+            embedding = embedding[None, :]
+        if embedding.ndim != 2:
+            raise RuntimeError(
+                f"OpenVINO embedding output must be rank 2, got shape {embedding.shape}"
+            )
+        return embedding
+
+
+def _resolve_model_root(model_name: str, revision: str) -> Path:
+    """Resolve a local model directory without duplicating Hub downloads."""
+    local_root = Path(model_name).expanduser()
+    if local_root.is_dir():
+        return local_root.resolve()
+
+    from huggingface_hub import snapshot_download
+
+    kwargs = {"revision": revision} if revision else {}
+    return Path(snapshot_download(model_name, **kwargs))
+
+
+def _pooling_mode_from_root(root: Path) -> str:
+    """Read sentence-transformers pooling metadata from a local snapshot."""
+    import json
+
+    config_path = root / "1_Pooling" / "config.json"
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "cls"
+    if config.get("pooling_mode_cls_token"):
+        return "cls"
+    return "mean"
 
 
 def _pooling_mode(model_name: str) -> str:
@@ -226,17 +291,9 @@ def _pooling_mode(model_name: str) -> str:
 
     try:
         snapshot = snapshot_download(model_name, local_files_only=True)
-        config_path = Path(snapshot) / "1_Pooling" / "config.json"
-        if config_path.exists():
-            import json
-
-            config = json.loads(config_path.read_text(encoding="utf-8"))
-            if config.get("pooling_mode_cls_token"):
-                return "cls"
-            return "mean"
+        return _pooling_mode_from_root(Path(snapshot))
     except Exception:
-        pass
-    return "cls"  # bge family default; safe fallback
+        return "cls"  # bge family default; safe fallback
 
 
 def create_sentence_transformers_backend(model_name: str | None = None) -> EmbeddingBackend:

@@ -16,6 +16,7 @@ class DenseIndexMeta:
     backend: str
     dimension: int
     vectors: int
+    revision: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -24,6 +25,7 @@ class DenseIndexMeta:
             "backend": self.backend,
             "dimension": self.dimension,
             "vectors": self.vectors,
+            "revision": self.revision,
         }
 
 
@@ -47,7 +49,7 @@ class DenseStore:
             mtime = path.stat().st_mtime_ns
         except OSError:
             mtime = 0
-        return (project, meta.model, meta.backend, meta.vectors, mtime)
+        return (project, meta.model, meta.revision, meta.backend, meta.vectors, mtime)
 
     def _project_dir(self, project: str) -> Path:
         path = self.root / "projects" / safe_component(project)
@@ -142,6 +144,7 @@ class DenseStore:
             backend=embedder.name,
             dimension=embedder.dimension,
             vectors=len(ordered),
+            revision=getattr(embedder, "revision", ""),
         )
         self._meta_path(project).write_text(json.dumps(meta.to_dict(), indent=2), encoding="utf-8")
         return meta
@@ -181,6 +184,7 @@ class DenseStore:
             backend=embedder.name,
             dimension=embedder.dimension,
             vectors=len(all_ids),
+            revision=getattr(embedder, "revision", ""),
         )
         self._meta_path(project).write_text(json.dumps(meta.to_dict(), indent=2), encoding="utf-8")
         return meta
@@ -196,6 +200,7 @@ class DenseStore:
             backend=data["backend"],
             dimension=int(data["dimension"]),
             vectors=int(data["vectors"]),
+            revision=data.get("revision", ""),
         )
 
     def load_vectors(self, project: str) -> tuple[list[str], list[list[float]]]:

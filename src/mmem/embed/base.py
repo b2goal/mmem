@@ -12,6 +12,7 @@ DEFAULT_DIM = 384
 class EmbeddingBackend(Protocol):
     name: str
     model: str
+    revision: str
     dimension: int
 
     def embed(self, texts: list[str]) -> list[list[float]]:
@@ -32,6 +33,7 @@ class HashEmbeddingBackend:
 
     name = "hash"
     model = "hash-v1"
+    revision = ""
     dimension = DEFAULT_DIM
 
     def embed(self, texts: list[str]) -> list[list[float]]:
