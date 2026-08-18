@@ -64,13 +64,13 @@ def _wait_exit(proc: subprocess.Popen[str], timeout: float) -> int:
         ) from exc
 
 
-def run(mode: str, ttl_seconds: float, exit_signal: str) -> dict:
+def run(mode: str, ttl_seconds: float, exit_signal: str, exit_grace_ms: float) -> dict:
     args = [sys.executable, str(SERVER)]
     args += ["--exit-signal", exit_signal]
     if mode == "ttl":
         args += ["--ttl-seconds", str(ttl_seconds)]
     elif mode == "response-exit":
-        args += ["--exit-after-response", "--exit-grace-ms", "100"]
+        args += ["--exit-after-response", "--exit-grace-ms", str(exit_grace_ms)]
 
     proc = subprocess.Popen(
         args,
@@ -132,10 +132,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mode", choices=("eof", "signal", "ttl", "response-exit"), default="eof")
     parser.add_argument("--ttl-seconds", type=float, default=1.0)
     parser.add_argument("--exit-signal", choices=("SIGTERM", "SIGINT"), default="SIGTERM")
+    parser.add_argument(
+        "--exit-grace-ms", type=float, default=1000.0,
+        help="Delay used by response-exit so the stdio writer can flush the response",
+    )
     args = parser.parse_args(argv)
     if args.ttl_seconds <= 0:
         parser.error("--ttl-seconds must be > 0")
-    result = run(args.mode, args.ttl_seconds, args.exit_signal)
+    if args.exit_grace_ms < 0:
+        parser.error("--exit-grace-ms must be >= 0")
+    result = run(args.mode, args.ttl_seconds, args.exit_signal, args.exit_grace_ms)
     print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
     return 0
 
