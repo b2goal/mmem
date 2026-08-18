@@ -130,6 +130,7 @@ impl DenseIndex {
             .all(|vector| vector.len() == self.dimension && is_l2_normalized(vector))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn score(&self, id: &str, query: &[f32]) -> Option<f64> {
         if let Some(vector) = self.vectors.get(id) {
             return Some(cosine(query, vector));
