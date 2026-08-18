@@ -90,13 +90,13 @@ The Rust number is intentionally measured at the actual first MCP recall. Its
 index build is lazy, so the current runtime does not expose a separate index
 build phase through the native MCP tool surface.
 
-### Warm path
+### Warm path: historical full comparison
 
 Warm query latency was measured after one warm-up query and excludes model
 startup. Python was measured through the in-process Python retriever; Rust was
-measured through the native MCP stdio `memory_recall` path. The Rust request
-currently reloads and tokenizes the full 5,882-unit trace corpus for each
-recall, which is the dominant optimization target.
+measured through the native MCP stdio `memory_recall` path. This is the
+pre-resident-snapshot baseline; the phase-3 isolation result below measures
+the new resident lexical path separately.
 
 The dense vector storage observed during the run was:
 
@@ -108,6 +108,34 @@ The dense vector storage observed during the run was:
 Rust's JSON dense format is approximately 3.1x larger than Python's binary
 float32 matrix for the same 5,882 x 1,024 vector set.
 
+### Phase 3 resident lexical isolation
+
+Benchmark date: **2026-08-19**. This run isolates the native resident
+snapshot/BM25 path with `dense=false`, so it is not a replacement for the full
+quality comparison above. The same 5,882-document corpus and 1,975 queries
+(queries whose relevant documents exist in the shared corpus) were sent
+through native MCP recall. The corpus was seeded into the isolated SQLite store
+before timing; the measured search path remained native MCP.
+
+| Metric | Native resident BM25-only |
+|---|---:|
+| First recall after load | 349.4 ms |
+| Warm p50 | **72.0 ms** |
+| Warm p95 | **81.3 ms** |
+| Warm mean | 72.0 ms |
+
+| Subset | nDCG@10 | Recall@10 | MRR@10 | Hit@10 |
+|---|---:|---:|---:|---:|
+| Single-hop (840) | 47.31% | 60.26% | 43.73% | 61.55% |
+| Multi-hop (280) | 15.46% | 19.05% | 20.69% | 36.79% |
+| Temporal reasoning (320) | 47.94% | 61.07% | 45.45% | 64.38% |
+| Open-domain (89) | 18.17% | 24.94% | 19.53% | 34.83% |
+| Adversarial (446) | 40.36% | 54.04% | 36.46% | 54.93% |
+
+This confirms that resident lexical state removes the historical full-corpus
+reload cost. Dense contract/index work and graph/hierarchy parity still need a
+separate matched run before a cutover decision.
+
 ## Decision and next steps
 
 Do not make Rust native the default retrieval backend yet. The quality signal
@@ -116,13 +144,11 @@ workflow and the native path still lacks hierarchy/graph parity.
 
 Recommended sequence:
 
-1. Cache loaded units, tokenized terms, document frequencies, and BM25 state in
-   the Rust host using the trace-file/status signature as the invalidation key.
-2. Replace the JSON dense index with a binary, memory-mappable float32 matrix
+1. Replace the JSON dense index with a binary, memory-mappable float32 matrix
    plus a compact ID table; keep the model identity and normalization contract.
-3. Run a matched Python BM25+dense-only ablation against Rust BM25+dense to
+2. Run a matched Python BM25+dense-only ablation against Rust BM25+dense to
    isolate implementation differences from the Python graph/hierarchy gain.
-4. Port or bridge graph, hierarchy, temporal filtering, and evidence closure
+3. Port or bridge graph, hierarchy, temporal filtering, and evidence closure
    into the native path, then repeat the full LoCoMo benchmark.
 
 Suggested cutover gate for the next run: Rust warm p50 at or below the Python

@@ -233,7 +233,9 @@ def test_native_dense_recall_builds_versioned_index(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     responses = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
     assert responses[1]["result"]["isError"] is False
-    index = data_dir / "projects" / "mmem" / "rust_dense_index.json"
+    indexes = sorted((data_dir / "projects" / "mmem").glob("rust_dense_index.g*.m*.json"))
+    assert indexes, "dense recall must publish a generation/contract artifact"
+    index = indexes[-1]
     metadata = json.loads(index.read_text(encoding="utf-8"))
     assert metadata["version"] == 2
     assert metadata["model_identity"] == "fixed/hash/v1"
