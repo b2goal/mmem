@@ -95,8 +95,8 @@ pub fn drain(home: &Path) -> Result<(), String> {
     live_paths.push(recovery_path());
     live_paths.push(recovery_path().with_extension("part"));
     live_paths.extend(pending_dlq_paths());
-    for live in live_paths {
-        match std::fs::read_to_string(&live) {
+    for live in &live_paths {
+        match std::fs::read_to_string(live) {
             Ok(new_lines) => {
                 remaining.extend(
                     new_lines
@@ -104,21 +104,33 @@ pub fn drain(home: &Path) -> Result<(), String> {
                         .filter(|line| !line.trim().is_empty())
                         .map(str::to_owned),
                 );
-                let _ = std::fs::remove_file(live);
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(format!("read live hook DLQ: {err}")),
         }
     }
-    for draining in draining_paths {
-        let _ = std::fs::remove_file(draining);
-    }
     let recovery = recovery_path();
     if remaining.is_empty() {
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(recovery);
+        for live in &live_paths {
+            let _ = std::fs::remove_file(live);
+        }
+        for draining in &draining_paths {
+            let _ = std::fs::remove_file(draining);
+        }
     } else {
+        // Durable publication comes before deleting any source. If the
+        // process dies or publishing fails, the claimed/live files remain
+        // available for the next drain; a synced recovery .part is also a
+        // candidate on restart.
         publish_survivors(&recovery, &remaining)?;
+        for live in &live_paths {
+            if live != &recovery {
+                let _ = std::fs::remove_file(live);
+            }
+        }
+        for draining in &draining_paths {
+            let _ = std::fs::remove_file(draining);
+        }
         std::fs::rename(&recovery, &path)
             .map_err(|err| format!("publish hook DLQ survivors: {err}"))?;
     }
@@ -526,6 +538,11 @@ fn publish_survivors(path: &Path, lines: &[String]) -> Result<(), String> {
         .and_then(|_| file.sync_all())
         .map_err(|err| format!("sync hook DLQ survivors: {err}"))?;
     drop(file);
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("replace hook DLQ recovery: {err}")),
+    }
     std::fs::rename(&temp, path).map_err(|err| format!("publish hook DLQ recovery: {err}"))?;
     sync_parent(path);
     Ok(())
