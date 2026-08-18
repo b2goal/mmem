@@ -25,7 +25,8 @@ impl WorkerClient {
         let endpoint = format!("tcp://127.0.0.1:{port}");
         let nonce = Uuid::new_v4().to_string();
 
-        let child = Command::new(python)
+        let mut command = Command::new(python);
+        command
             .args([
                 "-m",
                 "mmem.model_worker",
@@ -47,7 +48,14 @@ impl WorkerClient {
                 Stdio::inherit()
             } else {
                 Stdio::null()
-            })
+            });
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+            command.creation_flags(CREATE_SUSPENDED);
+        }
+        let child = command
             .spawn()
             .map_err(|err| format!("spawn Python model worker: {err}"))?;
 
@@ -60,6 +68,12 @@ impl WorkerClient {
                 return Err(err);
             }
         };
+        if let Err(err) = ProcessOwner::resume(&child) {
+            let mut child = child;
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
 
         let context = zmq::Context::new();
         let socket = context
@@ -139,7 +153,13 @@ impl WorkerClient {
         .with_deadline_ms(worker_deadline_ms());
         let request_id = request.request_id.clone();
         match self.exchange(request, Duration::from_millis(worker_deadline_ms())) {
-            Ok(response) => Ok(response),
+            Ok(response) if response.ok => Ok(response),
+            Ok(response) => {
+                let _ = self.cancel(&request_id);
+                Err(response
+                    .error
+                    .unwrap_or_else(|| "worker embed failed".to_owned()))
+            }
             Err(error) => {
                 let _ = self.cancel(&request_id);
                 Err(error)
