@@ -400,6 +400,11 @@ impl CommandExt {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
+        if std::env::var_os("MMEM_RUNTIME_DEBUG").is_some() {
+            command
+                .stdout(std::process::Stdio::inherit())
+                .stderr(std::process::Stdio::inherit());
+        }
         command
     }
 }

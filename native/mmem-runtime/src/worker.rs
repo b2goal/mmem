@@ -67,11 +67,10 @@ impl WorkerClient {
         };
         let deadline = Instant::now() + startup_timeout;
         loop {
-            match client.exchange(WorkerRequest::new(
-                "hello",
-                model_identity,
-                json!({"nonce": nonce}),
-            )) {
+            match client.exchange(
+                WorkerRequest::new("hello", model_identity, json!({"nonce": nonce})),
+                Duration::from_millis(250),
+            ) {
                 Ok(response) if response.ok => {
                     if response.version() != 1 {
                         return Err("worker protocol version mismatch".to_owned());
@@ -88,6 +87,7 @@ impl WorkerClient {
                 }
                 Ok(response) => return Err(response.error.unwrap_or_else(|| "worker hello failed".to_owned())),
                 Err(_err) if Instant::now() < deadline => {
+                    debug_log(&format!("worker hello retry: {_err}"));
                     if let Ok(Some(status)) = client.child.try_wait() {
                         return Err(format!("worker exited during startup: {status}"));
                     }
@@ -103,43 +103,52 @@ impl WorkerClient {
     }
 
     pub fn embed(&mut self, texts: Vec<String>) -> Result<WorkerResponse, String> {
-        self.exchange(WorkerRequest::new(
-            "embed",
-            &self.model_identity,
-            json!({"kind": "inline", "texts": texts}),
-        ))
+        self.exchange(
+            WorkerRequest::new(
+                "embed",
+                &self.model_identity,
+                json!({"kind": "inline", "texts": texts}),
+            ),
+            Duration::from_secs(120),
+        )
     }
 
     pub fn shutdown(mut self, grace: Duration) {
         let timeout_ms = grace.as_millis().min(i32::MAX as u128) as i32;
         let _ = self.socket.set_sndtimeo(timeout_ms);
         let _ = self.socket.set_rcvtimeo(timeout_ms);
-        let _ = self.exchange(WorkerRequest::new(
-            "shutdown",
-            &self.model_identity,
-            json!({}),
-        ));
+        let _ = self.exchange(
+            WorkerRequest::new("shutdown", &self.model_identity, json!({})),
+            grace,
+        );
         reap_child(&mut self.child, grace);
     }
 
-    fn exchange(&mut self, request: WorkerRequest) -> Result<WorkerResponse, String> {
+    fn exchange(&mut self, request: WorkerRequest, wait: Duration) -> Result<WorkerResponse, String> {
         let request_id = request.request_id.clone();
         let encoded = encode(&request)?;
         self.socket
             .send(encoded, 0)
             .map_err(|err| format!("ZeroMQ send failed: {err}"))?;
-        let response = self
-            .socket
-            .recv_bytes(0)
-            .map_err(|err| format!("ZeroMQ receive failed: {err}"))?;
-        let response: WorkerResponse = decode(&response)?;
-        if response.request_id != request_id {
-            return Err(format!(
-                "worker response id mismatch: expected {request_id}, got {}",
+        let deadline = Instant::now() + wait;
+        loop {
+            let response = match self.socket.recv_bytes(0) {
+                Ok(response) => response,
+                Err(_err) if Instant::now() < deadline => continue,
+                Err(err) => return Err(format!("ZeroMQ receive failed: {err}")),
+            };
+            let response: WorkerResponse = decode(&response)?;
+            if response.request_id == request_id {
+                return Ok(response);
+            }
+            // A timed-out request may still complete in the worker. Drain
+            // that late response instead of poisoning the next request with
+            // a stale request_id.
+            debug_log(&format!(
+                "discarding stale worker response: expected {request_id}, got {}",
                 response.request_id
             ));
         }
-        Ok(response)
     }
 }
 
@@ -171,4 +180,10 @@ fn reap_child(child: &mut Child, grace: Duration) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+fn debug_log(message: &str) {
+    if std::env::var_os("MMEM_RUNTIME_DEBUG").is_some() {
+        eprintln!("[mmem-runtime] {message}");
+    }
 }
