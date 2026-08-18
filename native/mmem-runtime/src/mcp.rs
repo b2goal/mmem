@@ -186,7 +186,7 @@ fn tool_definitions() -> Vec<Value> {
         tool(
             "memory_observe",
             "Record an interaction trace unit for later retrieval.",
-            json!({"type":"object","properties":{"content":{"type":"string","description":"Trace content"},"project":{"type":"string","description":"Project scope slug"},"session_id":{"type":"string","description":"Application session identifier"},"hook_type":{"type":"string","default":"observation"},"metadata_json":{"type":"string","default":"{}"}},"required":["content","session_id","project"]}),
+            json!({"type":"object","properties":{"content":{"type":"string","description":"Trace content"},"project":{"type":"string","description":"Project scope slug"},"session_id":{"type":"string","description":"Application session identifier","default":""},"hook_type":{"type":"string","default":"observation"},"metadata_json":{"type":"string","default":"{}"}},"required":["content","project"]}),
         ),
         tool(
             "memory_reactivate",
@@ -216,7 +216,7 @@ fn tool_definitions() -> Vec<Value> {
         tool(
             "zeromem_explain",
             "Show native retrieval/index routing diagnostics.",
-            json!({"type":"object","properties":{"query":{"type":"string"},"project":{"type":"string"}}}),
+            json!({"type":"object","properties":{"query":{"type":"string","default":""},"project":{"type":"string","default":""}}}),
         ),
     ];
     tools.sort_by(|left, right| {
@@ -264,11 +264,11 @@ fn tool(name: &str, description: &str, input_schema: Value) -> Value {
 
 fn validate_required(name: &str, args: &Map<String, Value>) -> Result<(), String> {
     let required: &[&str] = match name {
-        "memory_observe" => &["content", "session_id", "project"],
+        "memory_observe" => &["content", "project"],
         "memory_recall" | "memory_smart_search" => &["query"],
         "memory_invalidate" => &["observation_id", "reason"],
         "memory_reactivate" => &["observation_id"],
-        "zeromem_explain" => &["query"],
+        "zeromem_explain" => &[],
         _ => &[],
     };
     for key in required {

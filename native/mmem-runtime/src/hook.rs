@@ -10,6 +10,8 @@ use serde_json::{json, Map, Value};
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::path::PathBuf;
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub fn run(home: &Path) -> Result<(), String> {
@@ -40,38 +42,68 @@ pub fn run(home: &Path) -> Result<(), String> {
 
 pub fn drain(home: &Path) -> Result<(), String> {
     let path = dlq_path();
-    if !path.exists() {
+    let Some(lock) = acquire_dlq_lock(Duration::from_secs(2)) else {
+        return Err("hook DLQ is busy; retry drain".to_owned());
+    };
+    let mut draining_paths = draining_dlq_paths();
+    let mut candidates = vec![path.clone()];
+    candidates.extend(pending_dlq_paths());
+    for candidate in candidates {
+        if candidate.exists() {
+            let draining = candidate.with_extension("draining");
+            if std::fs::rename(&candidate, &draining).is_ok() {
+                draining_paths.push(draining);
+            }
+        }
+    }
+    drop(lock);
+    if draining_paths.is_empty() {
         println!("{{\"drained\":0,\"remaining\":0}}");
         return Ok(());
     }
-    let draining = path.with_extension("draining");
-    std::fs::rename(&path, &draining).map_err(|err| format!("claim hook DLQ: {err}"))?;
-    let lines =
-        std::fs::read_to_string(&draining).map_err(|err| format!("read hook DLQ: {err}"))?;
     let mut remaining = Vec::new();
     let mut drained = 0usize;
-    for line in lines.lines().filter(|line| !line.trim().is_empty()) {
-        let record: Value = match serde_json::from_str::<Value>(line) {
-            Ok(value) if value.is_object() => value,
-            _ => continue,
-        };
-        let request = control_request("memory_observe", record.clone());
-        match ensure(home, Duration::from_secs(10)).and_then(|_| send(home, request)) {
-            Ok(response) if response.ok => drained += 1,
-            _ => remaining.push(line.to_owned()),
+    for draining in &draining_paths {
+        let lines =
+            std::fs::read_to_string(draining).map_err(|err| format!("read hook DLQ: {err}"))?;
+        for line in lines.lines().filter(|line| !line.trim().is_empty()) {
+            let record: Value = match serde_json::from_str::<Value>(line) {
+                Ok(value) if value.is_object() => value,
+                _ => continue,
+            };
+            let request = control_request("memory_observe", record.clone());
+            match ensure(home, Duration::from_secs(10)).and_then(|_| send(home, request)) {
+                Ok(response) if response.ok => drained += 1,
+                _ => remaining.push(line.to_owned()),
+            }
         }
     }
-    let _ = std::fs::remove_file(&draining);
 
-    // A live hook may have appended to the normal path while this drain was
-    // replaying. Preserve those new records after the survivors.
-    if let Ok(new_lines) = std::fs::read_to_string(&path) {
-        remaining.extend(
-            new_lines
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .map(str::to_owned),
-        );
+    // Re-acquire only for the short final merge. Appenders either wait for
+    // this lock or write a per-process pending file, so no line can disappear
+    // between reading the live queue and publishing survivors.
+    let Some(_lock) = acquire_dlq_lock(Duration::from_secs(2)) else {
+        return Err("hook DLQ became busy during drain; retry drain".to_owned());
+    };
+    let mut live_paths = vec![path.clone()];
+    live_paths.extend(pending_dlq_paths());
+    for live in live_paths {
+        match std::fs::read_to_string(&live) {
+            Ok(new_lines) => {
+                remaining.extend(
+                    new_lines
+                        .lines()
+                        .filter(|line| !line.trim().is_empty())
+                        .map(str::to_owned),
+                );
+                let _ = std::fs::remove_file(live);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("read live hook DLQ: {err}")),
+        }
+    }
+    for draining in draining_paths {
+        let _ = std::fs::remove_file(draining);
     }
     if remaining.is_empty() {
         let _ = std::fs::remove_file(&path);
@@ -360,24 +392,121 @@ fn append_dlq(record: &Value) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let mut record = record.clone();
-        if let Some(object) = record.as_object_mut() {
-            object.insert(
-                "queued_at".to_owned(),
-                json!(SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs_f64()),
-            );
-        }
-        if let Ok(encoded) = serde_json::to_string(&record) {
-            let _ = writeln!(file, "{encoded}");
-        }
+    let mut record = record.clone();
+    if let Some(object) = record.as_object_mut() {
+        object.insert(
+            "queued_at".to_owned(),
+            json!(SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64()),
+        );
+    }
+    if let Some(lock) = acquire_dlq_lock(Duration::from_millis(250)) {
+        append_record(&path, &record);
+        drop(lock);
+    } else {
+        // Never race a drain by writing its claimed file. A per-process queue
+        // is safe to merge during the drain's final locked phase.
+        append_record(&pending_dlq_path(), &record);
     }
 }
 
 fn dlq_path() -> std::path::PathBuf {
     let raw = std::env::var("MMEM_DATA_DIR").unwrap_or_else(|_| ".mmem-data".to_owned());
     Path::new(&raw).join("hook-dlq.jsonl")
+}
+
+fn pending_dlq_path() -> PathBuf {
+    let raw = std::env::var("MMEM_DATA_DIR").unwrap_or_else(|_| ".mmem-data".to_owned());
+    Path::new(&raw).join(format!("hook-dlq.pending.{}.jsonl", std::process::id()))
+}
+
+fn pending_dlq_paths() -> Vec<PathBuf> {
+    let dlq = dlq_path();
+    let Some(parent) = dlq.parent() else {
+        return Vec::new();
+    };
+    std::fs::read_dir(parent)
+        .ok()
+        .into_iter()
+        .flat_map(|entries| entries.filter_map(Result::ok))
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| name.starts_with("hook-dlq.pending.") && name.ends_with(".jsonl"))
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+fn draining_dlq_paths() -> Vec<PathBuf> {
+    let dlq = dlq_path();
+    let Some(parent) = dlq.parent() else {
+        return Vec::new();
+    };
+    std::fs::read_dir(parent)
+        .ok()
+        .into_iter()
+        .flat_map(|entries| entries.filter_map(Result::ok))
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| name.starts_with("hook-dlq") && name.ends_with(".draining"))
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+fn append_record(path: &Path, record: &Value) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        if let Ok(encoded) = serde_json::to_string(record) {
+            let _ = writeln!(file, "{encoded}");
+        }
+    }
+}
+
+fn acquire_dlq_lock(wait: Duration) -> Option<DlqLock> {
+    let path = dlq_path().with_file_name("hook-dlq.lock");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                let _ = writeln!(file, "{}", std::process::id());
+                return Some(DlqLock(path));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let stale = std::fs::metadata(&path)
+                    .and_then(|metadata| metadata.modified())
+                    .ok()
+                    .and_then(|modified| modified.elapsed().ok())
+                    .map(|age| age >= Duration::from_secs(30))
+                    .unwrap_or(false);
+                if stale {
+                    let _ = std::fs::remove_file(&path);
+                } else if std::time::Instant::now() >= deadline {
+                    return None;
+                } else {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+struct DlqLock(PathBuf);
+
+impl Drop for DlqLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }

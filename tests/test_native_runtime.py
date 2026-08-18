@@ -53,7 +53,7 @@ def test_native_mcp_contract_and_write_retrieval(tmp_path: Path) -> None:
             "method": "tools/call",
             "params": {
                 "name": "memory_observe",
-                "arguments": {"content": "native Rust parity trace", "project": "mmem", "session_id": "native-test"},
+                "arguments": {"content": "native Rust parity trace", "project": "mmem"},
             },
         },
         {
@@ -75,6 +75,11 @@ def test_native_mcp_contract_and_write_retrieval(tmp_path: Path) -> None:
     assert [tool["name"] for tool in tools] == TOOL_NAMES
     assert all(tool["inputSchema"]["type"] == "object" for tool in tools)
     assert all(tool["title"] == tool["name"] for tool in tools)
+    observe_schema = next(tool["inputSchema"] for tool in tools if tool["name"] == "memory_observe")
+    assert observe_schema["required"] == ["content", "project"]
+    assert observe_schema["properties"]["session_id"]["default"] == ""
+    explain_schema = next(tool["inputSchema"] for tool in tools if tool["name"] == "zeromem_explain")
+    assert "required" not in explain_schema
     assert responses[2]["result"]["isError"] is False
     assert "native Rust parity trace" in responses[3]["result"]["content"][0]["text"]
 
@@ -115,14 +120,19 @@ def test_native_hook_dlq_can_be_drained(tmp_path: Path) -> None:
         "content": "queued hook record",
     }
     (data_dir / "hook-dlq.jsonl").write_text(json.dumps(queued) + "\n", encoding="utf-8")
+    pending = dict(queued, content="queued pending hook record")
+    (data_dir / "hook-dlq.pending.12345.jsonl").write_text(
+        json.dumps(pending) + "\n", encoding="utf-8"
+    )
     result = _run_native(
         ["--home", str(home), "hook", "--drain"],
         data_dir=data_dir,
         input_text="",
     )
     assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout) == {"drained": 1, "remaining": 0}
+    assert json.loads(result.stdout) == {"drained": 2, "remaining": 0}
     assert not (data_dir / "hook-dlq.jsonl").exists()
+    assert not (data_dir / "hook-dlq.pending.12345.jsonl").exists()
 
 
 def test_native_dense_recall_builds_versioned_index(tmp_path: Path) -> None:
