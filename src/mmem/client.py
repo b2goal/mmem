@@ -105,7 +105,15 @@ def _http(port: int, method: str, path: str, token: str | None = None,
 
 def health(port: int | None = None, timeout: float = 3.0) -> dict | None:
     """Return the daemon health payload, or None when unreachable / wrong service."""
-    port = port or daemon_port()
+    if port is None:
+        # Prefer the locator for ephemeral/in-process daemons. Falling straight
+        # back to 3122 makes health() probe the wrong process in tests and when
+        # a foreground daemon intentionally binds a non-default port.
+        locator = _read_locator()
+        try:
+            port = int(locator["port"]) if locator else daemon_port()
+        except (KeyError, TypeError, ValueError):
+            port = daemon_port()
     try:
         body = _http(port, "GET", "/health", timeout=timeout)
     except Exception:
