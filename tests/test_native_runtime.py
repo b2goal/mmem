@@ -148,6 +148,27 @@ def test_native_hook_is_fail_open_and_persists_observation(tmp_path: Path) -> No
     assert record["metadata"]["tool_name"] == "Shell"
 
 
+@pytest.mark.parametrize("tool_name", ["memory_recall", "memory_save", "zeromem_explain"])
+def test_native_hook_ignores_internal_memory_tools(tmp_path: Path, tool_name: str) -> None:
+    home = tmp_path / "runtime"
+    payload = {
+        "hook_event_name": "PostToolUse",
+        "session_id": "native-hook-internal-tool",
+        "tool_name": tool_name,
+        "tool_input": {"query": "internal"},
+        "tool_output": "ignored",
+        "cwd": str(ROOT),
+    }
+    result = _run_native(
+        ["--home", str(home), "hook"],
+        data_dir=tmp_path / "data",
+        input_text=json.dumps(payload),
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {}
+    assert not list((tmp_path / "data" / "projects").rglob("*.jsonl"))
+
+
 def test_native_hook_dlq_can_be_drained(tmp_path: Path) -> None:
     home = tmp_path / "runtime"
     data_dir = tmp_path / "data"

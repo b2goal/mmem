@@ -158,6 +158,9 @@ fn build_observation(payload: &Value) -> Option<Value> {
         .unwrap_or_else(|| "default".to_owned());
     let session_id = first_string(payload, &["session_id", "sessionId"]);
     let tool_name = first_string_default(payload, &["tool_name", "toolName"], "?");
+    if event == "PostToolUse" && is_internal_memory_tool(&tool_name) {
+        return None;
+    }
     let tool_input = json_text(
         payload
             .get("tool_input")
@@ -337,6 +340,10 @@ fn add_tool_metadata(
             json!(truncate(value.to_string(), 1500)),
         );
     }
+}
+
+fn is_internal_memory_tool(tool_name: &str) -> bool {
+    tool_name.starts_with("memory_") || tool_name == "zeromem_explain"
 }
 
 fn metadata_mut(object: &mut Map<String, Value>) -> &mut Map<String, Value> {

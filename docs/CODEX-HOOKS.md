@@ -28,10 +28,12 @@ Configured Codex events:
 - `UserPromptSubmit`, `PostToolUse`, `Stop`, `PreCompact`, `PostCompact`,
   `SubagentStart`, and `SubagentStop` (asynchronous)
 
-`PostToolUse` excludes `memory_*` and `zeromem_explain` so mmem's own memory
-calls do not create recursive meta-observations. The native adapter also
-accepts the Cursor-style event aliases and retains its existing DLQ behavior
-for records that cannot be appended.
+The native adapter drops `memory_*` and `zeromem_explain` from `PostToolUse` so
+mmem's own memory calls do not create recursive meta-observations. The Codex
+matcher is intentionally broad (`.*`) because Codex's regex engine does not
+support look-around. The native adapter also accepts Cursor-style event
+aliases and retains its existing DLQ behavior for records that cannot be
+appended.
 
 All projects share the global data root, while the event `cwd` is used to
 derive the project namespace. The wrapper currently isolates the native home,
