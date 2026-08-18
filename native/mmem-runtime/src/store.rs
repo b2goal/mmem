@@ -13,9 +13,9 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
 const MEMORY_TOOLS: [&str; 8] = [
@@ -67,7 +67,11 @@ struct DenseIndex {
 pub struct NativeStore {
     pub root: PathBuf,
     units_cache: Arc<Mutex<HashMap<Option<String>, Arc<LoadedProject>>>>,
+    units_cache_order: Arc<Mutex<Vec<Option<String>>>>,
     dense_cache: Arc<Mutex<HashMap<String, Arc<DenseIndex>>>>,
+    dense_cache_order: Arc<Mutex<Vec<String>>>,
+    dense_build_lock: Arc<Mutex<()>>,
+    cache_limit: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -81,9 +85,13 @@ struct ScoredUnit {
 #[derive(Debug, Clone)]
 struct LoadedProject {
     signature: StoreSignature,
+    generation: GenerationSnapshot,
     units: Vec<TraceUnit>,
     lexical: LexicalIndex,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GenerationSnapshot(Vec<(String, i64)>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StoreSignature {
@@ -152,6 +160,79 @@ impl LexicalIndex {
     }
 }
 
+#[cfg(not(windows))]
+fn atomic_replace(temp: &Path, destination: &Path) -> std::io::Result<()> {
+    fs::rename(temp, destination)
+}
+
+#[cfg(windows)]
+fn atomic_replace(temp: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let temp_wide: Vec<u16> = temp.as_os_str().encode_wide().chain([0]).collect();
+    let destination_wide: Vec<u16> = destination.as_os_str().encode_wide().chain([0]).collect();
+    let replaced = unsafe {
+        MoveFileExW(
+            temp_wide.as_ptr(),
+            destination_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if replaced == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+struct DenseWriterGuard {
+    path: PathBuf,
+    _file: File,
+}
+
+impl DenseWriterGuard {
+    fn acquire(path: PathBuf) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("create dense lock directory: {err}"))?;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => return Ok(Self { path, _file: file }),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = fs::metadata(&path)
+                        .and_then(|metadata| metadata.modified())
+                        .and_then(|modified| modified.elapsed().map_err(std::io::Error::other))
+                        .map(|age| age > Duration::from_secs(120))
+                        .unwrap_or(false);
+                    if stale {
+                        let _ = fs::remove_file(&path);
+                        continue;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(format!(
+                            "timed out waiting for dense writer lock: {}",
+                            path.display()
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(err) => return Err(format!("acquire dense writer lock: {err}")),
+            }
+        }
+    }
+}
+
+impl Drop for DenseWriterGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 impl NativeStore {
     pub fn from_env() -> Result<Self, String> {
         let raw = std::env::var("MMEM_DATA_DIR").unwrap_or_else(|_| ".mmem-data".to_owned());
@@ -171,7 +252,15 @@ impl NativeStore {
         let store = Self {
             root,
             units_cache: Arc::new(Mutex::new(HashMap::new())),
+            units_cache_order: Arc::new(Mutex::new(Vec::new())),
             dense_cache: Arc::new(Mutex::new(HashMap::new())),
+            dense_cache_order: Arc::new(Mutex::new(Vec::new())),
+            dense_build_lock: Arc::new(Mutex::new(())),
+            cache_limit: std::env::var("MMEM_NATIVE_MAX_CACHED_PROJECTS")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .filter(|value| *value > 0)
+                .unwrap_or(4),
         };
         store.with_connection(|conn| {
             conn.execute_batch(
@@ -192,6 +281,10 @@ impl NativeStore {
                     invalidated_at TEXT,
                     invalidated_reason TEXT,
                     invalidated_by TEXT
+                );
+                CREATE TABLE IF NOT EXISTS project_generation (
+                    project TEXT PRIMARY KEY,
+                    generation INTEGER NOT NULL DEFAULT 0
                 );
                 ",
             )
@@ -322,6 +415,12 @@ impl NativeStore {
             params![unit.session_id, unit.project],
         )
         .map_err(|err| format!("update trace sequence: {err}"))?;
+        tx.execute(
+            "INSERT INTO project_generation (project, generation) VALUES (?1, 1)
+             ON CONFLICT(project) DO UPDATE SET generation = generation + 1",
+            params![unit.project],
+        )
+        .map_err(|err| format!("update project generation: {err}"))?;
         tx.commit()
             .map_err(|err| format!("commit trace append: {err}"))?;
         self.invalidate_project_cache(&unit.project);
@@ -362,9 +461,9 @@ impl NativeStore {
         session_id: &str,
         reason: &str,
     ) -> Result<(), String> {
-        if self.find_project(observation_id)?.is_none() {
-            return Err(format!("unknown observation_id: {observation_id}"));
-        }
+        let project = self
+            .find_project(observation_id)?
+            .ok_or_else(|| format!("unknown observation_id: {observation_id}"))?;
         let conn = self.connection()?;
         let old: Option<String> = conn
             .query_row(
@@ -384,6 +483,12 @@ impl NativeStore {
             params![merged, observation_id],
         )
         .map_err(|err| format!("reactivate unit: {err}"))?;
+        conn.execute(
+            "INSERT INTO project_generation (project, generation) VALUES (?1, 1)
+             ON CONFLICT(project) DO UPDATE SET generation = generation + 1",
+            params![project],
+        )
+        .map_err(|err| format!("update project generation: {err}"))?;
         self.invalidate_all_project_caches();
         Ok(())
     }
@@ -413,6 +518,12 @@ impl NativeStore {
             params![observation_id, project, status, superseded_by, now_iso(), reason, invalidated_by],
         )
         .map_err(|err| format!("set curation status: {err}"))?;
+        conn.execute(
+            "INSERT INTO project_generation (project, generation) VALUES (?1, 1)
+             ON CONFLICT(project) DO UPDATE SET generation = generation + 1",
+            params![project],
+        )
+        .map_err(|err| format!("update project generation: {err}"))?;
         self.invalidate_project_cache(project);
         Ok(())
     }
@@ -454,10 +565,33 @@ impl NativeStore {
             Some(project_slug(project))
         };
         let loaded = self.load_project(project_filter.as_deref())?;
+        self.recall_loaded(
+            query,
+            project_filter.as_deref(),
+            &loaded,
+            limit,
+            format,
+            include_invalid,
+            include_meta,
+            worker,
+        )
+    }
+
+    fn recall_loaded(
+        &self,
+        query: &str,
+        project: Option<&str>,
+        loaded: &LoadedProject,
+        limit: usize,
+        format: &str,
+        include_invalid: bool,
+        include_meta: bool,
+        worker: Option<&mut WorkerClient>,
+    ) -> Result<String, String> {
         let units = &loaded.units;
         let lexical = lexical_scores_with_index(query, units, &loaded.lexical);
         let dense = if let Some(worker) = worker {
-            self.dense_scores(query, project_filter.as_deref(), &units, worker)?
+            self.dense_scores(query, project, units, worker)?
         } else {
             HashMap::new()
         };
@@ -523,9 +657,16 @@ impl NativeStore {
         include_meta: bool,
         worker: Option<&mut WorkerClient>,
     ) -> Result<String, String> {
-        let mut output = self.recall(
+        let project_filter = if project.is_empty() {
+            None
+        } else {
+            Some(project_slug(project))
+        };
+        let loaded = self.load_project(project_filter.as_deref())?;
+        let mut output = self.recall_loaded(
             query,
-            project,
+            project_filter.as_deref(),
+            &loaded,
             limit,
             "full",
             include_invalid,
@@ -533,7 +674,7 @@ impl NativeStore {
             worker,
         )?;
         if !expand_ids.trim().is_empty() && !project.is_empty() {
-            let units = self.load_units(Some(&project_slug(project)))?;
+            let units = &loaded.units;
             let existing: HashSet<String> = serde_json::from_str::<Value>(&output)
                 .ok()
                 .and_then(|value| value.as_array().cloned())
@@ -681,20 +822,17 @@ impl NativeStore {
     ) -> Result<Arc<DenseIndex>, String> {
         let expected_identity = worker.model_identity().to_owned();
         let current_ids: HashSet<String> = units.iter().map(|unit| unit.id.clone()).collect();
-        if let Some(cached) = self
-            .dense_cache
+        if let Some(cached) = self.cached_dense_index(project, &expected_identity, &current_ids)? {
+            return Ok(cached);
+        }
+        let _local_build_guard = self
+            .dense_build_lock
             .lock()
-            .map_err(|_| "lock dense cache".to_owned())?
-            .get(project)
-            .filter(|index| {
-                index.version == DENSE_INDEX_VERSION
-                    && index.model_identity == expected_identity
-                    && index.normalization == DENSE_NORMALIZATION
-                    && index.vectors.len() == current_ids.len()
-                    && current_ids.iter().all(|id| index.vectors.contains_key(id))
-            })
-        {
-            return Ok(Arc::clone(cached));
+            .map_err(|_| "lock dense build".to_owned())?;
+        let _writer_guard =
+            DenseWriterGuard::acquire(self.project_dir(project).join("rust_dense_index.lock"))?;
+        if let Some(cached) = self.cached_dense_index(project, &expected_identity, &current_ids)? {
+            return Ok(cached);
         }
 
         let mut changed = false;
@@ -779,7 +917,33 @@ impl NativeStore {
             .lock()
             .map_err(|_| "lock dense cache".to_owned())?
             .insert(project.to_owned(), Arc::clone(&index));
+        self.touch_dense_cache(project);
         Ok(index)
+    }
+
+    fn cached_dense_index(
+        &self,
+        project: &str,
+        expected_identity: &str,
+        current_ids: &HashSet<String>,
+    ) -> Result<Option<Arc<DenseIndex>>, String> {
+        let cached = self
+            .dense_cache
+            .lock()
+            .map_err(|_| "lock dense cache".to_owned())?
+            .get(project)
+            .filter(|index| {
+                index.version == DENSE_INDEX_VERSION
+                    && index.model_identity == expected_identity
+                    && index.normalization == DENSE_NORMALIZATION
+                    && index.vectors.len() == current_ids.len()
+                    && current_ids.iter().all(|id| index.vectors.contains_key(id))
+            })
+            .cloned();
+        if cached.is_some() {
+            self.touch_dense_cache(project);
+        }
+        Ok(cached)
     }
 
     fn read_dense_index(&self, project: &str) -> Result<DenseIndex, String> {
@@ -791,6 +955,9 @@ impl NativeStore {
     fn invalidate_dense_index(&self, project: &str) -> Result<(), String> {
         if let Ok(mut cache) = self.dense_cache.lock() {
             cache.remove(project);
+        }
+        if let Ok(mut order) = self.dense_cache_order.lock() {
+            order.retain(|current| current != project);
         }
         let path = self.project_dir(project).join("rust_dense_index.json");
         match fs::remove_file(path) {
@@ -804,37 +971,50 @@ impl NativeStore {
         let dir = self.project_dir(project);
         fs::create_dir_all(&dir).map_err(|err| format!("create dense index directory: {err}"))?;
         let path = dir.join("rust_dense_index.json");
-        let temp = dir.join("rust_dense_index.json.part");
+        let temp = dir.join(format!("rust_dense_index.{}.part", Uuid::new_v4().simple()));
         let bytes =
             serde_json::to_vec(index).map_err(|err| format!("encode dense index: {err}"))?;
         fs::write(&temp, bytes).map_err(|err| format!("write dense index: {err}"))?;
-        fs::rename(&temp, path).map_err(|err| format!("publish dense index: {err}"))
+        atomic_replace(&temp, &path).map_err(|err| format!("publish dense index: {err}"))
     }
 
     fn load_project(&self, project: Option<&str>) -> Result<Arc<LoadedProject>, String> {
         let key = project.map(str::to_owned);
-        let signature = self.store_signature(project)?;
-        if let Some(cached) = self
-            .units_cache
-            .lock()
-            .map_err(|_| "lock units cache".to_owned())?
-            .get(&key)
-            .filter(|cached| cached.signature == signature)
-        {
-            return Ok(Arc::clone(cached));
-        }
+        for _ in 0..3 {
+            let generation = self.project_generation(project)?;
+            let signature = self.store_signature(project)?;
+            let cached = self
+                .units_cache
+                .lock()
+                .map_err(|_| "lock units cache".to_owned())?
+                .get(&key)
+                .filter(|cached| cached.generation == generation && cached.signature == signature)
+                .cloned();
+            if let Some(cached) = cached {
+                self.touch_units_cache(&key);
+                return Ok(Arc::clone(&cached));
+            }
 
-        let units = self.load_units_uncached(project)?;
-        let loaded = Arc::new(LoadedProject {
-            signature,
-            lexical: LexicalIndex::build(&units),
-            units,
-        });
-        self.units_cache
-            .lock()
-            .map_err(|_| "lock units cache".to_owned())?
-            .insert(key, Arc::clone(&loaded));
-        Ok(loaded)
+            let units = self.load_units_uncached(project)?;
+            let final_generation = self.project_generation(project)?;
+            let final_signature = self.store_signature(project)?;
+            if generation != final_generation || signature != final_signature {
+                continue;
+            }
+            let loaded = Arc::new(LoadedProject {
+                signature: final_signature,
+                generation: final_generation,
+                lexical: LexicalIndex::build(&units),
+                units,
+            });
+            self.units_cache
+                .lock()
+                .map_err(|_| "lock units cache".to_owned())?
+                .insert(key.clone(), Arc::clone(&loaded));
+            self.touch_units_cache(&key);
+            return Ok(loaded);
+        }
+        Err("store changed repeatedly while building a resident snapshot".to_owned())
     }
 
     fn load_units(&self, project: Option<&str>) -> Result<Vec<TraceUnit>, String> {
@@ -944,16 +1124,75 @@ impl NativeStore {
         Ok(StoreSignature { database, traces })
     }
 
+    fn project_generation(&self, project: Option<&str>) -> Result<GenerationSnapshot, String> {
+        let conn = self.connection()?;
+        let mut stmt = conn
+            .prepare("SELECT project, generation FROM project_generation ORDER BY project")
+            .map_err(|err| format!("prepare project generations: {err}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(|err| format!("read project generation: {err}"))?;
+        let mut generations = Vec::new();
+        for row in rows {
+            let row = row.map_err(|err| format!("decode project generation: {err}"))?;
+            if project.is_none_or(|wanted| wanted == row.0) {
+                generations.push(row);
+            }
+        }
+        if let Some(project) = project {
+            if generations.is_empty() {
+                generations.push((project.to_owned(), 0));
+            }
+        }
+        Ok(GenerationSnapshot(generations))
+    }
+
     fn invalidate_project_cache(&self, project: &str) {
         if let Ok(mut cache) = self.units_cache.lock() {
             cache.remove(&Some(project.to_owned()));
             cache.remove(&None);
+        }
+        if let Ok(mut order) = self.units_cache_order.lock() {
+            order.retain(|key| key.as_deref() != Some(project) && key.is_some());
         }
     }
 
     fn invalidate_all_project_caches(&self) {
         if let Ok(mut cache) = self.units_cache.lock() {
             cache.clear();
+        }
+        if let Ok(mut order) = self.units_cache_order.lock() {
+            order.clear();
+        }
+    }
+
+    fn touch_units_cache(&self, key: &Option<String>) {
+        let Ok(mut order) = self.units_cache_order.lock() else {
+            return;
+        };
+        order.retain(|current| current != key);
+        order.push(key.clone());
+        while order.len() > self.cache_limit {
+            let evicted = order.remove(0);
+            if let Ok(mut cache) = self.units_cache.lock() {
+                cache.remove(&evicted);
+            }
+        }
+    }
+
+    fn touch_dense_cache(&self, project: &str) {
+        let Ok(mut order) = self.dense_cache_order.lock() else {
+            return;
+        };
+        order.retain(|current| current != project);
+        order.push(project.to_owned());
+        while order.len() > self.cache_limit {
+            let evicted = order.remove(0);
+            if let Ok(mut cache) = self.dense_cache.lock() {
+                cache.remove(&evicted);
+            }
         }
     }
 
@@ -1332,7 +1571,7 @@ pub fn trim_token_budget(text: String, token_budget: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::NativeStore;
+    use super::{lexical_scores_with_index, LexicalIndex, NativeStore, TraceUnit};
     use serde_json::Value;
     use std::sync::Arc;
     use tempfile::tempdir;
@@ -1426,6 +1665,123 @@ mod tests {
             .recall("beta", "mmem", 10, "full", false, false, None)
             .expect("status-refreshed recall");
         assert!(!hidden.contains(&second));
+    }
+
+    #[test]
+    fn durable_generation_refreshes_across_store_instances() {
+        let root = tempdir().expect("temp store");
+        let first_store = NativeStore::new(root.path().to_path_buf()).expect("first store");
+        first_store
+            .observe(
+                "alpha from first host".to_owned(),
+                "session-1".to_owned(),
+                "mmem".to_owned(),
+                "observation".to_owned(),
+                "observation".to_owned(),
+                serde_json::json!({}),
+            )
+            .expect("first observe");
+        first_store
+            .recall("beta", "mmem", 10, "full", false, false, None)
+            .expect("prime resident snapshot");
+
+        let second_store = NativeStore::new(root.path().to_path_buf()).expect("second store");
+        let second = second_store
+            .observe(
+                "beta from second host".to_owned(),
+                "session-2".to_owned(),
+                "mmem".to_owned(),
+                "observation".to_owned(),
+                "observation".to_owned(),
+                serde_json::json!({}),
+            )
+            .expect("second observe");
+        let refreshed = first_store
+            .recall("beta", "mmem", 10, "full", false, false, None)
+            .expect("cross-host refresh");
+        assert!(refreshed.contains(&second));
+
+        second_store
+            .invalidate(&second, "cross-host status refresh", "", "tester")
+            .expect("cross-host invalidate");
+        let hidden = first_store
+            .recall("beta", "mmem", 10, "full", false, false, None)
+            .expect("cross-host status visibility");
+        assert!(!hidden.contains(&second));
+    }
+
+    #[test]
+    fn indexed_bm25_preserves_duplicate_terms_and_fallback() {
+        let units = vec![
+            TraceUnit {
+                id: "one".to_owned(),
+                session_id: "s".to_owned(),
+                project: "mmem".to_owned(),
+                timestamp: "2026-01-01T00:00:00Z".to_owned(),
+                content: "rust cache".to_owned(),
+                hook_type: "observation".to_owned(),
+                source_type: "observation".to_owned(),
+                metadata: serde_json::json!({}),
+                seq: Some(0),
+                status: "active".to_owned(),
+                superseded_by: None,
+                invalidated_reason: None,
+            },
+            TraceUnit {
+                id: "two".to_owned(),
+                session_id: "s".to_owned(),
+                project: "mmem".to_owned(),
+                timestamp: "2026-01-01T00:00:01Z".to_owned(),
+                content: "rust worker".to_owned(),
+                hook_type: "observation".to_owned(),
+                source_type: "observation".to_owned(),
+                metadata: serde_json::json!({}),
+                seq: Some(1),
+                status: "active".to_owned(),
+                superseded_by: None,
+                invalidated_reason: None,
+            },
+        ];
+        let index = LexicalIndex::build(&units);
+        let once = lexical_scores_with_index("rust", &units, &index);
+        let twice = lexical_scores_with_index("rust rust", &units, &index);
+        assert!((twice["one"] - 2.0 * once["one"]).abs() < 1e-12);
+        assert!((twice["two"] - 2.0 * once["two"]).abs() < 1e-12);
+
+        let common_units = vec![
+            TraceUnit {
+                id: "a".to_owned(),
+                session_id: "s".to_owned(),
+                project: "mmem".to_owned(),
+                timestamp: "2026-01-01T00:00:00Z".to_owned(),
+                content: "common".to_owned(),
+                hook_type: "observation".to_owned(),
+                source_type: "observation".to_owned(),
+                metadata: serde_json::json!({}),
+                seq: Some(0),
+                status: "active".to_owned(),
+                superseded_by: None,
+                invalidated_reason: None,
+            },
+            TraceUnit {
+                id: "b".to_owned(),
+                session_id: "s".to_owned(),
+                project: "mmem".to_owned(),
+                timestamp: "2026-01-01T00:00:01Z".to_owned(),
+                content: "common".to_owned(),
+                hook_type: "observation".to_owned(),
+                source_type: "observation".to_owned(),
+                metadata: serde_json::json!({}),
+                seq: Some(1),
+                status: "active".to_owned(),
+                superseded_by: None,
+                invalidated_reason: None,
+            },
+        ];
+        let common_index = LexicalIndex::build(&common_units);
+        let fallback = lexical_scores_with_index("common common", &common_units, &common_index);
+        assert_eq!(fallback["a"], 2.0);
+        assert_eq!(fallback["b"], 2.0);
     }
 
     #[test]

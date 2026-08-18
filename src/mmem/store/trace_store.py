@@ -86,7 +86,29 @@ class TraceStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS project_generation (
+                    project TEXT PRIMARY KEY,
+                    generation INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
             conn.commit()
+
+    def project_generation(self, project: str | None = None) -> tuple[tuple[str, int], ...]:
+        """Return the durable mutation generation used by cross-process readers."""
+        query = "SELECT project, generation FROM project_generation"
+        params: tuple[str, ...] = ()
+        if project:
+            query += " WHERE project = ?"
+            params = (safe_component(project),)
+        query += " ORDER BY project"
+        with sqlite3.connect(self._db_path) as conn:
+            rows = conn.execute(query, params).fetchall()
+        if project and not rows:
+            return ((safe_component(project), 0),)
+        return tuple((str(name), int(generation)) for name, generation in rows)
 
     def _project_dir(self, project: str) -> Path:
         path = self.root / "projects" / safe_component(project) / "traces"
@@ -140,6 +162,13 @@ class TraceStore:
                 WHERE session_id = ? AND project = ?
                 """,
                 (unit.session_id, unit.project),
+            )
+            conn.execute(
+                """
+                INSERT INTO project_generation (project, generation) VALUES (?, 1)
+                ON CONFLICT(project) DO UPDATE SET generation = generation + 1
+                """,
+                (unit.project,),
             )
             conn.commit()
         finally:
@@ -240,6 +269,13 @@ class TraceStore:
                     invalidated_by,
                 ),
             )
+            conn.execute(
+                """
+                INSERT INTO project_generation (project, generation) VALUES (?, 1)
+                ON CONFLICT(project) DO UPDATE SET generation = generation + 1
+                """,
+                (project,),
+            )
             conn.commit()
         # Sidecar changes don't alter the trace-file signature the unit cache is
         # keyed on — drop the cache so load_units picks up the new status.
@@ -273,6 +309,18 @@ class TraceStore:
                 """,
                 (merged, observation_id),
             )
+            project_row = conn.execute(
+                "SELECT project FROM unit_status WHERE observation_id = ?",
+                (observation_id,),
+            ).fetchone()
+            if project_row is not None:
+                conn.execute(
+                    """
+                    INSERT INTO project_generation (project, generation) VALUES (?, 1)
+                    ON CONFLICT(project) DO UPDATE SET generation = generation + 1
+                    """,
+                    (project_row[0],),
+                )
             conn.commit()
         self._units_cache.clear()
         self._status_version += 1
