@@ -5,7 +5,9 @@ import re
 from functools import lru_cache
 
 _QUOTED_RE = re.compile(r'"([^"]{2,80})"|\'([^\']{2,80})\'')
-_CAMEL_RE = re.compile(r"\b[A-Z][a-z]+(?:[A-Z][a-z]+)+\b")
+# Accept both ordinary CamelCase and identifiers such as OpenVINO, where the
+# final component is an all-caps acronym without a lowercase tail.
+_CAMEL_RE = re.compile(r"\b[A-Z][a-z]+(?:[A-Z][A-Za-z0-9]*)+\b")
 _UPPER_RE = re.compile(r"\b[A-Z]{2,}\b")
 _FILE_RE = re.compile(r"\b[\w./\\-]+\.(?:py|ts|tsx|js|json|md|mjs)\b", re.IGNORECASE)
 
