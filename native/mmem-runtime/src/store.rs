@@ -1,0 +1,959 @@
+//! Rust reference store/index/retrieval used by the native host.
+//!
+//! The persistent format intentionally mirrors the Python oracle: append-only
+//! JSONL traces plus the existing `mmem.db` sidecar for sessions and curation
+//! status.  This lets both runtimes read the same data during migration and
+//! makes a Rust host restart lossless.
+
+use crate::worker::WorkerClient;
+use chrono::{SecondsFormat, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use uuid::Uuid;
+
+const MEMORY_TOOLS: [&str; 8] = [
+    "memory_observe",
+    "memory_recall",
+    "memory_save",
+    "memory_sessions",
+    "memory_smart_search",
+    "memory_invalidate",
+    "memory_reactivate",
+    "zeromem_explain",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TraceUnit {
+    pub id: String,
+    pub session_id: String,
+    pub project: String,
+    pub timestamp: String,
+    pub content: String,
+    #[serde(default = "default_observation")]
+    pub hook_type: String,
+    #[serde(default = "default_observation")]
+    pub source_type: String,
+    #[serde(default)]
+    pub metadata: Value,
+    #[serde(default)]
+    pub seq: Option<i64>,
+    #[serde(skip)]
+    pub status: String,
+    #[serde(skip)]
+    pub superseded_by: Option<String>,
+    #[serde(skip)]
+    pub invalidated_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DenseIndex {
+    version: u8,
+    model_identity: String,
+    dimension: usize,
+    vectors: HashMap<String, Vec<f32>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeStore {
+    pub root: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+struct ScoredUnit {
+    unit: TraceUnit,
+    score: f64,
+    supersedes: Option<String>,
+    supersedes_reason: Option<String>,
+}
+
+impl NativeStore {
+    pub fn from_env() -> Result<Self, String> {
+        let raw = std::env::var("MMEM_DATA_DIR").unwrap_or_else(|_| ".mmem-data".to_owned());
+        let path = PathBuf::from(raw);
+        let root = if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir()
+                .map_err(|err| format!("resolve MMEM_DATA_DIR: {err}"))?
+                .join(path)
+        };
+        Self::new(root)
+    }
+
+    pub fn new(root: PathBuf) -> Result<Self, String> {
+        fs::create_dir_all(&root).map_err(|err| format!("create native data root: {err}"))?;
+        let store = Self { root };
+        store.with_connection(|conn| {
+            conn.execute_batch(
+                "
+                CREATE TABLE IF NOT EXISTS sessions (
+                    session_id TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    started_at TEXT NOT NULL,
+                    ended_at TEXT,
+                    observation_count INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (session_id, project)
+                );
+                CREATE TABLE IF NOT EXISTS unit_status (
+                    observation_id TEXT PRIMARY KEY,
+                    project TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    superseded_by TEXT,
+                    invalidated_at TEXT,
+                    invalidated_reason TEXT,
+                    invalidated_by TEXT
+                );
+                ",
+            )
+            .map_err(|err| format!("initialize native store: {err}"))
+        })?;
+        Ok(store)
+    }
+
+    pub fn observe(
+        &self,
+        content: String,
+        session_id: String,
+        project: String,
+        hook_type: String,
+        source_type: String,
+        metadata: Value,
+    ) -> Result<String, String> {
+        let project = project_slug(&project);
+        let id = Uuid::new_v4().simple().to_string();
+        let mut unit = TraceUnit {
+            id: id.clone(),
+            session_id,
+            project,
+            timestamp: now_iso(),
+            content,
+            hook_type,
+            source_type,
+            metadata: if metadata.is_object() { metadata } else { json!({}) },
+            seq: None,
+            status: "active".to_owned(),
+            superseded_by: None,
+            invalidated_reason: None,
+        };
+        self.append(&mut unit)?;
+        Ok(id)
+    }
+
+    pub fn save(
+        &self,
+        content: String,
+        session_id: String,
+        project: String,
+        memory_type: String,
+        concepts: String,
+        files: String,
+        supersedes: String,
+        supersedes_reason: String,
+    ) -> Result<String, String> {
+        let metadata = json!({
+            "memory_type": memory_type,
+            "concepts": split_csv(&concepts),
+            "files": split_csv(&files),
+            "weight": 2.0,
+        });
+        let project = project_slug(&project);
+        let id = self.observe(
+            content,
+            if session_id.is_empty() { "manual".to_owned() } else { session_id.clone() },
+            project.clone(),
+            "memory_save".to_owned(),
+            "curated".to_owned(),
+            metadata,
+        )?;
+        let old = supersedes.trim();
+        if !old.is_empty() {
+            let reason = if supersedes_reason.trim().is_empty() {
+                format!("superseded by newer save {id}")
+            } else {
+                supersedes_reason.trim().to_owned()
+            };
+            self.set_status(old, &project, "superseded", Some(&id), &reason, &session_id)?;
+        }
+        Ok(id)
+    }
+
+    fn append(&self, unit: &mut TraceUnit) -> Result<(), String> {
+        let trace_path = self.trace_path(&unit.project, &unit.session_id);
+        if let Some(parent) = trace_path.parent() {
+            fs::create_dir_all(parent).map_err(|err| format!("create trace directory: {err}"))?;
+        }
+        let mut conn = self.connection()?;
+        let tx = conn
+            .transaction()
+            .map_err(|err| format!("begin trace append: {err}"))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO sessions (session_id, project, started_at, observation_count) VALUES (?1, ?2, ?3, 0)",
+            params![unit.session_id, unit.project, unit.timestamp],
+        )
+        .map_err(|err| format!("ensure trace session: {err}"))?;
+        let seq: i64 = tx
+            .query_row(
+                "SELECT observation_count FROM sessions WHERE session_id = ?1 AND project = ?2",
+                params![unit.session_id, unit.project],
+                |row| row.get(0),
+            )
+            .map_err(|err| format!("read trace sequence: {err}"))?;
+        unit.seq = Some(seq);
+        let trace_json = json!({
+            "id": unit.id,
+            "session_id": unit.session_id,
+            "project": unit.project,
+            "timestamp": unit.timestamp,
+            "content": unit.content,
+            "hook_type": unit.hook_type,
+            "source_type": unit.source_type,
+            "metadata": unit.metadata,
+            "seq": unit.seq,
+        });
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&trace_path)
+            .map_err(|err| format!("open trace file: {err}"))?;
+        serde_json::to_writer(&mut file, &trace_json)
+            .map_err(|err| format!("encode trace unit: {err}"))?;
+        file.write_all(b"\n")
+            .map_err(|err| format!("append trace unit: {err}"))?;
+        tx.execute(
+            "UPDATE sessions SET observation_count = observation_count + 1 WHERE session_id = ?1 AND project = ?2",
+            params![unit.session_id, unit.project],
+        )
+        .map_err(|err| format!("update trace sequence: {err}"))?;
+        tx.commit().map_err(|err| format!("commit trace append: {err}"))?;
+        Ok(())
+    }
+
+    pub fn invalidate(
+        &self,
+        observation_id: &str,
+        reason: &str,
+        superseded_by: &str,
+        session_id: &str,
+    ) -> Result<(), String> {
+        if reason.trim().is_empty() {
+            return Err("reason is required to invalidate a unit".to_owned());
+        }
+        let project = self
+            .find_project(observation_id)?
+            .ok_or_else(|| format!("unknown observation_id: {observation_id}"))?;
+        let status = if superseded_by.trim().is_empty() {
+            "invalid"
+        } else {
+            "superseded"
+        };
+        self.set_status(
+            observation_id,
+            &project,
+            status,
+            (!superseded_by.trim().is_empty()).then_some(superseded_by.trim()),
+            reason,
+            session_id,
+        )
+    }
+
+    pub fn reactivate(&self, observation_id: &str, session_id: &str, reason: &str) -> Result<(), String> {
+        if self.find_project(observation_id)?.is_none() {
+            return Err(format!("unknown observation_id: {observation_id}"));
+        }
+        let conn = self.connection()?;
+        let old: Option<String> = conn
+            .query_row(
+                "SELECT invalidated_reason FROM unit_status WHERE observation_id = ?1",
+                params![observation_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| format!("read curation status: {err}"))?;
+        let note = format!("REACTIVATED {} by {}: {}", now_iso(), session_id, reason);
+        let merged = match old.filter(|value| !value.is_empty()) {
+            Some(value) => format!("{value} | {note}"),
+            None => note,
+        };
+        conn.execute(
+            "UPDATE unit_status SET status = 'active', superseded_by = NULL, invalidated_reason = ?1 WHERE observation_id = ?2",
+            params![merged, observation_id],
+        )
+        .map_err(|err| format!("reactivate unit: {err}"))?;
+        Ok(())
+    }
+
+    fn set_status(
+        &self,
+        observation_id: &str,
+        project: &str,
+        status: &str,
+        superseded_by: Option<&str>,
+        reason: &str,
+        invalidated_by: &str,
+    ) -> Result<(), String> {
+        if !matches!(status, "active" | "superseded" | "invalid") {
+            return Err(format!("invalid status: {status}"));
+        }
+        if status != "active" && reason.trim().is_empty() {
+            return Err("reason is required when changing status away from active".to_owned());
+        }
+        let conn = self.connection()?;
+        conn.execute(
+            "INSERT INTO unit_status (observation_id, project, status, superseded_by, invalidated_at, invalidated_reason, invalidated_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(observation_id) DO UPDATE SET project=excluded.project, status=excluded.status,
+             superseded_by=excluded.superseded_by, invalidated_at=excluded.invalidated_at,
+             invalidated_reason=excluded.invalidated_reason, invalidated_by=excluded.invalidated_by",
+            params![observation_id, project, status, superseded_by, now_iso(), reason, invalidated_by],
+        )
+        .map_err(|err| format!("set curation status: {err}"))?;
+        Ok(())
+    }
+
+    pub fn sessions(&self, project: &str) -> Result<String, String> {
+        let conn = self.connection()?;
+        let mut stmt = if project.is_empty() {
+            conn.prepare("SELECT session_id, project, started_at, ended_at, observation_count FROM sessions WHERE session_id != '' ORDER BY started_at DESC")
+        } else {
+            conn.prepare("SELECT session_id, project, started_at, ended_at, observation_count FROM sessions WHERE project = ?1 AND session_id != '' ORDER BY started_at DESC")
+        }
+        .map_err(|err| format!("prepare sessions: {err}"))?;
+        let rows = if project.is_empty() {
+            stmt.query_map([], session_json)
+        } else {
+            stmt.query_map(params![project_slug(project)], session_json)
+        }
+        .map_err(|err| format!("read sessions: {err}"))?;
+        let mut output = Vec::new();
+        for row in rows {
+            output.push(row.map_err(|err| format!("decode session: {err}"))?);
+        }
+        serde_json::to_string_pretty(&output).map_err(|err| format!("encode sessions: {err}"))
+    }
+
+    pub fn recall(
+        &self,
+        query: &str,
+        project: &str,
+        limit: usize,
+        format: &str,
+        include_invalid: bool,
+        include_meta: bool,
+        worker: Option<&mut WorkerClient>,
+    ) -> Result<String, String> {
+        let project_filter = if project.is_empty() { None } else { Some(project_slug(project)) };
+        let units = self.load_units(project_filter.as_deref())?;
+        let lexical = lexical_scores(query, &units);
+        let dense = if let Some(worker) = worker {
+            self.dense_scores(query, project_filter.as_deref(), &units, worker)?
+        } else {
+            HashMap::new()
+        };
+        let scores = fuse_scores(&lexical, &dense);
+        let unit_map: HashMap<String, TraceUnit> = units.iter().cloned().map(|u| (u.id.clone(), u)).collect();
+        let mut ranked: Vec<ScoredUnit> = units
+            .into_iter()
+            .filter_map(|unit| {
+                if !include_invalid && unit.status != "active" {
+                    return None;
+                }
+                if !include_meta && is_meta_observation(&unit.content) {
+                    return None;
+                }
+                let score = scores.get(&unit.id).copied().unwrap_or(0.0);
+                if score <= 0.0 {
+                    return None;
+                }
+                Some(ScoredUnit { unit, score, supersedes: None, supersedes_reason: None })
+            })
+            .collect();
+        ranked.sort_by(|left, right| right.score.total_cmp(&left.score).then_with(|| left.unit.id.cmp(&right.unit.id)));
+
+        if !include_invalid {
+            let superseded = unit_map
+                .values()
+                .filter(|unit| unit.status == "superseded")
+                .filter_map(|unit| scores.get(&unit.id).map(|score| (unit, *score)))
+                .max_by(|left, right| left.1.total_cmp(&right.1));
+            let active = ranked.first().map(|item| item.score);
+            if let Some((old, old_score)) = superseded {
+                if active.is_none_or(|score| old_score > score) {
+                    if let Some(replacement) = resolve_superseded(&old.id, &unit_map) {
+                        ranked = vec![ScoredUnit {
+                            unit: replacement,
+                            score: old_score,
+                            supersedes: Some(old.id.clone()),
+                            supersedes_reason: old.invalidated_reason.clone(),
+                        }];
+                    }
+                }
+            }
+        }
+        ranked.truncate(limit.max(1));
+        format_hits(&ranked, format)
+    }
+
+    pub fn smart_search(
+        &self,
+        query: &str,
+        project: &str,
+        limit: usize,
+        expand_ids: &str,
+        format: &str,
+        include_invalid: bool,
+        include_meta: bool,
+        worker: Option<&mut WorkerClient>,
+    ) -> Result<String, String> {
+        let mut output = self.recall(query, project, limit, "full", include_invalid, include_meta, worker)?;
+        if !expand_ids.trim().is_empty() && !project.is_empty() {
+            let units = self.load_units(Some(&project_slug(project)))?;
+            let existing: HashSet<String> = serde_json::from_str::<Value>(&output)
+                .ok()
+                .and_then(|value| value.as_array().cloned())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|item| item.get("observation_id").and_then(Value::as_str).map(str::to_owned))
+                .collect();
+            let mut hits: Vec<Value> = serde_json::from_str(&output).unwrap_or_default();
+            for wanted in expand_ids.split(',').map(str::trim).filter(|id| !id.is_empty()) {
+                if existing.contains(wanted) {
+                    continue;
+                }
+                if let Some(unit) = units.iter().find(|unit| unit.id == wanted) {
+                    if !include_invalid && unit.status == "invalid" {
+                        return Err(format!("observation {wanted} is invalid; pass include_invalid=1 to inspect it"));
+                    }
+                    hits.push(json!({
+                        "observation_id": unit.id,
+                        "score": 0.0,
+                        "session_id": unit.session_id,
+                        "project": unit.project,
+                        "timestamp": unit.timestamp,
+                        "hook_type": unit.hook_type,
+                        "source_type": unit.source_type,
+                        "content": unit.content,
+                        "metadata": unit.metadata,
+                        "supersedes": Value::Null,
+                        "supersedes_reason": Value::Null,
+                    }));
+                }
+            }
+            output = format_values(hits, format);
+        } else if format != "full" && output != "No matching observations found." {
+            if let Ok(hits) = serde_json::from_str::<Vec<Value>>(&output) {
+                output = format_values(hits, format);
+            }
+        }
+        Ok(output)
+    }
+
+    pub fn explain(&self, project: &str, query: &str) -> Result<String, String> {
+        let project_filter = if project.is_empty() { None } else { Some(project_slug(project)) };
+        let units = self.load_units(project_filter.as_deref())?;
+        let dense_indexed = project_filter
+            .as_deref()
+            .map(|name| self.read_dense_index(name).map(|index| index.vectors.len()).unwrap_or(0))
+            .unwrap_or(0);
+        let payload = json!({
+            "backend": "rust-native",
+            "query": query,
+            "project": project_filter,
+            "units": units.len(),
+            "dense_indexed": dense_indexed,
+            "retrieval": "bm25 + optional OpenVINO dense fusion",
+            "status": status_summary(&units),
+        });
+        serde_json::to_string_pretty(&payload).map_err(|err| format!("encode explanation: {err}"))
+    }
+
+    pub fn rebuild_index(&self, project: &str, worker: &mut WorkerClient) -> Result<Value, String> {
+        let project = project_slug(project);
+        let units = self.load_units(Some(&project))?;
+        let index = self.ensure_dense_index(&project, &units, worker)?;
+        Ok(json!({
+            "project": project,
+            "units": units.len(),
+            "dense_indexed": index.vectors.len(),
+            "dimension": index.dimension,
+            "backend": "rust-native-openvino",
+        }))
+    }
+
+    fn dense_scores(
+        &self,
+        query: &str,
+        project: Option<&str>,
+        units: &[TraceUnit],
+        worker: &mut WorkerClient,
+    ) -> Result<HashMap<String, f64>, String> {
+        if query.trim().is_empty() || units.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let Some(project) = project else {
+            return Ok(HashMap::new());
+        };
+        let index = self.ensure_dense_index(project, units, worker)?;
+        let response = worker.embed(vec![query.to_owned()])?;
+        if !response.ok {
+            return Err(response.error.unwrap_or_else(|| "dense query failed".to_owned()));
+        }
+        let query_vector: Vec<f32> = serde_json::from_value(
+            response.payload.get("vectors").and_then(|value| value.get(0)).cloned().unwrap_or(Value::Null),
+        )
+        .map_err(|err| format!("decode dense query: {err}"))?;
+        let mut scores = HashMap::new();
+        for unit in units {
+            if let Some(vector) = index.vectors.get(&unit.id) {
+                scores.insert(unit.id.clone(), cosine(&query_vector, vector));
+            }
+        }
+        Ok(scores)
+    }
+
+    fn ensure_dense_index(
+        &self,
+        project: &str,
+        units: &[TraceUnit],
+        worker: &mut WorkerClient,
+    ) -> Result<DenseIndex, String> {
+        let mut index = self.read_dense_index(project).unwrap_or_else(|_| DenseIndex {
+            version: 1,
+            model_identity: std::env::var("MMEM_RUNTIME_MODEL_IDENTITY").unwrap_or_else(|_| "openvino".to_owned()),
+            dimension: 0,
+            vectors: HashMap::new(),
+        });
+        let missing: Vec<&TraceUnit> = units.iter().filter(|unit| !index.vectors.contains_key(&unit.id)).collect();
+        for chunk in missing.chunks(32) {
+            let response = worker.embed(chunk.iter().map(|unit| unit.content.clone()).collect())?;
+            if !response.ok {
+                return Err(response.error.unwrap_or_else(|| "dense index update failed".to_owned()));
+            }
+            let vectors: Vec<Vec<f32>> = serde_json::from_value(response.payload.get("vectors").cloned().unwrap_or(Value::Null))
+                .map_err(|err| format!("decode dense index vectors: {err}"))?;
+            if vectors.len() != chunk.len() {
+                return Err("dense worker returned a vector count mismatch".to_owned());
+            }
+            index.dimension = response.dimension.unwrap_or_else(|| vectors.first().map_or(0, Vec::len));
+            for (unit, vector) in chunk.iter().zip(vectors) {
+                index.vectors.insert(unit.id.clone(), vector);
+            }
+        }
+        self.write_dense_index(project, &index)?;
+        Ok(index)
+    }
+
+    fn read_dense_index(&self, project: &str) -> Result<DenseIndex, String> {
+        let path = self.project_dir(project).join("rust_dense_index.json");
+        let bytes = fs::read(&path).map_err(|err| format!("read dense index: {err}"))?;
+        serde_json::from_slice(&bytes).map_err(|err| format!("decode dense index: {err}"))
+    }
+
+    fn write_dense_index(&self, project: &str, index: &DenseIndex) -> Result<(), String> {
+        let dir = self.project_dir(project);
+        fs::create_dir_all(&dir).map_err(|err| format!("create dense index directory: {err}"))?;
+        let path = dir.join("rust_dense_index.json");
+        let temp = dir.join("rust_dense_index.json.part");
+        let bytes = serde_json::to_vec(index).map_err(|err| format!("encode dense index: {err}"))?;
+        fs::write(&temp, bytes).map_err(|err| format!("write dense index: {err}"))?;
+        fs::rename(&temp, path).map_err(|err| format!("publish dense index: {err}"))
+    }
+
+    fn load_units(&self, project: Option<&str>) -> Result<Vec<TraceUnit>, String> {
+        let projects_root = self.root.join("projects");
+        if !projects_root.exists() {
+            return Ok(Vec::new());
+        }
+        let mut project_dirs: Vec<PathBuf> = fs::read_dir(&projects_root)
+            .map_err(|err| format!("read projects: {err}"))?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.is_dir())
+            .filter(|path| project.map_or(true, |wanted| path.file_name().and_then(|name| name.to_str()) == Some(wanted)))
+            .collect();
+        project_dirs.sort();
+        let statuses = self.statuses()?;
+        let mut units = Vec::new();
+        let mut sequence: HashMap<(String, String), i64> = HashMap::new();
+        for project_dir in project_dirs {
+            let traces = project_dir.join("traces");
+            if !traces.exists() {
+                continue;
+            }
+            let mut files: Vec<PathBuf> = fs::read_dir(&traces)
+                .map_err(|err| format!("read traces: {err}"))?
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("jsonl"))
+                .collect();
+            files.sort();
+            for file in files {
+                let reader = BufReader::new(File::open(&file).map_err(|err| format!("open trace: {err}"))?);
+                for line in reader.lines() {
+                    let line = line.map_err(|err| format!("read trace: {err}"))?;
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let mut unit: TraceUnit = serde_json::from_str(&line).map_err(|err| format!("decode trace unit: {err}"))?;
+                    if unit.seq.is_none() {
+                        let key = (unit.project.clone(), unit.session_id.clone());
+                        let next = sequence.entry(key).or_insert(0);
+                        unit.seq = Some(*next);
+                        *next += 1;
+                    }
+                    if let Some(status) = statuses.get(&unit.id) {
+                        unit.status = status.status.clone();
+                        unit.superseded_by = status.superseded_by.clone();
+                        unit.invalidated_reason = status.invalidated_reason.clone();
+                    } else {
+                        unit.status = "active".to_owned();
+                    }
+                    units.push(unit);
+                }
+            }
+        }
+        Ok(units)
+    }
+
+    fn statuses(&self) -> Result<HashMap<String, StatusRow>, String> {
+        let conn = self.connection()?;
+        let mut stmt = conn
+            .prepare("SELECT observation_id, status, superseded_by, invalidated_reason FROM unit_status")
+            .map_err(|err| format!("prepare statuses: {err}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    StatusRow {
+                        status: row.get(1)?,
+                        superseded_by: row.get(2)?,
+                        invalidated_reason: row.get(3)?,
+                    },
+                ))
+            })
+            .map_err(|err| format!("read statuses: {err}"))?;
+        let mut output = HashMap::new();
+        for row in rows {
+            let (id, status) = row.map_err(|err| format!("decode status: {err}"))?;
+            output.insert(id, status);
+        }
+        Ok(output)
+    }
+
+    fn find_project(&self, observation_id: &str) -> Result<Option<String>, String> {
+        Ok(self.load_units(None)?.into_iter().find(|unit| unit.id == observation_id).map(|unit| unit.project))
+    }
+
+    fn connection(&self) -> Result<Connection, String> {
+        let path = self.root.join("mmem.db");
+        let conn = Connection::open(path).map_err(|err| format!("open native db: {err}"))?;
+        conn.busy_timeout(std::time::Duration::from_secs(30))
+            .map_err(|err| format!("set native db timeout: {err}"))?;
+        Ok(conn)
+    }
+
+    fn with_connection<T>(&self, action: impl FnOnce(&Connection) -> Result<T, String>) -> Result<T, String> {
+        let path = self.root.join("mmem.db");
+        let conn = Connection::open(path).map_err(|err| format!("open native db: {err}"))?;
+        conn.busy_timeout(std::time::Duration::from_secs(30))
+            .map_err(|err| format!("set native db timeout: {err}"))?;
+        action(&conn)
+    }
+
+    fn project_dir(&self, project: &str) -> PathBuf {
+        self.root.join("projects").join(safe_component(project))
+    }
+
+    fn trace_path(&self, project: &str, session_id: &str) -> PathBuf {
+        let session = if session_id.is_empty() { "no-session" } else { session_id };
+        self.project_dir(project).join("traces").join(format!("{}.jsonl", safe_component(session)))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct StatusRow {
+    status: String,
+    superseded_by: Option<String>,
+    invalidated_reason: Option<String>,
+}
+
+fn default_observation() -> String {
+    "observation".to_owned()
+}
+
+fn now_iso() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn project_slug(project: &str) -> String {
+    let value = if project.trim().is_empty() {
+        std::env::current_dir()
+            .ok()
+            .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "default".to_owned())
+    } else {
+        project.to_owned()
+    };
+    safe_component(&value)
+}
+
+fn safe_component(value: &str) -> String {
+    let mut output = String::new();
+    for ch in value.trim().chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+            output.push(ch);
+        } else {
+            output.push('_');
+        }
+    }
+    while output.contains("..") {
+        output = output.replace("..", "_");
+    }
+    let output = output.trim_matches(|ch| ch == '.' || ch == '_').to_owned();
+    if output.is_empty() { "default".to_owned() } else { output }
+}
+
+fn split_csv(value: &str) -> Vec<String> {
+    value.split(',').map(str::trim).filter(|part| !part.is_empty()).map(str::to_owned).collect()
+}
+
+fn session_json(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "session_id": row.get::<_, String>(0)?,
+        "project": row.get::<_, String>(1)?,
+        "started_at": row.get::<_, String>(2)?,
+        "ended_at": row.get::<_, Option<String>>(3)?,
+        "observation_count": row.get::<_, i64>(4)?,
+    }))
+}
+
+fn tokenize(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            current.push(ch.to_ascii_lowercase());
+        } else if !current.is_empty() {
+            tokens.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn lexical_scores(query: &str, units: &[TraceUnit]) -> HashMap<String, f64> {
+    let query_tokens = tokenize(query);
+    if query_tokens.is_empty() || units.is_empty() {
+        return HashMap::new();
+    }
+    let documents: Vec<Vec<String>> = units.iter().map(|unit| tokenize(&unit.content)).collect();
+    let n = documents.len() as f64;
+    let avg_len = documents.iter().map(|doc| doc.len()).sum::<usize>() as f64 / n.max(1.0);
+    let mut document_frequency: HashMap<String, usize> = HashMap::new();
+    for document in &documents {
+        for token in document.iter().collect::<HashSet<_>>() {
+            *document_frequency.entry(token.clone()).or_default() += 1;
+        }
+    }
+    let mut output = HashMap::new();
+    for (unit, document) in units.iter().zip(documents) {
+        let mut counts = HashMap::new();
+        for token in document.iter() {
+            *counts.entry(token).or_insert(0usize) += 1;
+        }
+        let mut score = 0.0;
+        for token in &query_tokens {
+            let tf = *counts.get(token).unwrap_or(&0) as f64;
+            if tf == 0.0 {
+                continue;
+            }
+            let df = *document_frequency.get(token).unwrap_or(&0) as f64;
+            let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
+            let denominator = tf + 1.2 * (1.0 - 0.75 + 0.75 * document.len() as f64 / avg_len.max(1.0));
+            score += idf * (tf * 2.2 / denominator);
+        }
+        if score > 0.0 {
+            output.insert(unit.id.clone(), score);
+        }
+    }
+    if output.is_empty() {
+        for unit in units {
+            let tokens: HashSet<String> = tokenize(&unit.content).into_iter().collect();
+            let overlap = query_tokens.iter().filter(|token| tokens.contains(*token)).count() as f64;
+            if overlap > 0.0 {
+                output.insert(unit.id.clone(), overlap);
+            }
+        }
+    }
+    output
+}
+
+fn fuse_scores(lexical: &HashMap<String, f64>, dense: &HashMap<String, f64>) -> HashMap<String, f64> {
+    if dense.is_empty() {
+        return lexical.clone();
+    }
+    let lexical_max = lexical.values().copied().fold(0.0, f64::max).max(1e-9);
+    let dense_max = dense.values().copied().fold(0.0, f64::max).max(1e-9);
+    let ids: HashSet<String> = lexical.keys().chain(dense.keys()).cloned().collect();
+    ids.into_iter()
+        .map(|id| {
+            let lexical_score = lexical.get(&id).copied().unwrap_or(0.0) / lexical_max;
+            let dense_score = dense.get(&id).copied().unwrap_or(0.0).max(0.0) / dense_max;
+            (id, 0.55 * lexical_score + 0.45 * dense_score)
+        })
+        .collect()
+}
+
+fn cosine(left: &[f32], right: &[f32]) -> f64 {
+    if left.len() != right.len() {
+        return 0.0;
+    }
+    left.iter().zip(right).map(|(a, b)| (*a as f64) * (*b as f64)).sum()
+}
+
+fn is_meta_observation(content: &str) -> bool {
+    let Some(rest) = content.strip_prefix('[') else { return false };
+    let Some((tool, suffix)) = rest.split_once(']') else { return false };
+    suffix.starts_with(" args=") && MEMORY_TOOLS.contains(&tool.split("__").last().unwrap_or(tool))
+}
+
+fn resolve_superseded(id: &str, units: &HashMap<String, TraceUnit>) -> Option<TraceUnit> {
+    let mut current = id.to_owned();
+    let mut seen = HashSet::new();
+    for _ in 0..10 {
+        if !seen.insert(current.clone()) {
+            return None;
+        }
+        let unit = units.get(&current)?;
+        match unit.status.as_str() {
+            "active" => return Some(unit.clone()),
+            "invalid" => return None,
+            "superseded" => current = unit.superseded_by.clone()?,
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn format_hits(hits: &[ScoredUnit], format: &str) -> Result<String, String> {
+    if hits.is_empty() {
+        return Ok("No matching observations found.".to_owned());
+    }
+    let payload: Vec<Value> = hits
+        .iter()
+        .map(|hit| {
+            json!({
+                "observation_id": hit.unit.id,
+                "score": hit.score,
+                "session_id": hit.unit.session_id,
+                "project": hit.unit.project,
+                "timestamp": hit.unit.timestamp,
+                "hook_type": hit.unit.hook_type,
+                "source_type": hit.unit.source_type,
+                "content": hit.unit.content,
+                "metadata": hit.unit.metadata,
+                "supersedes": hit.supersedes,
+                "supersedes_reason": hit.supersedes_reason,
+            })
+        })
+        .collect();
+    Ok(format_values(payload, format))
+}
+
+fn format_values(values: Vec<Value>, format: &str) -> String {
+    if values.is_empty() {
+        return "No matching observations found.".to_owned();
+    }
+    if format == "compact" {
+        return values
+            .iter()
+            .map(|value| {
+                let id = value.get("observation_id").and_then(Value::as_str).unwrap_or("");
+                let score = value.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+                let content = value.get("content").and_then(Value::as_str).unwrap_or("");
+                let short_id: String = id.chars().take(8).collect();
+                let short_content: String = content.chars().take(160).collect();
+                format!("- [{short_id}] score={score:.3} {short_content}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    serde_json::to_string_pretty(&values).unwrap_or_else(|_| "No matching observations found.".to_owned())
+}
+
+fn status_summary(units: &[TraceUnit]) -> Value {
+    let mut active = 0;
+    let mut superseded = 0;
+    let mut invalid = 0;
+    for unit in units {
+        match unit.status.as_str() {
+            "superseded" => superseded += 1,
+            "invalid" => invalid += 1,
+            _ => active += 1,
+        }
+    }
+    json!({"active": active, "superseded": superseded, "invalid": invalid})
+}
+
+pub fn trim_token_budget(text: String, token_budget: i64) -> String {
+    if token_budget <= 0 {
+        return text;
+    }
+    let max_chars = (token_budget as usize).saturating_mul(4);
+    if text.chars().count() <= max_chars {
+        return text;
+    }
+    let shortened: String = text.chars().take(max_chars.saturating_sub(3)).collect();
+    format!("{}...", shortened.trim_end())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NativeStore;
+    use serde_json::Value;
+    use tempfile::tempdir;
+
+    #[test]
+    fn native_store_round_trips_jsonl_sqlite_and_status() {
+        let root = tempdir().expect("temp store");
+        let store = NativeStore::new(root.path().to_path_buf()).expect("store init");
+        let first = store
+            .observe(
+                "Rust host owns the trace store".to_owned(),
+                "session-1".to_owned(),
+                "mmem".to_owned(),
+                "post_tool_use".to_owned(),
+                "observation".to_owned(),
+                serde_json::json!({"source":"test"}),
+            )
+            .expect("observe");
+        let second = store
+            .save(
+                "ZeroMQ connects Rust and the OpenVINO worker".to_owned(),
+                "session-1".to_owned(),
+                "mmem".to_owned(),
+                "decision".to_owned(),
+                "rust,zeromq".to_owned(),
+                "native".to_owned(),
+                String::new(),
+                String::new(),
+            )
+            .expect("save");
+        let recalled = store
+            .recall("OpenVINO worker", "mmem", 10, "full", false, false, None)
+            .expect("recall");
+        let hits: Vec<Value> = serde_json::from_str(&recalled).expect("JSON recall");
+        assert_eq!(hits[0]["observation_id"], second);
+        assert_eq!(hits[0]["source_type"], "curated");
+        store.invalidate(&first, "test invalidation", "", "tester").expect("invalidate");
+        let hidden = store.recall("trace store", "mmem", 10, "full", false, false, None).expect("hidden recall");
+        assert!(!hidden.contains(&first));
+        store.reactivate(&first, "tester", "undo test").expect("reactivate");
+        let sessions = store.sessions("mmem").expect("sessions");
+        assert!(sessions.contains("session-1"));
+    }
+}

@@ -1,7 +1,10 @@
 mod host;
+mod hook;
+mod mcp;
 mod paths;
 mod protocol;
 mod process_owner;
+mod store;
 mod worker;
 
 use clap::{Parser, Subcommand};
@@ -24,9 +27,9 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     Host {
-        #[arg(long, default_value_t = 60)]
+        #[arg(long, env = "MMEM_HOST_IDLE_TTL_SECS", default_value_t = 60)]
         host_idle_ttl_secs: u64,
-        #[arg(long, default_value_t = 300)]
+        #[arg(long, env = "MMEM_MODEL_IDLE_TTL_SECS", default_value_t = 300)]
         model_idle_ttl_secs: u64,
         #[arg(long, env = "MMEM_PYTHON", default_value = "python")]
         python: String,
@@ -92,8 +95,7 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
-        Command::Mcp | Command::Hook => Err(
-            "this Phase 1 proof does not expose MCP/hooks yet; keep using the Python oracle".to_owned(),
-        ),
+        Command::Mcp => mcp::run(&home),
+        Command::Hook => hook::run(&home),
     }
 }

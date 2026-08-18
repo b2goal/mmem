@@ -1,0 +1,204 @@
+//! Fail-open Cursor/Codex lifecycle hook adapter.
+//!
+//! The hook only normalizes JSON and appends an observation through the Rust
+//! host. It never acquires the model worker, waits for indexing, or blocks the
+//! host action on a mmem failure. Failed records are retained in a local DLQ
+//! for a later replay command.
+
+use crate::host::{control_request, ensure, send};
+use serde_json::{json, Map, Value};
+use std::fs::OpenOptions;
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub fn run(home: &Path) -> Result<(), String> {
+    let mut raw = String::new();
+    let _ = io::stdin().read_to_string(&mut raw);
+    let payload: Value = match serde_json::from_str::<Value>(if raw.trim().is_empty() { "{}" } else { &raw }) {
+        Ok(value) if value.is_object() => value,
+        _ => {
+            println!("{{}}");
+            return Ok(());
+        }
+    };
+    if let Some(record) = build_observation(&payload) {
+        let request = control_request("memory_observe", record.clone());
+        if ensure(home, Duration::from_secs(3)).and_then(|_| send(home, request)).is_err() {
+            append_dlq(&record);
+        }
+    }
+    // Cursor accepts an empty JSON response and the exit code remains 0 even
+    // if the local memory runtime is unavailable.
+    println!("{{}}");
+    Ok(())
+}
+
+fn build_observation(payload: &Value) -> Option<Value> {
+    let event = normalize_event(first_string(payload, &["hook_event_name", "event"]));
+    if event.is_empty() || event == "PreToolUse" {
+        return None;
+    }
+    let cwd = first_string(payload, &["cwd"]);
+    let project = std::env::var("MMEM_PROJECT")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| Path::new(&cwd).file_name().map(|name| name.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "default".to_owned());
+    let session_id = first_string(payload, &["session_id", "sessionId"]);
+    let tool_name = first_string_default(payload, &["tool_name", "toolName"], "?");
+    let tool_input = json_text(payload.get("tool_input").or_else(|| payload.get("toolArgs")), 800);
+    let tool_output = json_text(
+        payload.get("tool_output").or_else(|| payload.get("tool_response")).or_else(|| payload.get("toolResult")),
+        1500,
+    );
+    let mut metadata = Map::new();
+    metadata.insert("source".to_owned(), json!("rust-hook"));
+    metadata.insert("event".to_owned(), json!(event));
+    if !cwd.is_empty() { metadata.insert("cwd".to_owned(), json!(cwd)); }
+    if let Some(value) = first_value(payload, &["turn_id", "turn"]) {
+        metadata.insert("turn".to_owned(), value.clone());
+    }
+    if let Some(value) = first_value(payload, &["model"]) {
+        metadata.insert("model".to_owned(), value.clone());
+    }
+    if let Some(value) = first_value(payload, &["permission_mode"]) {
+        metadata.insert("permission_mode".to_owned(), value.clone());
+    }
+    let mut record = json!({
+        "project": project,
+        "session_id": session_id,
+        "hook_type": "observation",
+        "source_type": "observation",
+        "metadata": metadata,
+        "content": "",
+    });
+    let object = record.as_object_mut().expect("record object");
+    match event.as_str() {
+        "UserPromptSubmit" => {
+            object.insert("hook_type".to_owned(), json!("user_prompt"));
+            object.insert("content".to_owned(), json!(truncate(first_string(payload, &["prompt"]), 4000)));
+        }
+        "PostToolUse" => {
+            object.insert("hook_type".to_owned(), json!("post_tool_use"));
+            object.insert("content".to_owned(), json!(format!("[{tool_name}] args={tool_input}")));
+            add_tool_metadata(object, &tool_name, &tool_input, &tool_output, payload, false);
+        }
+        "PostToolUseFailure" => {
+            object.insert("hook_type".to_owned(), json!("post_tool_use_failure"));
+            object.insert("content".to_owned(), json!(format!("[{tool_name}] FAILED args={tool_input}")));
+            add_tool_metadata(object, &tool_name, &tool_input, &tool_output, payload, true);
+        }
+        "PermissionRequest" => {
+            object.insert("hook_type".to_owned(), json!("permission_request"));
+            object.insert("content".to_owned(), json!(truncate(format!("[{tool_name}] {}", first_string(payload, &["message"])), 1200)));
+            add_tool_metadata(object, &tool_name, &tool_input, &tool_output, payload, false);
+        }
+        "Stop" | "StopFailure" | "SubagentStop" => {
+            object.insert("hook_type".to_owned(), json!("assistant_response"));
+            object.insert("content".to_owned(), json!(truncate(first_string(payload, &["last_assistant_message", "lastAssistantText"]), 4000)));
+            if event == "StopFailure" { metadata_mut(object).insert("failed".to_owned(), json!(true)); }
+            if event == "SubagentStop" { metadata_mut(object).insert("subagent".to_owned(), json!(true)); }
+        }
+        "SessionStart" => {
+            object.insert("hook_type".to_owned(), json!("session_start"));
+            object.insert("content".to_owned(), json!(format!("[codex session start {}]", first_string(payload, &["source"])) .trim_end()));
+        }
+        "SessionEnd" => {
+            object.insert("hook_type".to_owned(), json!("session_end"));
+            object.insert("content".to_owned(), json!("[codex session end]"));
+            if let Some(reason) = payload.get("reason") { metadata_mut(object).insert("reason".to_owned(), reason.clone()); }
+        }
+        "PreCompact" | "PostCompact" => {
+            let hook_type = if event == "PreCompact" { "precompact" } else { "postcompact" };
+            object.insert("hook_type".to_owned(), json!(hook_type));
+            object.insert("content".to_owned(), json!(format!("[{hook_type} {}]", first_string(payload, &["trigger"])).trim_end()));
+        }
+        "Notification" => {
+            object.insert("hook_type".to_owned(), json!("notification"));
+            object.insert("content".to_owned(), json!(truncate(first_string(payload, &["message"]), 1000)));
+        }
+        "SubagentStart" => {
+            object.insert("hook_type".to_owned(), json!("subagent_start"));
+            object.insert("content".to_owned(), json!("[codex subagent start]"));
+            metadata_mut(object).insert("subagent".to_owned(), json!(true));
+        }
+        _ => return None,
+    }
+    Some(record)
+}
+
+fn add_tool_metadata(object: &mut Map<String, Value>, tool_name: &str, input: &str, output: &str, payload: &Value, failed: bool) {
+    let metadata = metadata_mut(object);
+    metadata.insert("tool_name".to_owned(), json!(tool_name));
+    metadata.insert("tool_input".to_owned(), json!(input));
+    metadata.insert("tool_response".to_owned(), json!(output));
+    if failed { metadata.insert("failed".to_owned(), json!(true)); }
+    if let Some(value) = payload.get("tool_use_id").or_else(|| payload.get("toolUseId")) {
+        metadata.insert("tool_use_id".to_owned(), value.clone());
+    }
+    if let Some(value) = payload.get("failure_type") { metadata.insert("failure_type".to_owned(), value.clone()); }
+    if let Some(value) = payload.get("error_message") { metadata.insert("error_message".to_owned(), json!(truncate(value.to_string(), 1500))); }
+}
+
+fn metadata_mut(object: &mut Map<String, Value>) -> &mut Map<String, Value> {
+    object.get_mut("metadata").and_then(Value::as_object_mut).expect("metadata object")
+}
+
+fn normalize_event(event: String) -> String {
+    match event.as_str() {
+        "beforeSubmitPrompt" => "UserPromptSubmit",
+        "postToolUse" => "PostToolUse",
+        "postToolUseFailure" => "PostToolUseFailure",
+        "sessionStart" => "SessionStart",
+        "sessionEnd" => "SessionEnd",
+        "stop" => "Stop",
+        "preCompact" => "PreCompact",
+        "postCompact" => "PostCompact",
+        _ => event.as_str(),
+    }.to_owned()
+}
+
+fn first_value<'a>(payload: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter().find_map(|key| payload.get(*key).filter(|value| !value.is_null()))
+}
+
+fn first_string(payload: &Value, keys: &[&str]) -> String {
+    first_value(payload, keys).and_then(Value::as_str).unwrap_or("").to_owned()
+}
+
+fn first_string_default(payload: &Value, keys: &[&str], fallback: &str) -> String {
+    let value = first_string(payload, keys);
+    if value.is_empty() { fallback.to_owned() } else { value }
+}
+
+fn json_text(value: Option<&Value>, limit: usize) -> String {
+    let Some(value) = value else { return "null".to_owned() };
+    let parsed = if let Some(text) = value.as_str() {
+        serde_json::from_str::<Value>(text).unwrap_or_else(|_| Value::String(text.to_owned()))
+    } else {
+        value.clone()
+    };
+    let text = serde_json::to_string(&parsed).unwrap_or_else(|_| parsed.to_string());
+    truncate(text, limit)
+}
+
+fn truncate(value: impl AsRef<str>, limit: usize) -> String {
+    let value = value.as_ref();
+    if value.chars().count() <= limit { return value.to_owned(); }
+    let head: String = value.chars().take(limit).collect();
+    format!("{head}...<truncated {} chars>", value.chars().count().saturating_sub(limit))
+}
+
+fn append_dlq(record: &Value) {
+    let raw = std::env::var("MMEM_DATA_DIR").unwrap_or_else(|_| ".mmem-data".to_owned());
+    let path = Path::new(&raw).join("hook-dlq.jsonl");
+    if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let mut record = record.clone();
+        if let Some(object) = record.as_object_mut() {
+            object.insert("queued_at".to_owned(), json!(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()));
+        }
+        if let Ok(encoded) = serde_json::to_string(&record) { let _ = writeln!(file, "{encoded}"); }
+    }
+}

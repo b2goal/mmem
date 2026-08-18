@@ -1,4 +1,5 @@
 use crate::paths::{locator_path, lock_path, run_dir};
+use crate::store::{trim_token_budget, NativeStore};
 use crate::worker::WorkerClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -48,6 +49,7 @@ pub struct HostState {
     pub host_idle_ttl: Duration,
     pub model_idle_ttl: Duration,
     pub worker: Option<WorkerClient>,
+    pub store: NativeStore,
     pub instance_id: String,
 }
 
@@ -119,6 +121,7 @@ pub fn run(
     model_idle_ttl: Duration,
     python: &str,
 ) -> Result<(), String> {
+    let store = NativeStore::from_env()?;
     fs::create_dir_all(run_dir(home)).map_err(|err| format!("create runtime directory: {err}"))?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|err| format!("bind host endpoint: {err}"))?;
     listener
@@ -150,6 +153,7 @@ pub fn run(
         host_idle_ttl,
         model_idle_ttl,
         worker: None,
+        store,
         instance_id: locator.instance_id.clone(),
     };
 
@@ -206,6 +210,15 @@ fn handle_connection(stream: &mut TcpStream, state: &mut HostState, python: &str
             ok_response(request.request_id, json!({"stopping": true}))
         }
         "embed" => embed(request.request_id, request.payload, state, python),
+        "memory_observe" => memory_observe(request.request_id, request.payload, state),
+        "memory_save" => memory_save(request.request_id, request.payload, state),
+        "memory_invalidate" => memory_invalidate(request.request_id, request.payload, state),
+        "memory_reactivate" => memory_reactivate(request.request_id, request.payload, state),
+        "memory_sessions" => memory_sessions(request.request_id, request.payload, state),
+        "memory_recall" => memory_recall(request.request_id, request.payload, state, python),
+        "memory_smart_search" => memory_smart_search(request.request_id, request.payload, state, python),
+        "zeromem_explain" => zeromem_explain(request.request_id, request.payload, state),
+        "index_rebuild" => index_rebuild(request.request_id, request.payload, state, python),
         _ => error_response(request.request_id, format!("unknown host operation: {}", request.op)),
     }
 }
@@ -220,18 +233,7 @@ fn embed(request_id: String, payload: Value, state: &mut HostState, python: &str
     };
 
     state.in_flight = true;
-    let result = if state.worker.is_none() {
-        let model_identity = runtime_model_identity();
-        match WorkerClient::spawn(python, &model_identity, Duration::from_secs(120)) {
-            Ok(worker) => {
-                state.worker = Some(worker);
-                Ok(())
-            }
-            Err(err) => Err(err),
-        }
-    } else {
-        Ok(())
-    };
+    let result = ensure_worker(state, python);
     let response = match result {
         Ok(()) => match state.worker.as_mut().expect("worker exists").embed(texts) {
             Ok(response) if response.ok => ok_response(request_id, response.payload),
@@ -246,6 +248,178 @@ fn embed(request_id: String, payload: Value, state: &mut HostState, python: &str
     state.in_flight = false;
     state.last_model_activity = Some(Instant::now());
     response
+}
+
+fn ensure_worker(state: &mut HostState, python: &str) -> Result<(), String> {
+    if state.worker.is_none() {
+        let model_identity = runtime_model_identity();
+        state.worker = Some(WorkerClient::spawn(python, &model_identity, Duration::from_secs(120))?);
+    }
+    Ok(())
+}
+
+fn memory_observe(request_id: String, payload: Value, state: &mut HostState) -> ControlResponse {
+    let result = state.store.observe(
+        string_field(&payload, "content"),
+        string_field(&payload, "session_id"),
+        string_field(&payload, "project"),
+        string_or(&payload, "hook_type", "observation"),
+        string_or(&payload, "source_type", "observation"),
+        payload.get("metadata").cloned().unwrap_or_else(|| json!({})),
+    );
+    match result {
+        Ok(observation_id) => ok_response(request_id, json!({"observation_id": observation_id})),
+        Err(err) => error_response(request_id, err),
+    }
+}
+
+fn memory_save(request_id: String, payload: Value, state: &mut HostState) -> ControlResponse {
+    let result = state.store.save(
+        string_field(&payload, "content"),
+        string_or(&payload, "session_id", "manual"),
+        string_field(&payload, "project"),
+        string_or(&payload, "memory_type", "fact"),
+        string_field(&payload, "concepts"),
+        string_field(&payload, "files"),
+        string_field(&payload, "supersedes"),
+        string_field(&payload, "supersedes_reason"),
+    );
+    match result {
+        Ok(observation_id) => ok_response(request_id, json!({"observation_id": observation_id})),
+        Err(err) => error_response(request_id, err),
+    }
+}
+
+fn memory_invalidate(request_id: String, payload: Value, state: &mut HostState) -> ControlResponse {
+    let result = state.store.invalidate(
+        &string_field(&payload, "observation_id"),
+        &string_field(&payload, "reason"),
+        &string_field(&payload, "superseded_by"),
+        &string_or(&payload, "session_id", "manual"),
+    );
+    match result {
+        Ok(()) => ok_response(request_id, json!({"ok": true})),
+        Err(err) => error_response(request_id, err),
+    }
+}
+
+fn memory_reactivate(request_id: String, payload: Value, state: &mut HostState) -> ControlResponse {
+    let result = state.store.reactivate(
+        &string_field(&payload, "observation_id"),
+        &string_or(&payload, "session_id", "manual"),
+        &string_or(&payload, "reason", "reactivated by agent"),
+    );
+    match result {
+        Ok(()) => ok_response(request_id, json!({"ok": true})),
+        Err(err) => error_response(request_id, err),
+    }
+}
+
+fn memory_sessions(request_id: String, payload: Value, state: &mut HostState) -> ControlResponse {
+    match state.store.sessions(&string_field(&payload, "project")) {
+        Ok(result) => ok_response(request_id, json!({"result": result})),
+        Err(err) => error_response(request_id, err),
+    }
+}
+
+fn memory_recall(request_id: String, payload: Value, state: &mut HostState, python: &str) -> ControlResponse {
+    let project = string_field(&payload, "project");
+    let use_dense = payload.get("dense").and_then(Value::as_bool).unwrap_or(true) && !project.is_empty();
+    state.in_flight = true;
+    let result = if use_dense {
+        ensure_worker(state, python).and_then(|()| {
+            state.store.recall(
+                &string_field(&payload, "query"),
+                &project,
+                usize_field(&payload, "limit", 10),
+                &string_or(&payload, "format", "full"),
+                bool_field(&payload, "include_invalid"),
+                bool_field(&payload, "include_meta"),
+                state.worker.as_mut(),
+            )
+        })
+    } else {
+        state.store.recall(
+            &string_field(&payload, "query"),
+            &project,
+            usize_field(&payload, "limit", 10),
+            &string_or(&payload, "format", "full"),
+            bool_field(&payload, "include_invalid"),
+            bool_field(&payload, "include_meta"),
+            None,
+        )
+    };
+    state.in_flight = false;
+    match result {
+        Ok(result) => ok_response(request_id, json!({"result": trim_token_budget(result, i64_field(&payload, "token_budget", 0))})),
+        Err(err) => error_response(request_id, err),
+    }
+}
+
+fn memory_smart_search(request_id: String, payload: Value, state: &mut HostState, python: &str) -> ControlResponse {
+    let project = string_field(&payload, "project");
+    let use_dense = payload.get("dense").and_then(Value::as_bool).unwrap_or(true) && !project.is_empty();
+    state.in_flight = true;
+    let result = if use_dense {
+        ensure_worker(state, python).and_then(|()| {
+            state.store.smart_search(
+                &string_field(&payload, "query"), &project, usize_field(&payload, "limit", 10),
+                &string_field(&payload, "expand_ids"), &string_or(&payload, "format", "full"), bool_field(&payload, "include_invalid"),
+                bool_field(&payload, "include_meta"), state.worker.as_mut(),
+            )
+        })
+    } else {
+        state.store.smart_search(
+            &string_field(&payload, "query"), &project, usize_field(&payload, "limit", 10),
+            &string_field(&payload, "expand_ids"), &string_or(&payload, "format", "full"), bool_field(&payload, "include_invalid"),
+            bool_field(&payload, "include_meta"), None,
+        )
+    };
+    state.in_flight = false;
+    match result {
+        Ok(result) => ok_response(request_id, json!({"result": trim_token_budget(result, i64_field(&payload, "token_budget", 0))})),
+        Err(err) => error_response(request_id, err),
+    }
+}
+
+fn zeromem_explain(request_id: String, payload: Value, state: &mut HostState) -> ControlResponse {
+    match state.store.explain(&string_field(&payload, "project"), &string_field(&payload, "query")) {
+        Ok(result) => ok_response(request_id, json!({"result": result})),
+        Err(err) => error_response(request_id, err),
+    }
+}
+
+fn index_rebuild(request_id: String, payload: Value, state: &mut HostState, python: &str) -> ControlResponse {
+    let project = string_field(&payload, "project");
+    if project.is_empty() {
+        return error_response(request_id, "index rebuild requires project".to_owned());
+    }
+    let result = ensure_worker(state, python).and_then(|()| state.store.rebuild_index(&project, state.worker.as_mut().expect("worker exists")));
+    match result {
+        Ok(result) => ok_response(request_id, json!({"result": result})),
+        Err(err) => error_response(request_id, err),
+    }
+}
+
+fn string_field(payload: &Value, key: &str) -> String {
+    payload.get(key).and_then(Value::as_str).unwrap_or("").to_owned()
+}
+
+fn string_or(payload: &Value, key: &str, fallback: &str) -> String {
+    let value = string_field(payload, key);
+    if value.is_empty() { fallback.to_owned() } else { value }
+}
+
+fn bool_field(payload: &Value, key: &str) -> bool {
+    payload.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn usize_field(payload: &Value, key: &str, fallback: usize) -> usize {
+    payload.get(key).and_then(Value::as_u64).map(|value| value as usize).unwrap_or(fallback)
+}
+
+fn i64_field(payload: &Value, key: &str, fallback: i64) -> i64 {
+    payload.get(key).and_then(Value::as_i64).unwrap_or(fallback)
 }
 
 fn health_payload(state: &HostState) -> Value {
