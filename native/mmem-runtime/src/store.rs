@@ -7,6 +7,7 @@
 
 use crate::worker::WorkerClient;
 use chrono::{SecondsFormat, Utc};
+use fs4::fs_std::FileExt;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -62,7 +63,7 @@ struct DenseIndex {
     dimension: usize,
     normalization: String,
     #[serde(default)]
-    generation: GenerationSnapshot,
+    content_generation: GenerationSnapshot,
     vectors: HashMap<String, Vec<f32>>,
 }
 
@@ -89,6 +90,7 @@ struct ScoredUnit {
 struct LoadedProject {
     signature: StoreSignature,
     generation: GenerationSnapshot,
+    content_generation: GenerationSnapshot,
     units: Vec<TraceUnit>,
     lexical: LexicalIndex,
 }
@@ -191,16 +193,8 @@ fn atomic_replace(temp: &Path, destination: &Path) -> std::io::Result<()> {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct DenseLockOwner {
-    pid: u32,
-    nonce: String,
-}
-
 struct DenseWriterGuard {
-    path: PathBuf,
-    owner: DenseLockOwner,
-    file: Option<File>,
+    file: File,
 }
 
 impl DenseWriterGuard {
@@ -215,59 +209,33 @@ impl DenseWriterGuard {
             .filter(|value| *value > 0)
             .unwrap_or(180);
         let deadline = std::time::Instant::now() + Duration::from_secs(timeout);
-        let owner = DenseLockOwner {
-            pid: std::process::id(),
-            nonce: Uuid::new_v4().simple().to_string(),
-        };
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&path)
+            .map_err(|err| format!("open dense writer lock: {err}"))?;
         loop {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut file) => {
-                    let payload = serde_json::to_vec(&owner)
-                        .map_err(|err| format!("encode dense lock owner: {err}"))?;
-                    if let Err(err) = file.write_all(&payload).and_then(|_| file.sync_all()) {
-                        let _ = fs::remove_file(&path);
-                        return Err(format!("write dense lock owner: {err}"));
-                    }
-                    return Ok(Self {
-                        path,
-                        owner,
-                        file: Some(file),
-                    });
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let dead_owner = fs::read(&path)
-                        .ok()
-                        .and_then(|bytes| serde_json::from_slice::<DenseLockOwner>(&bytes).ok())
-                        .map(|current| !process_is_alive(current.pid))
-                        .unwrap_or(false);
-                    if dead_owner {
-                        let _ = fs::remove_file(&path);
-                        continue;
-                    }
-                    if std::time::Instant::now() >= deadline {
-                        return Err(format!(
-                            "timed out waiting for dense writer lock after {timeout}s: {}",
-                            path.display()
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
+            match file.try_lock_exclusive() {
+                Ok(true) => return Ok(Self { file }),
+                Ok(false) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(err) => return Err(format!("acquire dense writer lock: {err}")),
             }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "timed out waiting for dense writer lock after {timeout}s: {}",
+                    path.display()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(25));
         }
     }
 }
 
 impl Drop for DenseWriterGuard {
     fn drop(&mut self) {
-        let _ = self.file.take();
-        let owned = fs::read(&self.path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<DenseLockOwner>(&bytes).ok())
-            .is_some_and(|owner| owner.pid == self.owner.pid && owner.nonce == self.owner.nonce);
-        if owned {
-            let _ = fs::remove_file(&self.path);
-        }
+        let _ = self.file.unlock();
     }
 }
 
@@ -321,6 +289,10 @@ impl NativeStore {
                     invalidated_by TEXT
                 );
                 CREATE TABLE IF NOT EXISTS project_generation (
+                    project TEXT PRIMARY KEY,
+                    generation INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS project_content_generation (
                     project TEXT PRIMARY KEY,
                     generation INTEGER NOT NULL DEFAULT 0
                 );
@@ -459,6 +431,12 @@ impl NativeStore {
             params![unit.project],
         )
         .map_err(|err| format!("update project generation: {err}"))?;
+        tx.execute(
+            "INSERT INTO project_content_generation (project, generation) VALUES (?1, 1)
+             ON CONFLICT(project) DO UPDATE SET generation = generation + 1",
+            params![unit.project],
+        )
+        .map_err(|err| format!("update project content generation: {err}"))?;
         tx.commit()
             .map_err(|err| format!("commit trace append: {err}"))?;
         self.invalidate_project_cache(&unit.project);
@@ -896,7 +874,7 @@ impl NativeStore {
         let current_ids: HashSet<String> = units.iter().map(|unit| unit.id.clone()).collect();
         if let Some(cached) = self.cached_dense_index(
             project,
-            &loaded.generation,
+            &loaded.content_generation,
             &expected_identity,
             &current_ids,
         )? {
@@ -911,13 +889,16 @@ impl NativeStore {
         ) {
             Ok(guard) => guard,
             Err(err) => {
-                if let Some(cached) = self.read_compatible_dense_index(project, loaded)? {
+                self.ensure_snapshot_current(project, loaded)?;
+                if let Some(cached) =
+                    self.read_compatible_dense_index(project, loaded, &expected_identity)?
+                {
                     if cached.model_identity == expected_identity
                         && cached.vectors.len() == current_ids.len()
                         && current_ids.iter().all(|id| cached.vectors.contains_key(id))
                     {
                         let mut cached = cached;
-                        cached.generation = loaded.generation.clone();
+                        cached.content_generation = loaded.content_generation.clone();
                         let cached = Arc::new(cached);
                         self.dense_cache
                             .lock()
@@ -932,7 +913,7 @@ impl NativeStore {
         };
         if let Some(cached) = self.cached_dense_index(
             project,
-            &loaded.generation,
+            &loaded.content_generation,
             &expected_identity,
             &current_ids,
         )? {
@@ -941,32 +922,33 @@ impl NativeStore {
         self.ensure_snapshot_current(project, loaded)?;
 
         let mut changed = false;
-        let mut index = match self.read_compatible_dense_index(project, loaded)? {
-            Some(index)
-                if index.version == DENSE_INDEX_VERSION
-                    && index.model_identity == expected_identity
-                    && index.normalization == DENSE_NORMALIZATION
-                    && (index.dimension == 0
-                        || index.vectors.values().all(|vector| {
-                            vector.len() == index.dimension && is_l2_normalized(vector)
-                        })) =>
-            {
-                index
-            }
-            _ => {
-                changed = true;
-                DenseIndex {
-                    version: DENSE_INDEX_VERSION,
-                    model_identity: expected_identity,
-                    dimension: 0,
-                    normalization: DENSE_NORMALIZATION.to_owned(),
-                    generation: loaded.generation.clone(),
-                    vectors: HashMap::new(),
+        let mut index =
+            match self.read_compatible_dense_index(project, loaded, &expected_identity)? {
+                Some(index)
+                    if index.version == DENSE_INDEX_VERSION
+                        && index.model_identity == expected_identity
+                        && index.normalization == DENSE_NORMALIZATION
+                        && (index.dimension == 0
+                            || index.vectors.values().all(|vector| {
+                                vector.len() == index.dimension && is_l2_normalized(vector)
+                            })) =>
+                {
+                    index
                 }
-            }
-        };
-        if index.generation != loaded.generation {
-            index.generation = loaded.generation.clone();
+                _ => {
+                    changed = true;
+                    DenseIndex {
+                        version: DENSE_INDEX_VERSION,
+                        model_identity: expected_identity,
+                        dimension: 0,
+                        normalization: DENSE_NORMALIZATION.to_owned(),
+                        content_generation: loaded.content_generation.clone(),
+                        vectors: HashMap::new(),
+                    }
+                }
+            };
+        if index.content_generation != loaded.content_generation {
+            index.content_generation = loaded.content_generation.clone();
             changed = true;
         }
         let previous_len = index.vectors.len();
@@ -1035,7 +1017,7 @@ impl NativeStore {
     fn cached_dense_index(
         &self,
         project: &str,
-        generation: &GenerationSnapshot,
+        content_generation: &GenerationSnapshot,
         expected_identity: &str,
         current_ids: &HashSet<String>,
     ) -> Result<Option<Arc<DenseIndex>>, String> {
@@ -1046,7 +1028,7 @@ impl NativeStore {
             .get(project)
             .filter(|index| {
                 index.version == DENSE_INDEX_VERSION
-                    && index.generation == *generation
+                    && index.content_generation == *content_generation
                     && index.model_identity == expected_identity
                     && index.normalization == DENSE_NORMALIZATION
                     && index.vectors.len() == current_ids.len()
@@ -1061,6 +1043,7 @@ impl NativeStore {
 
     fn ensure_snapshot_current(&self, project: &str, loaded: &LoadedProject) -> Result<(), String> {
         if self.project_generation(Some(project))? != loaded.generation
+            || self.project_content_generation(Some(project))? != loaded.content_generation
             || self.store_signature(Some(project))? != loaded.signature
         {
             return Err(STALE_SNAPSHOT.to_owned());
@@ -1072,12 +1055,13 @@ impl NativeStore {
         &self,
         project: &str,
         loaded: &LoadedProject,
+        expected_identity: &str,
     ) -> Result<Option<DenseIndex>, String> {
         let dir = self.project_dir(project);
         if !dir.exists() {
             return Ok(None);
         }
-        let current_generation = generation_number(&loaded.generation);
+        let current_generation = generation_number(&loaded.content_generation);
         let mut paths: Vec<PathBuf> = fs::read_dir(&dir)
             .map_err(|err| format!("read dense index directory: {err}"))?
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
@@ -1099,11 +1083,12 @@ impl NativeStore {
                 Ok(index) => index,
                 Err(_) => continue,
             };
-            let index_generation = generation_number(&index.generation);
-            if !index.generation.0.is_empty() && index_generation > current_generation {
+            let index_generation = generation_number(&index.content_generation);
+            if !index.content_generation.0.is_empty() && index_generation > current_generation {
                 continue;
             }
             if index.version == DENSE_INDEX_VERSION
+                && index.model_identity == expected_identity
                 && index.normalization == DENSE_NORMALIZATION
                 && (index.dimension == 0
                     || index
@@ -1153,9 +1138,12 @@ impl NativeStore {
     fn write_dense_index(&self, project: &str, index: &DenseIndex) -> Result<(), String> {
         let dir = self.project_dir(project);
         fs::create_dir_all(&dir).map_err(|err| format!("create dense index directory: {err}"))?;
+        let contract =
+            dense_contract_key(&index.model_identity, &index.normalization, index.dimension);
         let path = dir.join(format!(
-            "rust_dense_index.g{}.json",
-            generation_number(&index.generation)
+            "rust_dense_index.g{}.m{}.json",
+            generation_number(&index.content_generation),
+            contract
         ));
         let temp = dir.join(format!("rust_dense_index.{}.part", Uuid::new_v4().simple()));
         let bytes =
@@ -1168,13 +1156,18 @@ impl NativeStore {
         let key = project.map(str::to_owned);
         for _ in 0..3 {
             let generation = self.project_generation(project)?;
+            let content_generation = self.project_content_generation(project)?;
             let signature = self.store_signature(project)?;
             let cached = self
                 .units_cache
                 .lock()
                 .map_err(|_| "lock units cache".to_owned())?
                 .get(&key)
-                .filter(|cached| cached.generation == generation && cached.signature == signature)
+                .filter(|cached| {
+                    cached.generation == generation
+                        && cached.content_generation == content_generation
+                        && cached.signature == signature
+                })
                 .cloned();
             if let Some(cached) = cached {
                 self.touch_units_cache(&key);
@@ -1184,13 +1177,18 @@ impl NativeStore {
             let units = self.load_units_uncached(project)?;
             let lexical = LexicalIndex::build(&units);
             let final_generation = self.project_generation(project)?;
+            let final_content_generation = self.project_content_generation(project)?;
             let final_signature = self.store_signature(project)?;
-            if generation != final_generation || signature != final_signature {
+            if generation != final_generation
+                || content_generation != final_content_generation
+                || signature != final_signature
+            {
                 continue;
             }
             let loaded = Arc::new(LoadedProject {
                 signature: final_signature,
                 generation: final_generation,
+                content_generation: final_content_generation,
                 lexical,
                 units,
             });
@@ -1324,6 +1322,34 @@ impl NativeStore {
         let mut generations = Vec::new();
         for row in rows {
             let row = row.map_err(|err| format!("decode project generation: {err}"))?;
+            if project.is_none_or(|wanted| wanted == row.0) {
+                generations.push(row);
+            }
+        }
+        if let Some(project) = project {
+            if generations.is_empty() {
+                generations.push((project.to_owned(), 0));
+            }
+        }
+        Ok(GenerationSnapshot(generations))
+    }
+
+    fn project_content_generation(
+        &self,
+        project: Option<&str>,
+    ) -> Result<GenerationSnapshot, String> {
+        let conn = self.connection()?;
+        let mut stmt = conn
+            .prepare("SELECT project, generation FROM project_content_generation ORDER BY project")
+            .map_err(|err| format!("prepare project content generations: {err}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(|err| format!("read project content generation: {err}"))?;
+        let mut generations = Vec::new();
+        for row in rows {
+            let row = row.map_err(|err| format!("decode project content generation: {err}"))?;
             if project.is_none_or(|wanted| wanted == row.0) {
                 generations.push(row);
             }
@@ -1480,31 +1506,29 @@ fn dense_file_generation(path: &Path) -> i64 {
     path.file_name()
         .and_then(|name| name.to_str())
         .and_then(|name| name.strip_prefix("rust_dense_index.g"))
-        .and_then(|name| name.strip_suffix(".json"))
+        .and_then(|name| name.split_once(".m").map(|(generation, _)| generation))
+        .or_else(|| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix("rust_dense_index.g"))
+                .and_then(|name| name.strip_suffix(".json"))
+        })
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(-1)
 }
 
-#[cfg(windows)]
-fn process_is_alive(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if handle.is_null() {
-        return false;
+fn dense_contract_key(model_identity: &str, normalization: &str, dimension: usize) -> String {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in format!(
+        "{}\0{}\0{}\0{}",
+        DENSE_INDEX_VERSION, model_identity, normalization, dimension
+    )
+    .bytes()
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
     }
-    let mut exit_code = 0;
-    let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) } != 0;
-    unsafe { CloseHandle(handle) };
-    ok && exit_code == 259
-}
-
-#[cfg(not(windows))]
-fn process_is_alive(pid: u32) -> bool {
-    Path::new("/proc").join(pid.to_string()).exists()
+    format!("{hash:016x}")
 }
 
 fn default_observation() -> String {
@@ -2014,20 +2038,23 @@ mod tests {
     fn dense_generation_publication_keeps_older_artifact() {
         let root = tempdir().expect("temp store");
         let store = NativeStore::new(root.path().to_path_buf()).expect("store init");
-        let make_index = |generation| DenseIndex {
+        let make_index = |generation, model_identity: &str| DenseIndex {
             version: super::DENSE_INDEX_VERSION,
-            model_identity: "test-model".to_owned(),
+            model_identity: model_identity.to_owned(),
             dimension: 0,
             normalization: super::DENSE_NORMALIZATION.to_owned(),
-            generation: GenerationSnapshot(vec![("mmem".to_owned(), generation)]),
+            content_generation: GenerationSnapshot(vec![("mmem".to_owned(), generation)]),
             vectors: HashMap::new(),
         };
         store
-            .write_dense_index("mmem", &make_index(1))
+            .write_dense_index("mmem", &make_index(1, "test-model-a"))
             .expect("publish generation one");
         store
-            .write_dense_index("mmem", &make_index(2))
+            .write_dense_index("mmem", &make_index(2, "test-model-a"))
             .expect("publish generation two");
+        store
+            .write_dense_index("mmem", &make_index(2, "test-model-b"))
+            .expect("publish second model contract");
         let dense_dir = root.path().join("projects").join("mmem");
         let generations = std::fs::read_dir(dense_dir)
             .expect("read dense directory")
@@ -2038,13 +2065,13 @@ mod tests {
                     .is_some_and(|name| name.starts_with("rust_dense_index.g"))
             })
             .count();
-        assert_eq!(generations, 2);
+        assert_eq!(generations, 3);
         assert_eq!(
             super::generation_number(
                 &store
                     .read_latest_dense_index("mmem")
                     .expect("read latest dense index")
-                    .generation
+                    .content_generation
             ),
             2
         );
@@ -2055,15 +2082,10 @@ mod tests {
         let root = tempdir().expect("temp store");
         let lock = root.path().join("dense.lock");
         {
-            let guard = DenseWriterGuard::acquire(lock.clone()).expect("acquire dense lock");
-            let owner: super::DenseLockOwner =
-                serde_json::from_slice(&std::fs::read(&lock).expect("read lock owner"))
-                    .expect("decode lock owner");
-            assert_eq!(owner.pid, std::process::id());
-            assert!(!owner.nonce.is_empty());
-            drop(guard);
+            let _guard = DenseWriterGuard::acquire(lock.clone()).expect("acquire dense lock");
+            assert!(lock.exists());
         }
-        assert!(!lock.exists());
+        assert!(lock.exists(), "kernel lock file is retained for safe reuse");
     }
 
     #[test]

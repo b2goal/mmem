@@ -38,12 +38,15 @@ def test_project_generation_is_durable_across_store_instances(store: TraceStore)
     unit = store.append(TraceUnit.create(session_id="s1", project="demo", content="one"))
     first_generation = store.project_generation("demo")
     assert first_generation == (("demo", 1),)
+    assert store.project_content_generation("demo") == (("demo", 1),)
 
     other = TraceStore(root=store.root)
     other.append(TraceUnit.create(session_id="s2", project="demo", content="two"))
     assert store.project_generation("demo") == (("demo", 2),)
+    assert store.project_content_generation("demo") == (("demo", 2),)
     other.set_status(unit.id, "demo", "invalid", reason="test generation")
     assert store.project_generation("demo") == (("demo", 3),)
+    assert store.project_content_generation("demo") == (("demo", 2),)
 
 
 def test_session_less_append_never_surfaces_as_session(store: TraceStore) -> None:
