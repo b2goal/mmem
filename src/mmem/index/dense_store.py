@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import hashlib
 import struct
+import os
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,6 +12,91 @@ from pathlib import Path
 from mmem.config import data_dir, embed_enabled, safe_component
 from mmem.embed import get_embedder
 from mmem.models import TraceUnit, unit_order_key
+
+
+class _NativeDenseWriterLock:
+    """Kernel-held lock compatible with the Rust fs4 dense writer lock."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.file = None
+
+    def __enter__(self) -> "_NativeDenseWriterLock":
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.file = self.path.open("a+b")
+        if self.file.seek(0, os.SEEK_END) == 0:
+            self.file.write(b"\0")
+            self.file.flush()
+        timeout = float(os.environ.get("MMEM_DENSE_LOCK_TIMEOUT_SECS", "180"))
+        deadline = time.monotonic() + max(timeout, 1.0)
+        while True:
+            self.file.seek(0)
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(self.file.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(self.file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except (BlockingIOError, OSError):
+                if time.monotonic() >= deadline:
+                    self.file.close()
+                    self.file = None
+                    raise TimeoutError(f"timed out waiting for dense writer lock: {self.path}")
+                time.sleep(0.025)
+
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        if self.file is None:
+            return
+        try:
+            self.file.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(self.file.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(self.file.fileno(), fcntl.LOCK_UN)
+        finally:
+            self.file.close()
+            self.file = None
+
+
+def _sync_directory(path: Path) -> None:
+    if os.name == "nt":
+        return
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _atomic_publish(path: Path, payload: bytes) -> None:
+    temp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.part")
+    try:
+        with temp.open("wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if os.name == "nt":
+            import ctypes
+
+            replace = 0x1
+            write_through = 0x8
+            if not ctypes.windll.kernel32.MoveFileExW(
+                str(temp), str(path), replace | write_through
+            ):
+                raise ctypes.WinError()
+        else:
+            os.replace(temp, path)
+        _sync_directory(path.parent)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 @dataclass
@@ -230,6 +317,14 @@ class DenseStore:
         return hashlib.sha256(payload).hexdigest()
 
     @staticmethod
+    def _sha256_file(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+        return digest.hexdigest()
+
+    @staticmethod
     def _shared_name_is_safe(name: str) -> bool:
         return bool(name) and Path(name).name == name and "/" not in name and "\\" not in name
 
@@ -268,15 +363,16 @@ class DenseStore:
             raise ValueError("unsafe Rust dense artifact filename")
         vector_path = manifest_path.parent / vector_name
         ids_path = manifest_path.parent / ids_name
-        vector_bytes = vector_path.read_bytes()
         ids_bytes = ids_path.read_bytes()
-        if len(vector_bytes) != int(manifest["vectors_bytes"]) or len(ids_bytes) != int(manifest["ids_bytes"]):
+        if vector_path.stat().st_size != int(manifest["vectors_bytes"]) or len(ids_bytes) != int(manifest["ids_bytes"]):
             raise ValueError("Rust dense artifact size mismatch")
-        if self._sha256_bytes(vector_bytes) != manifest["vectors_sha256"]:
+        if self._sha256_file(vector_path) != manifest["vectors_sha256"]:
             raise ValueError("Rust dense vector checksum mismatch")
         if self._sha256_bytes(ids_bytes) != manifest["ids_sha256"]:
             raise ValueError("Rust dense ID checksum mismatch")
 
+        if len(ids_bytes) < self._IDS_HEADER_SIZE:
+            raise ValueError("Rust dense ID header is truncated")
         ids_magic, ids_version, count = struct.unpack_from("<8sIQ", ids_bytes, 0)
         if ids_magic != self._IDS_MAGIC or ids_version != self._BINARY_VERSION:
             raise ValueError("Rust dense ID header mismatch")
@@ -296,8 +392,12 @@ class DenseStore:
         if cursor != len(ids_bytes) or len(set(ids)) != len(ids):
             raise ValueError("Rust dense ID table is malformed")
 
-        vector_magic, vector_version, dimension, vector_count = struct.unpack_from(
-            "<8sIIQ", vector_bytes, 0
+        with vector_path.open("rb") as stream:
+            vector_header = stream.read(self._VECTOR_HEADER_SIZE)
+        if len(vector_header) != self._VECTOR_HEADER_SIZE:
+            raise ValueError("Rust dense vector header is truncated")
+        vector_magic, vector_version, dimension, vector_count = struct.unpack(
+            "<8sIIQ", vector_header
         )
         dimension = int(dimension)
         vector_count = int(vector_count)
@@ -306,7 +406,7 @@ class DenseStore:
             or vector_version != self._BINARY_VERSION
             or dimension != int(manifest["dimension"])
             or vector_count != count
-            or len(vector_bytes) != self._VECTOR_HEADER_SIZE + count * dimension * 4
+            or vector_path.stat().st_size != self._VECTOR_HEADER_SIZE + count * dimension * 4
         ):
             raise ValueError("Rust dense vector header mismatch")
         matrix = np.memmap(
@@ -339,6 +439,11 @@ class DenseStore:
             raise ValueError("native dense IDs must be unique")
         if normalization != self._SHARED_NORMALIZATION:
             raise ValueError("unsupported native dense normalization")
+        if len(unit_ids) and (
+            not np.isfinite(matrix).all()
+            or not np.all(np.abs(np.linalg.norm(matrix, axis=1) - 1.0) <= 1e-3)
+        ):
+            raise ValueError("native dense vectors must be finite and L2-normalized")
         ids_payload = bytearray(self._IDS_MAGIC)
         ids_payload.extend(struct.pack("<IQ", self._BINARY_VERSION, len(unit_ids)))
         for unit_id in unit_ids:
@@ -355,16 +460,6 @@ class DenseStore:
         ids_name = f"rust_dense_ids.g{content_generation[-1][1]}.m{contract}.a{artifact}.bin"
         manifest_name = f"rust_dense_index.g{content_generation[-1][1]}.m{contract}.a{artifact}.json"
 
-        def publish(path: Path, payload: bytes) -> None:
-            temp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.part")
-            try:
-                temp.write_bytes(payload)
-                temp.replace(path)
-            finally:
-                temp.unlink(missing_ok=True)
-
-        publish(directory / vectors_name, bytes(vector_payload))
-        publish(directory / ids_name, bytes(ids_payload))
         manifest = {
             "version": self._SHARED_VERSION,
             "model_identity": model_identity,
@@ -380,8 +475,45 @@ class DenseStore:
             "ids_sha256": self._sha256_bytes(bytes(ids_payload)),
         }
         manifest_path = directory / manifest_name
-        publish(manifest_path, json.dumps(manifest, indent=2).encode("utf-8"))
+        with _NativeDenseWriterLock(directory / "rust_dense_index.lock"):
+            _atomic_publish(directory / vectors_name, bytes(vector_payload))
+            _atomic_publish(directory / ids_name, bytes(ids_payload))
+            _atomic_publish(manifest_path, json.dumps(manifest, indent=2).encode("utf-8"))
+            self._prune_native_artifacts(directory, contract, manifest_path)
         return manifest_path
+
+    @staticmethod
+    def _prune_native_artifacts(directory: Path, contract: str, keep: Path) -> None:
+        marker = f".m{contract}.a"
+        manifests = sorted(
+            [path for path in directory.glob("rust_dense_index.g*.m*.a*.json") if marker in path.name],
+            reverse=True,
+        )
+        retained = [keep] + [path for path in manifests if path != keep]
+        retained = retained[:2]
+        retained_files: set[str] = set()
+        for path in retained:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            retained_files.update((data.get("vectors_file", ""), data.get("ids_file", "")))
+        for path in manifests:
+            if path in retained:
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = {}
+            for name in (data.get("vectors_file", ""), data.get("ids_file", "")):
+                if name:
+                    (directory / name).unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
+        for path in directory.iterdir():
+            if marker in path.name and path.suffix == ".bin" and path.name not in retained_files:
+                path.unlink(missing_ok=True)
+            if path.suffix == ".part":
+                path.unlink(missing_ok=True)
 
     def score(self, query: str, project: str) -> dict[str, float]:
         if not self.has_index(project):

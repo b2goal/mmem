@@ -1336,10 +1336,9 @@ impl NativeStore {
 
         let mut ids: Vec<String> = index.vectors.keys().cloned().collect();
         ids.sort();
-        if ids
-            .iter()
-            .any(|id| index.vectors[id].len() != index.dimension)
-        {
+        if ids.iter().any(|id| {
+            index.vectors[id].len() != index.dimension || !is_l2_normalized(&index.vectors[id])
+        }) {
             return Err("dense index contains a vector outside its dimension contract".to_owned());
         }
         let vector_bytes = encode_dense_vectors(index.dimension, &ids, &index.vectors)?;
@@ -1366,11 +1365,16 @@ impl NativeStore {
             .map_err(|err| format!("encode dense manifest: {err}"))?;
         let manifest_path = dir.join(&manifest_name);
         publish_bytes(&manifest_path, &manifest_bytes)?;
-        self.prune_dense_artifacts(project, &contract)?;
+        self.prune_dense_artifacts(project, &contract, &manifest_path)?;
         Ok(manifest_path)
     }
 
-    fn prune_dense_artifacts(&self, project: &str, contract: &str) -> Result<(), String> {
+    fn prune_dense_artifacts(
+        &self,
+        project: &str,
+        contract: &str,
+        keep: &Path,
+    ) -> Result<(), String> {
         let dir = self.project_dir(project);
         let marker = format!(".m{contract}.a");
         let mut artifacts: Vec<(i64, PathBuf)> = fs::read_dir(&dir)
@@ -1385,11 +1389,15 @@ impl NativeStore {
             })
             .collect();
         artifacts.sort_by(|left, right| right.0.cmp(&left.0));
-        let retained: Vec<PathBuf> = artifacts
-            .iter()
-            .take(2)
-            .map(|(_, path)| path.clone())
-            .collect();
+        let mut retained: Vec<PathBuf> = vec![keep.to_owned()];
+        retained.extend(
+            artifacts
+                .iter()
+                .map(|(_, path)| path)
+                .filter(|path| *path != keep)
+                .take(1)
+                .cloned(),
+        );
         let mut retained_files = HashSet::new();
         for path in &retained {
             if let Ok(bytes) = fs::read(path) {
@@ -1399,7 +1407,10 @@ impl NativeStore {
                 }
             }
         }
-        for (_, path) in artifacts.into_iter().skip(2) {
+        for (_, path) in artifacts
+            .into_iter()
+            .filter(|(_, path)| !retained.iter().any(|retained_path| retained_path == path))
+        {
             if let Ok(bytes) = fs::read(&path) {
                 if let Ok(manifest) = serde_json::from_slice::<DenseManifest>(&bytes) {
                     let _ = fs::remove_file(dir.join(manifest.vectors_file));
@@ -2581,6 +2592,11 @@ mod tests {
                 first[0] = 1.0;
             }
             vectors.insert("doc-a".to_owned(), first);
+            let mut second = vec![0.0; dimension];
+            if dimension > 1 {
+                second[1] = 1.0;
+            }
+            vectors.insert("doc-b".to_owned(), second);
             DenseIndex {
                 version: super::DENSE_INDEX_VERSION,
                 model_identity: model_identity.to_owned(),
@@ -2653,7 +2669,7 @@ mod tests {
             .expect("select dimension contract")
             .expect("dimension artifact");
         assert_eq!(selected.dimension, 3);
-        assert_eq!(selected.vector_count(), 1);
+        assert_eq!(selected.vector_count(), 2);
         assert!(
             selected.mapped.is_some(),
             "persisted vectors must be memory-mapped"
@@ -2663,6 +2679,7 @@ mod tests {
             "mapped index must not materialize vectors"
         );
         assert_eq!(selected.score("doc-a", &[1.0, 0.0, 0.0]), Some(1.0));
+        assert_eq!(selected.score("doc-b", &[0.0, 1.0, 0.0]), Some(1.0));
         assert_eq!(
             super::generation_number(
                 &store
