@@ -104,6 +104,8 @@ class GraphStore:
             conn.execute("DELETE FROM entity_context_edges WHERE project = ?", (project,))
             conn.execute("DELETE FROM context_adjacency WHERE project = ?", (project,))
             conn.commit()
+        for key in [key for key in self._snapshot_cache if key[0] == project]:
+            self._snapshot_cache.pop(key, None)
         self._live_snapshot.pop(project, None)
         self._live_snapshot_mtime.pop(project, None)
 
