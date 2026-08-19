@@ -23,16 +23,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
-const MEMORY_TOOLS: [&str; 8] = [
-    "memory_observe",
-    "memory_recall",
-    "memory_save",
-    "memory_sessions",
-    "memory_smart_search",
-    "memory_invalidate",
-    "memory_reactivate",
-    "zeromem_explain",
-];
 const DENSE_INDEX_VERSION: u8 = 2;
 const DENSE_NORMALIZATION: &str = "l2";
 const DENSE_VECTOR_MAGIC: &[u8; 8] = b"MMEMVEC1";
@@ -965,16 +955,21 @@ impl NativeStore {
                 .enumerate()
                 .filter(|(_, unit)| unit.status == "superseded")
                 .filter_map(|(position, unit)| {
-                    scores
+                    lexical_seed
                         .get(position)
                         .copied()
                         .filter(|score| *score > 0.0)
                         .map(|score| (position, unit, score))
                 })
                 .max_by(|left, right| left.2.total_cmp(&right.2));
-            let active = ranked
+            let active = units
                 .iter()
-                .map(|candidate| candidate.score)
+                .enumerate()
+                .filter(|(_, unit)| {
+                    unit.status == "active" && (include_meta || !is_meta_observation(&unit.content))
+                })
+                .filter_map(|(position, _)| lexical_seed.get(position).copied())
+                .filter(|score| *score > 0.0)
                 .max_by(f32::total_cmp);
             superseded.and_then(|(position, old, old_score)| {
                 if active.is_none_or(|score| old_score > score) {
@@ -1078,7 +1073,7 @@ impl NativeStore {
             };
             if !expand_ids.trim().is_empty() && !project.is_empty() {
                 let units = &loaded.units;
-                let existing: HashSet<String> = serde_json::from_str::<Value>(&output)
+                let mut existing: HashSet<String> = serde_json::from_str::<Value>(&output)
                     .ok()
                     .and_then(|value| value.as_array().cloned())
                     .unwrap_or_default()
@@ -1099,24 +1094,61 @@ impl NativeStore {
                         continue;
                     }
                     if let Some(unit) = units.iter().find(|unit| unit.id == wanted) {
+                        if !include_meta && is_meta_observation(&unit.content) {
+                            continue;
+                        }
                         if !include_invalid && unit.status == "invalid" {
                             return Err(format!(
-                            "observation {wanted} is invalid; pass include_invalid=1 to inspect it"
-                        ));
+                                "observation {wanted} is invalid; pass include_invalid=1 to inspect it"
+                            ));
                         }
-                        hits.push(json!({
-                            "observation_id": unit.id,
-                            "score": 0.0,
-                            "session_id": unit.session_id,
-                            "project": unit.project,
-                            "timestamp": unit.timestamp,
-                            "hook_type": unit.hook_type,
-                            "source_type": unit.source_type,
-                            "content": unit.content,
-                            "metadata": unit.metadata,
-                            "supersedes": Value::Null,
-                            "supersedes_reason": Value::Null,
-                        }));
+                        if !include_invalid && unit.status == "superseded" {
+                            let replacement_position = resolve_superseded_position(
+                                &unit.id,
+                                units,
+                                &loaded.unit_positions,
+                            )
+                            .ok_or_else(|| {
+                                format!(
+                                    "observation {wanted} is superseded but has no live replacement"
+                                )
+                            })?;
+                            let replacement = &units[replacement_position];
+                            if !include_meta && is_meta_observation(&replacement.content) {
+                                continue;
+                            }
+                            if existing.insert(replacement.id.clone()) {
+                                hits.push(json!({
+                                    "observation_id": replacement.id,
+                                    "score": 0.0,
+                                    "session_id": replacement.session_id,
+                                    "project": replacement.project,
+                                    "timestamp": replacement.timestamp,
+                                    "hook_type": replacement.hook_type,
+                                    "source_type": replacement.source_type,
+                                    "content": replacement.content,
+                                    "metadata": replacement.metadata,
+                                    "supersedes": unit.id,
+                                    "supersedes_reason": unit.invalidated_reason,
+                                }));
+                            }
+                            continue;
+                        }
+                        if existing.insert(unit.id.clone()) {
+                            hits.push(json!({
+                                "observation_id": unit.id,
+                                "score": 0.0,
+                                "session_id": unit.session_id,
+                                "project": unit.project,
+                                "timestamp": unit.timestamp,
+                                "hook_type": unit.hook_type,
+                                "source_type": unit.source_type,
+                                "content": unit.content,
+                                "metadata": unit.metadata,
+                                "supersedes": Value::Null,
+                                "supersedes_reason": Value::Null,
+                            }));
+                        }
                     }
                 }
                 output = format_values(hits, format);
@@ -2810,7 +2842,11 @@ fn is_meta_observation(content: &str) -> bool {
     let Some((tool, suffix)) = rest.split_once(']') else {
         return false;
     };
-    suffix.starts_with(" args=") && MEMORY_TOOLS.contains(&tool.split("__").last().unwrap_or(tool))
+    !tool.is_empty()
+        && tool
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        && (suffix.starts_with(" args=") || suffix.starts_with(" FAILED args="))
 }
 
 fn resolve_superseded_position(
@@ -3129,6 +3165,86 @@ mod tests {
                 .expect("no-match recall"),
             "No matching observations found."
         );
+    }
+
+    #[test]
+    fn smart_search_expands_live_replacements_and_hides_tool_envelopes() {
+        let root = tempdir().expect("temp store");
+        let store = NativeStore::new(root.path().to_path_buf()).expect("store init");
+        let old = store
+            .observe(
+                "old superseded fact".to_owned(),
+                "session-1".to_owned(),
+                "mmem".to_owned(),
+                "observation".to_owned(),
+                "observation".to_owned(),
+                serde_json::json!({}),
+            )
+            .expect("old fact");
+        let replacement = store
+            .save(
+                "replacement fact".to_owned(),
+                "session-1".to_owned(),
+                "mmem".to_owned(),
+                "decision".to_owned(),
+                String::new(),
+                String::new(),
+                old.clone(),
+                "newer fact".to_owned(),
+            )
+            .expect("replacement fact");
+        let expanded = store
+            .smart_search(
+                "no matching terms",
+                "mmem",
+                10,
+                &old,
+                "full",
+                false,
+                false,
+                None,
+            )
+            .expect("expanded replacement");
+        assert!(expanded.contains(&replacement));
+        let expanded_hits: Vec<Value> = serde_json::from_str(&expanded).expect("expanded JSON");
+        assert_eq!(expanded_hits[0]["supersedes"], old);
+
+        let tool = store
+            .observe(
+                "[apply_patch] args={\"patch\":\"noise\"}".to_owned(),
+                "session-1".to_owned(),
+                "mmem".to_owned(),
+                "post_tool_use".to_owned(),
+                "observation".to_owned(),
+                serde_json::json!({}),
+            )
+            .expect("tool envelope");
+        let hidden = store
+            .smart_search(
+                "no matching terms",
+                "mmem",
+                10,
+                &tool,
+                "full",
+                false,
+                false,
+                None,
+            )
+            .expect("hidden tool envelope");
+        assert!(!hidden.contains(&tool));
+        let visible = store
+            .smart_search(
+                "no matching terms",
+                "mmem",
+                10,
+                &tool,
+                "full",
+                true,
+                true,
+                None,
+            )
+            .expect("visible tool envelope");
+        assert!(visible.contains(&tool));
     }
 
     #[test]

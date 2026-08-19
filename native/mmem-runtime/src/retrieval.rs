@@ -13,16 +13,6 @@ use std::collections::{BTreeMap, HashMap};
 
 const WINDOW_TURNS: usize = 3;
 const EPISODE_GAP_MINUTES: i64 = 30;
-const MEMORY_TOOLS: [&str; 8] = [
-    "memory_observe",
-    "memory_recall",
-    "memory_save",
-    "memory_sessions",
-    "memory_smart_search",
-    "memory_invalidate",
-    "memory_reactivate",
-    "zeromem_explain",
-];
 
 #[derive(Debug, Clone, Serialize)]
 pub struct QueryProfile {
@@ -842,7 +832,11 @@ fn is_meta_observation(content: &str) -> bool {
     let Some((tool, suffix)) = rest.split_once(']') else {
         return false;
     };
-    suffix.starts_with(" args=") && MEMORY_TOOLS.contains(&tool.split("__").last().unwrap_or(tool))
+    !tool.is_empty()
+        && tool
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        && (suffix.starts_with(" args=") || suffix.starts_with(" FAILED args="))
 }
 
 fn contains_path(content: &str) -> bool {
@@ -980,5 +974,40 @@ mod tests {
         assert!(result.scores[0] > 0.0);
         assert!(result.scores[1] > 0.0);
         assert_eq!(result.scores[2], 0.0);
+    }
+
+    #[test]
+    fn broad_tool_envelopes_are_hidden_from_scoped_results() {
+        let units = vec![
+            unit(
+                "noise",
+                "s",
+                0,
+                "2026-01-01T00:00:00Z",
+                "post_tool_use",
+                "[apply_patch] args={\"query\":\"alpha\"}",
+            ),
+            unit(
+                "real",
+                "s",
+                1,
+                "2026-01-01T00:01:00Z",
+                "assistant_response",
+                "alpha answer",
+            ),
+        ];
+        let hierarchy = build_hierarchy(&units);
+        let result = scoped_retrieval(
+            "alpha",
+            &units,
+            &hierarchy,
+            &[1.0, 1.0],
+            &[1.0, 1.0],
+            2,
+            false,
+            false,
+        );
+        assert_eq!(result.scores[0], 0.0);
+        assert!(result.scores[1] > 0.0);
     }
 }
