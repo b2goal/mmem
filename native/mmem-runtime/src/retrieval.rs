@@ -60,7 +60,7 @@ pub struct Hierarchy {
     pub windows: Vec<WindowNode>,
     pub episodes: Vec<EpisodeNode>,
     pub local_spans: HashMap<String, Vec<usize>>,
-    turn_by_position: HashMap<usize, String>,
+    pub(crate) turn_by_position: HashMap<usize, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -342,7 +342,14 @@ pub fn scoped_retrieval_with_candidates(
                     && (include_meta || !is_meta_observation(&unit.content))
             })
     };
-    let hierarchy_scores = score_hierarchy(&profile, hierarchy, units, combined_seed, &eligible);
+    let hierarchy_scores = score_hierarchy(
+        &profile,
+        hierarchy,
+        units,
+        combined_seed,
+        &eligible,
+        candidate_positions,
+    );
     let combined_norm = normalize_scores(combined_seed, &eligible);
     let hierarchy_norm = normalize_scores(&hierarchy_scores, &eligible);
     let primary_rho = env_f32("MMEM_RHO", 0.3);
@@ -402,6 +409,7 @@ fn score_hierarchy(
     units: &[TraceUnit],
     lexical_seed: &[f32],
     eligible: &impl Fn(usize) -> bool,
+    candidate_positions: Option<&HashSet<usize>>,
 ) -> Vec<f32> {
     let mut scores: Vec<f32> = vec![0.0_f32; units.len()];
     let mut turn_to_episode = HashMap::new();
@@ -419,6 +427,11 @@ fn score_hierarchy(
 
     let mut episode_scores = HashMap::new();
     for episode in &hierarchy.episodes {
+        if candidate_positions.is_some()
+            && !episode.positions.iter().any(|position| eligible(*position))
+        {
+            continue;
+        }
         let blob = text_blob(&episode.positions, units, eligible);
         let mut score = keyword_coverage(&profile.keywords, &blob);
         if !profile.subject.is_empty()
@@ -433,6 +446,11 @@ fn score_hierarchy(
 
     let mut window_scores = HashMap::new();
     for window in &hierarchy.windows {
+        if candidate_positions.is_some()
+            && !window.positions.iter().any(|position| eligible(*position))
+        {
+            continue;
+        }
         let blob = text_blob(&window.positions, units, eligible);
         let parent = window
             .turn_ids
@@ -448,6 +466,17 @@ fn score_hierarchy(
     }
 
     for turn in &hierarchy.turns {
+        if candidate_positions.is_some()
+            && !turn.positions.iter().any(|position| eligible(*position))
+            && !hierarchy
+                .local_spans
+                .get(&turn.id)
+                .into_iter()
+                .flatten()
+                .any(|position| eligible(*position))
+        {
+            continue;
+        }
         let blob = text_blob(&turn.positions, units, eligible);
         let parent_window = turn_to_window
             .get(turn.id.as_str())
