@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -611,6 +611,15 @@ impl NativeStore {
                     dimension INTEGER NOT NULL,
                     normalization TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS dense_incremental_state (
+                    project TEXT NOT NULL,
+                    observation_id TEXT NOT NULL,
+                    byte_offset INTEGER NOT NULL,
+                    byte_len INTEGER NOT NULL,
+                    model_identity TEXT NOT NULL,
+                    dimension INTEGER NOT NULL,
+                    PRIMARY KEY (project, observation_id)
+                );
                 CREATE TABLE IF NOT EXISTS hierarchy_index_state (
                     project TEXT PRIMARY KEY,
                     last_content_generation INTEGER NOT NULL DEFAULT 0
@@ -1008,7 +1017,19 @@ impl NativeStore {
         include_meta: bool,
         mut worker: Option<&mut WorkerClient>,
     ) -> Result<String, String> {
-        self.ensure_candidate_indexes(project, worker.as_deref_mut())?;
+        let query_vector = if use_qdrant_dense() {
+            worker
+                .as_deref_mut()
+                .map(|worker| embed_query_vector(worker, query))
+                .transpose()?
+        } else {
+            None
+        };
+        self.ensure_candidate_indexes(
+            project,
+            worker.as_deref_mut(),
+            query_vector.as_ref().map(Vec::len),
+        )?;
         let lexical_index = self.build_lexical_index(&[])?;
         let persistent = lexical_index.persistent.as_ref().ok_or_else(|| {
             "candidate mode requires persistent Tantivy lexical backend".to_owned()
@@ -1047,35 +1068,20 @@ impl NativeStore {
         if use_qdrant_dense() {
             if let Some(worker) = worker.as_deref_mut() {
                 let model_identity = worker.model_identity().to_owned();
-                let response = worker.embed(vec![query.to_owned()])?;
-                if !response.ok {
-                    return Err(response
-                        .error
-                        .unwrap_or_else(|| "dense query failed".to_owned()));
-                }
-                let query_vector: Vec<f32> = serde_json::from_value(
-                    response
-                        .payload
-                        .get("vectors")
-                        .and_then(|value| value.get(0))
-                        .cloned()
-                        .unwrap_or(Value::Null),
-                )
-                .map_err(|err| format!("decode dense query: {err}"))?;
-                if !is_l2_normalized(&query_vector) {
-                    return Err("dense query vector contract mismatch".to_owned());
-                }
+                let query_vector = query_vector
+                    .as_ref()
+                    .ok_or_else(|| "Qdrant candidate mode requires a worker".to_owned())?;
                 let qdrant_path = self.project_dir(project).join("rust_qdrant_dense");
                 if qdrant_path.join("edge_config.json").exists() {
                     let ann = QdrantDenseIndex::open_existing(&qdrant_path)?;
                     let dense_hits =
-                        ann.search(&query_vector, env_usize("MMEM_DENSE_QDRANT_LIMIT", 512))?;
+                        ann.search(query_vector, env_usize("MMEM_DENSE_QDRANT_LIMIT", 512))?;
                     candidate_ids.extend(dense_hits.iter().map(|(id, _)| id.clone()));
                     dense_scores = exact_dense_candidate_scores(
                         &self.project_dir(project),
                         &model_identity,
                         query_vector.len(),
-                        &query_vector,
+                        query_vector,
                         &dense_hits,
                     )?;
                 }
@@ -1103,6 +1109,7 @@ impl NativeStore {
         }
         let lexical_scores = lexical_hits.into_iter().collect::<HashMap<_, _>>();
         let mut hierarchy_scores = HashMap::new();
+        let hierarchy_hits_for_closure = hierarchy_hits.clone();
         for hit in hierarchy_hits {
             for member in hit.members {
                 hierarchy_scores
@@ -1155,8 +1162,9 @@ impl NativeStore {
         let date_cues = profile
             .temporal_cues
             .iter()
-            .filter(|cue| cue.len() == 10)
+            .filter(|cue| is_iso_date_only_cue(cue))
             .collect::<Vec<_>>();
+        let subject = profile.subject.to_lowercase();
         units.sort_by_key(|unit| if unit.status == "superseded" { 0 } else { 1 });
         let mut hits = units
             .into_iter()
@@ -1191,7 +1199,7 @@ impl NativeStore {
                 };
                 let mut score = lexical_rho * combined + (1.0 - lexical_rho) * view;
                 let lowered = unit.content.to_lowercase();
-                if !profile.subject.is_empty() && lowered.contains(&profile.subject) {
+                if !subject.is_empty() && lowered.contains(&subject) {
                     score += 0.05;
                 }
                 if profile.answer_type == "number"
@@ -1252,6 +1260,60 @@ impl NativeStore {
                 })
             })
             .collect::<Vec<_>>();
+        if !profile.identifiers.is_empty() {
+            let mut lexical_floor_ids = lexical_scores
+                .iter()
+                .filter_map(|(id, score)| (*score > 0.0).then_some((id, *score)))
+                .collect::<Vec<_>>();
+            lexical_floor_ids.sort_by(|left, right| {
+                right.1.total_cmp(&left.1).then_with(|| left.0.cmp(right.0))
+            });
+            lexical_floor_ids.truncate(limit.max(1));
+            let max_lexical = lexical_floor_ids
+                .iter()
+                .map(|(_, score)| *score)
+                .fold(1.0, f32::max);
+            let max_score = hits.iter().map(|hit| hit.score as f32).fold(1.0, f32::max);
+            for hit in &mut hits {
+                if let Some((_, lexical)) = lexical_floor_ids
+                    .iter()
+                    .find(|(id, _)| id.as_str() == hit.unit.id)
+                {
+                    hit.score = hit
+                        .score
+                        .max(f64::from(max_score * (*lexical / max_lexical) * 0.97));
+                }
+            }
+        }
+        let mut top_indices = (0..hits.len()).collect::<Vec<_>>();
+        top_indices.sort_by(|left, right| hits[*right].score.total_cmp(&hits[*left].score));
+        top_indices.truncate(limit.min(5).max(1));
+        let span_factor = env_f32("MMEM_SPAN_FACTOR", 0.25);
+        let mut closure_bonus = HashMap::<String, f64>::new();
+        for index in top_indices {
+            let seed_id = &hits[index].unit.id;
+            for hierarchy_hit in &hierarchy_hits_for_closure {
+                if hierarchy_hit.members.iter().any(|member| member == seed_id) {
+                    for member in hierarchy_hit
+                        .members
+                        .iter()
+                        .take(env_usize("MMEM_NATIVE_HIERARCHY_MEMBER_CAP", 32))
+                    {
+                        closure_bonus
+                            .entry(member.clone())
+                            .and_modify(|bonus| {
+                                *bonus = bonus.max(hits[index].score * f64::from(span_factor))
+                            })
+                            .or_insert(hits[index].score * f64::from(span_factor));
+                    }
+                }
+            }
+        }
+        for hit in &mut hits {
+            if let Some(bonus) = closure_bonus.get(&hit.unit.id) {
+                hit.score += bonus;
+            }
+        }
         hits.sort_by(|left, right| {
             right
                 .score
@@ -1291,6 +1353,7 @@ impl NativeStore {
         &self,
         project: &str,
         mut worker: Option<&mut WorkerClient>,
+        expected_dimension: Option<usize>,
     ) -> Result<(), String> {
         self.ensure_projection_backfilled(Some(project))?;
         let content_generation = self.project_content_generation(Some(project))?;
@@ -1334,7 +1397,7 @@ impl NativeStore {
         }
         if use_qdrant_dense() {
             if let Some(worker) = worker.as_deref_mut() {
-                self.sync_qdrant_candidate(project, worker)?;
+                self.sync_qdrant_candidate(project, worker, expected_dimension)?;
             }
         }
         Ok(())
@@ -1344,25 +1407,30 @@ impl NativeStore {
         &self,
         project: &str,
         worker: &mut WorkerClient,
+        expected_dimension: Option<usize>,
     ) -> Result<(), String> {
         let model_identity = worker.model_identity().to_owned();
-        let probe = worker.embed(vec!["__mmem_dense_dimension_probe__".to_owned()])?;
-        if !probe.ok {
-            return Err(probe
-                .error
-                .unwrap_or_else(|| "dense dimension probe failed".to_owned()));
-        }
-        let current_dimension = probe
-            .dimension
-            .or_else(|| {
-                probe
-                    .payload
-                    .get("vectors")
-                    .and_then(|vectors| vectors.get(0))
-                    .and_then(Value::as_array)
-                    .map(Vec::len)
-            })
-            .unwrap_or(0);
+        let current_dimension = if let Some(dimension) = expected_dimension {
+            dimension
+        } else {
+            let probe = worker.embed(vec!["__mmem_dense_dimension_probe__".to_owned()])?;
+            if !probe.ok {
+                return Err(probe
+                    .error
+                    .unwrap_or_else(|| "dense dimension probe failed".to_owned()));
+            }
+            probe
+                .dimension
+                .or_else(|| {
+                    probe
+                        .payload
+                        .get("vectors")
+                        .and_then(|vectors| vectors.get(0))
+                        .and_then(Value::as_array)
+                        .map(Vec::len)
+                })
+                .unwrap_or(0)
+        };
         if current_dimension == 0 {
             return Err("dense dimension probe returned zero dimension".to_owned());
         }
@@ -1401,11 +1469,14 @@ impl NativeStore {
                     params![project],
                 )
                 .map_err(|err| format!("reset candidate Qdrant membership: {err}"))?;
+                conn.execute(
+                    "DELETE FROM dense_incremental_state WHERE project = ?1",
+                    params![project],
+                )
+                .map_err(|err| format!("reset incremental dense state: {err}"))?;
                 Ok(())
             })?;
-            let incremental_path = self
-                .project_dir(project)
-                .join("rust_dense_incremental.jsonl");
+            let incremental_path = self.project_dir(project).join("rust_dense_incremental.bin");
             if incremental_path.exists() {
                 fs::remove_file(&incremental_path)
                     .map_err(|err| format!("reset incremental dense vectors: {err}"))?;
@@ -1436,6 +1507,7 @@ impl NativeStore {
         let mut ann = None;
         let mut dimension = current_dimension;
         let mut inserted = Vec::new();
+        let mut incremental_locations = Vec::new();
         for chunk in pending.chunks(32) {
             let response =
                 worker.embed(chunk.iter().map(|(_, content)| content.clone()).collect())?;
@@ -1468,17 +1540,15 @@ impl NativeStore {
             if ann.is_none() {
                 ann = Some(QdrantDenseIndex::open(&qdrant_path, dimension)?);
             }
-            append_incremental_dense_rows(
-                &self
-                    .project_dir(project)
-                    .join("rust_dense_incremental.jsonl"),
+            incremental_locations.extend(append_incremental_dense_rows(
+                &self.project_dir(project).join("rust_dense_incremental.bin"),
                 &model_identity,
                 dimension,
                 chunk
                     .iter()
                     .zip(vectors.iter())
                     .map(|((id, _), vector)| (id.clone(), vector.clone())),
-            )?;
+            )?);
             ann.as_ref()
                 .expect("candidate Qdrant index initialized")
                 .upsert(chunk.iter().zip(vectors).map(|((id, _), vector)| {
@@ -1498,6 +1568,27 @@ impl NativeStore {
                     params![project, id],
                 )
                 .map_err(|err| format!("write candidate Qdrant membership: {err}"))?;
+            }
+            for (id, offset, byte_len) in &incremental_locations {
+                tx.execute(
+                    "INSERT INTO dense_incremental_state
+                     (project, observation_id, byte_offset, byte_len, model_identity, dimension)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(project, observation_id) DO UPDATE SET
+                       byte_offset = excluded.byte_offset,
+                       byte_len = excluded.byte_len,
+                       model_identity = excluded.model_identity,
+                       dimension = excluded.dimension",
+                    params![
+                        project,
+                        id,
+                        offset,
+                        byte_len,
+                        model_identity,
+                        dimension as i64
+                    ],
+                )
+                .map_err(|err| format!("write incremental dense state: {err}"))?;
             }
             tx.execute(
                 "INSERT INTO qdrant_dense_state (project, model_identity, dimension, normalization)
@@ -2366,6 +2457,16 @@ impl NativeStore {
                 params![project],
             )
             .map_err(|err| format!("reset Qdrant membership: {err}"))?;
+            conn.execute(
+                "DELETE FROM dense_incremental_state WHERE project = ?1",
+                params![project],
+            )
+            .map_err(|err| format!("reset incremental dense state: {err}"))?;
+            let incremental_path = self.project_dir(project).join("rust_dense_incremental.bin");
+            if incremental_path.exists() {
+                fs::remove_file(incremental_path)
+                    .map_err(|err| format!("reset incremental dense vectors: {err}"))?;
+            }
         }
         let ann = QdrantDenseIndex::open(&qdrant_path, index.dimension)?;
         let conn = self.connection()?;
@@ -3847,7 +3948,7 @@ fn append_incremental_dense_rows<I>(
     model_identity: &str,
     dimension: usize,
     rows: I,
-) -> Result<(), String>
+) -> Result<Vec<(String, i64, i64)>, String>
 where
     I: IntoIterator<Item = (String, Vec<f32>)>,
 {
@@ -3860,21 +3961,35 @@ where
         .append(true)
         .open(path)
         .map_err(|err| format!("open incremental dense vectors: {err}"))?;
+    let mut offsets = Vec::new();
     for (observation_id, vector) in rows {
-        serde_json::to_writer(
-            &mut file,
-            &json!({
-                "observation_id": observation_id,
-                "model_identity": model_identity,
-                "dimension": dimension,
-                "vector": vector,
-            }),
-        )
-        .map_err(|err| format!("encode incremental dense vector: {err}"))?;
-        file.write_all(b"\n")
-            .map_err(|err| format!("append incremental dense vector: {err}"))?;
+        if vector.len() != dimension {
+            return Err(format!(
+                "incremental dense vector dimension mismatch for {observation_id}"
+            ));
+        }
+        let offset = file
+            .seek(SeekFrom::End(0))
+            .map_err(|err| format!("seek incremental dense vectors: {err}"))?;
+        let id_bytes = observation_id.as_bytes();
+        let id_len = u32::try_from(id_bytes.len())
+            .map_err(|_| "incremental dense observation id is too long".to_owned())?;
+        file.write_all(&id_len.to_le_bytes())
+            .and_then(|_| file.write_all(&(dimension as u32).to_le_bytes()))
+            .and_then(|_| file.write_all(id_bytes))
+            .map_err(|err| format!("append incremental dense header: {err}"))?;
+        for value in &vector {
+            file.write_all(&value.to_le_bytes())
+                .map_err(|err| format!("append incremental dense value: {err}"))?;
+        }
+        let byte_len = 8_i64
+            .checked_add(id_bytes.len() as i64)
+            .and_then(|value| value.checked_add((dimension * std::mem::size_of::<f32>()) as i64))
+            .ok_or_else(|| "incremental dense record size overflow".to_owned())?;
+        offsets.push((observation_id, offset as i64, byte_len));
     }
-    Ok(())
+    let _ = model_identity;
+    Ok(offsets)
 }
 
 fn exact_dense_candidate_scores(
@@ -3888,43 +4003,83 @@ fn exact_dense_candidate_scores(
         return Ok(HashMap::new());
     }
     let mut output = HashMap::new();
-    let incremental_path = project_dir.join("rust_dense_incremental.jsonl");
+    let incremental_path = project_dir.join("rust_dense_incremental.bin");
     if incremental_path.exists() {
-        let candidate_ids = candidates
-            .iter()
-            .map(|(id, _)| id.as_str())
-            .collect::<HashSet<_>>();
-        let reader = BufReader::new(
-            File::open(&incremental_path)
-                .map_err(|err| format!("open incremental dense vectors: {err}"))?,
-        );
-        for line in reader.lines() {
-            let line = line.map_err(|err| format!("read incremental dense vector: {err}"))?;
-            let value: Value = serde_json::from_str(&line)
-                .map_err(|err| format!("decode incremental dense vector: {err}"))?;
-            let id = value
-                .get("observation_id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "incremental dense vector has no observation_id".to_owned())?;
-            if !candidate_ids.contains(id)
-                || value.get("model_identity").and_then(Value::as_str) != Some(model_identity)
-                || value.get("dimension").and_then(Value::as_u64) != Some(dimension as u64)
-            {
+        let root = project_dir
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| "resolve dense incremental database root".to_owned())?;
+        let conn = Connection::open(root.join("mmem.db"))
+            .map_err(|err| format!("open dense incremental state: {err}"))?;
+        let mut file = File::open(&incremental_path)
+            .map_err(|err| format!("open incremental dense vectors: {err}"))?;
+        for (id, _) in candidates {
+            let Some((offset, byte_len, stored_model, stored_dimension)) = conn
+                .query_row(
+                    "SELECT byte_offset, byte_len, model_identity, dimension
+                     FROM dense_incremental_state
+                     WHERE project = ?1 AND observation_id = ?2",
+                    params![
+                        project_dir
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or_default(),
+                        id
+                    ],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, usize>(3)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|err| format!("read incremental dense offset: {err}"))?
+            else {
+                continue;
+            };
+            if stored_model != model_identity || stored_dimension != dimension {
                 continue;
             }
-            let vector: Vec<f32> = serde_json::from_value(
-                value
-                    .get("vector")
-                    .cloned()
-                    .ok_or_else(|| "incremental dense vector has no values".to_owned())?,
-            )
-            .map_err(|err| format!("decode incremental dense values: {err}"))?;
+            let expected_record_len = 8_i64
+                .checked_add(id.len() as i64)
+                .and_then(|value| {
+                    value.checked_add((dimension * std::mem::size_of::<f32>()) as i64)
+                })
+                .ok_or_else(|| "incremental dense lookup size overflow".to_owned())?;
+            if offset < 0 || byte_len != expected_record_len {
+                continue;
+            }
+            file.seek(SeekFrom::Start(offset as u64))
+                .map_err(|err| format!("seek incremental dense record: {err}"))?;
+            let mut id_len = [0_u8; 4];
+            let mut stored_dim = [0_u8; 4];
+            file.read_exact(&mut id_len)
+                .and_then(|_| file.read_exact(&mut stored_dim))
+                .map_err(|err| format!("read incremental dense header: {err}"))?;
+            let id_len = u32::from_le_bytes(id_len) as usize;
+            let stored_dim = u32::from_le_bytes(stored_dim) as usize;
+            let mut stored_id = vec![0_u8; id_len];
+            file.read_exact(&mut stored_id)
+                .map_err(|err| format!("read incremental dense id: {err}"))?;
+            if stored_dim != dimension || stored_id.as_slice() != id.as_bytes() {
+                continue;
+            }
+            let mut vector = vec![0.0_f32; dimension];
+            for value in &mut vector {
+                let mut bytes = [0_u8; 4];
+                file.read_exact(&mut bytes)
+                    .map_err(|err| format!("read incremental dense value: {err}"))?;
+                *value = f32::from_le_bytes(bytes);
+            }
             output.insert(
-                id.to_owned(),
+                id.clone(),
                 cosine_f32(query, &vector, DenseKernel::ScalarF32),
             );
         }
-        if output.len() == candidate_ids.len() {
+        if output.len() == candidates.len() {
             return Ok(output);
         }
     }
@@ -4645,6 +4800,37 @@ fn timestamp_matches_date(timestamp: &str, cue: &str) -> bool {
     chrono::DateTime::parse_from_rfc3339(timestamp)
         .map(|value| value.date_naive().to_string() == cue)
         .unwrap_or(true)
+}
+
+fn is_iso_date_only_cue(cue: &str) -> bool {
+    cue.len() == 10
+        && cue.as_bytes()[4] == b'-'
+        && cue.as_bytes()[7] == b'-'
+        && cue[..4].chars().all(|ch| ch.is_ascii_digit())
+        && cue[5..7].chars().all(|ch| ch.is_ascii_digit())
+        && cue[8..].chars().all(|ch| ch.is_ascii_digit())
+}
+
+fn embed_query_vector(worker: &mut WorkerClient, query: &str) -> Result<Vec<f32>, String> {
+    let response = worker.embed(vec![query.to_owned()])?;
+    if !response.ok {
+        return Err(response
+            .error
+            .unwrap_or_else(|| "dense query failed".to_owned()));
+    }
+    let vector: Vec<f32> = serde_json::from_value(
+        response
+            .payload
+            .get("vectors")
+            .and_then(|value| value.get(0))
+            .cloned()
+            .unwrap_or(Value::Null),
+    )
+    .map_err(|err| format!("decode dense query: {err}"))?;
+    if !is_l2_normalized(&vector) {
+        return Err("dense query vector contract mismatch".to_owned());
+    }
+    Ok(vector)
 }
 
 fn env_f32(name: &str, default: f32) -> f32 {
