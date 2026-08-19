@@ -3041,6 +3041,22 @@ mod tests {
     }
 
     #[test]
+    fn avx2_f32_dense_kernel_matches_scalar_oracle() {
+        let query: Vec<f32> = (0..1031)
+            .map(|value| (value as f32 * 0.0017).sin())
+            .collect();
+        let vector: Vec<f32> = (0..1031)
+            .map(|value| (value as f32 * 0.0023).cos())
+            .collect();
+        let scalar = super::cosine_f32(&query, &vector, super::DenseKernel::ScalarF32);
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if std::is_x86_feature_detected!("avx2") {
+            let fast = super::cosine_f32(&query, &vector, super::DenseKernel::Avx2);
+            assert!((fast - scalar).abs() < 1e-3, "scalar={scalar} fast={fast}");
+        }
+    }
+
+    #[test]
     fn dense_generation_publication_keeps_older_artifact() {
         let root = tempdir().expect("temp store");
         let store = NativeStore::new(root.path().to_path_buf()).expect("store init");
