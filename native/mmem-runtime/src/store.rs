@@ -1110,6 +1110,22 @@ impl NativeStore {
             .iter()
             .filter(|cue| is_iso_date_only_cue(cue))
             .collect::<Vec<_>>();
+        let subject = profile.subject.to_lowercase();
+        let lexical_positive_ids = lexical_hits
+            .iter()
+            .filter(|(_, score)| *score > 0.0)
+            .map(|(id, _)| id.as_str())
+            .collect::<HashSet<_>>();
+        let hierarchy_positive_ids = hierarchy_hits
+            .iter()
+            .filter(|hit| hit.score > 0.0)
+            .flat_map(|hit| hit.members.iter().map(String::as_str))
+            .collect::<HashSet<_>>();
+        let dense_positive_ids = dense_scores
+            .iter()
+            .filter(|(_, score)| **score > 0.0)
+            .map(|(id, _)| id.as_str())
+            .collect::<HashSet<_>>();
         let mut units = self.load_candidate_units(project, &candidate_ids)?;
         if !include_invalid {
             for _ in 0..8 {
@@ -1135,6 +1151,19 @@ impl NativeStore {
                         || date_cues
                             .iter()
                             .any(|cue| timestamp_matches_date(&unit.timestamp, cue)))
+                    && (lexical_positive_ids.contains(unit.id.as_str())
+                        || hierarchy_positive_ids.contains(unit.id.as_str())
+                        || dense_positive_ids.contains(unit.id.as_str())
+                        || (!subject.is_empty() && unit.content.to_lowercase().contains(&subject))
+                        || (profile.answer_type == "number"
+                            && unit.content.chars().any(|ch| ch.is_ascii_digit()))
+                        || (profile.answer_type == "path"
+                            && (unit.content.contains('/') || unit.content.contains('\\')))
+                        || (profile.answer_type == "temporal"
+                            && profile
+                                .temporal_cues
+                                .iter()
+                                .any(|cue| unit.timestamp.to_lowercase().contains(cue))))
             })
             .count();
         if eligible_count < limit {
@@ -1271,7 +1300,6 @@ impl NativeStore {
             })
             .filter_map(|unit| lexical_scores.get(&unit.id).copied())
             .fold(0.0, f32::max);
-        let subject = profile.subject.to_lowercase();
         let candidate_units = units.clone();
         units.sort_by_key(|unit| if unit.status == "superseded" { 0 } else { 1 });
         let mut hits = units
