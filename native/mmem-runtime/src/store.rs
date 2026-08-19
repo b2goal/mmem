@@ -919,13 +919,18 @@ impl NativeStore {
         };
         let dense_ms = dense_started.elapsed().as_secs_f64() * 1000.0;
         let fusion_started = std::time::Instant::now();
-        let combined_seed = fuse_score_vectors(&lexical, dense.as_ref());
+        let lexical_seed = if project.is_some() {
+            lexical_seed_vector(&lexical, units, limit.max(1).saturating_mul(2).max(10))
+        } else {
+            lexical.clone()
+        };
+        let combined_seed = fuse_score_vectors(&lexical_seed, dense.as_ref());
         let scoped = project.map(|_| {
             retrieval::scoped_retrieval(
                 query,
                 units,
                 &loaded.hierarchy,
-                &lexical,
+                &lexical_seed,
                 &combined_seed,
                 limit,
                 include_invalid,
@@ -1134,12 +1139,13 @@ impl NativeStore {
         let loaded = self.load_project(project_filter.as_deref())?;
         let units = &loaded.units;
         let lexical = lexical_scores_with_index(query, units, &loaded.lexical);
+        let lexical_seed = lexical_seed_vector(&lexical, units, 20);
         let scoped = retrieval::scoped_retrieval(
             query,
             units,
             &loaded.hierarchy,
-            &lexical,
-            &lexical,
+            &lexical_seed,
+            &lexical_seed,
             10,
             false,
             false,
@@ -2558,6 +2564,26 @@ fn dense_candidate_positions(lexical: &[f32], units: &[TraceUnit]) -> Option<Vec
     )
 }
 
+fn lexical_seed_vector(lexical: &[f32], units: &[TraceUnit], limit: usize) -> Vec<f32> {
+    let mut candidates: Vec<ScoredPosition> = lexical
+        .iter()
+        .enumerate()
+        .filter_map(|(position, score)| {
+            (*score > 0.0).then_some(ScoredPosition {
+                position,
+                score: *score,
+            })
+        })
+        .collect();
+    candidates.sort_unstable_by(|left, right| compare_scored_positions(left, right, units));
+    candidates.truncate(limit);
+    let mut output = vec![0.0; lexical.len()];
+    for candidate in candidates {
+        output[candidate.position] = candidate.score;
+    }
+    output
+}
+
 fn compare_scored_positions(
     left: &ScoredPosition,
     right: &ScoredPosition,
@@ -2963,11 +2989,11 @@ pub fn trim_token_budget(text: String, token_budget: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        lexical_scores_with_index, DenseIndex, DenseWriterGuard, GenerationSnapshot, LexicalIndex,
-        LoadedProject, NativeStore, StoreSignature, TraceUnit,
+        format_values, lexical_scores_with_index, DenseIndex, DenseWriterGuard, GenerationSnapshot,
+        LexicalIndex, LoadedProject, NativeStore, StoreSignature, TraceUnit,
     };
     use fs4::fs_std::FileExt;
-    use serde_json::Value;
+    use serde_json::{json, Value};
     use std::collections::HashMap;
     use std::sync::Arc;
     use tempfile::tempdir;
@@ -3103,6 +3129,25 @@ mod tests {
                 .expect("no-match recall"),
             "No matching observations found."
         );
+    }
+
+    #[test]
+    fn narrative_and_compact_formats_preserve_supersede_markers() {
+        let values = vec![json!({
+            "observation_id": "new-id",
+            "score": 0.75,
+            "session_id": "session-1",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "content": "replacement fact",
+            "supersedes": "old-id",
+            "supersedes_reason": "corrected source",
+        })];
+        let compact = format_values(values.clone(), "compact");
+        assert!(compact.contains("superseded: old-id"));
+        let narrative = format_values(values, "narrative");
+        assert!(narrative.contains("From session session-1 at"));
+        assert!(narrative.contains("observation_id: new-id"));
+        assert!(narrative.contains("superseded: old-id — corrected source"));
     }
 
     #[test]

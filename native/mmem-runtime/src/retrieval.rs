@@ -327,7 +327,7 @@ pub fn scoped_retrieval(
                 && (include_meta || !is_meta_observation(&unit.content))
         })
     };
-    let hierarchy_scores = score_hierarchy(&profile, hierarchy, units, lexical_seed, &eligible);
+    let hierarchy_scores = score_hierarchy(&profile, hierarchy, units, combined_seed, &eligible);
     let combined_norm = normalize_scores(combined_seed, &eligible);
     let hierarchy_norm = normalize_scores(&hierarchy_scores, &eligible);
     let primary_rho = env_f32("MMEM_RHO", 0.3);
