@@ -68,13 +68,20 @@ pub fn control_request(op: &str, payload: Value) -> ControlRequest {
 
 pub fn send(home: &Path, request: ControlRequest) -> Result<ControlResponse, String> {
     let locator = read_locator(home)?.ok_or_else(|| "mmem host is not running".to_owned())?;
+    send_to_locator(&locator, &request)
+}
+
+pub fn send_to_locator(
+    locator: &Locator,
+    request: &ControlRequest,
+) -> Result<ControlResponse, String> {
     let mut stream = TcpStream::connect(&locator.endpoint)
         .map_err(|err| format!("connect mmem host {}: {err}", locator.endpoint))?;
     stream
         .set_read_timeout(Some(Duration::from_secs(125)))
         .map_err(|err| format!("set host read timeout: {err}"))?;
     let encoded =
-        serde_json::to_vec(&request).map_err(|err| format!("encode control request: {err}"))?;
+        serde_json::to_vec(request).map_err(|err| format!("encode control request: {err}"))?;
     stream
         .write_all(&encoded)
         .and_then(|_| stream.shutdown(Shutdown::Write))
@@ -711,7 +718,7 @@ fn error_response(request_id: String, error: String) -> ControlResponse {
     }
 }
 
-fn read_locator(home: &Path) -> Result<Option<Locator>, String> {
+pub fn read_locator(home: &Path) -> Result<Option<Locator>, String> {
     let path = locator_path(home);
     match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes)

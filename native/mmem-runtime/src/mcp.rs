@@ -4,7 +4,9 @@
 //! model lifecycle operations go through the resident Rust host, so
 //! `tools/list` remains model-free and a stdio connection can be short-lived.
 
-use crate::host::{control_request, ensure, send};
+use crate::host::{
+    control_request, ensure, send_to_locator, ControlRequest, ControlResponse, Locator,
+};
 use crate::timing;
 use serde_json::{json, Map, Value};
 use std::io::{self, BufRead, Write};
@@ -27,6 +29,7 @@ Read-only task (e.g. a research subagent)? Do not skip silently — list the cur
 pub fn run(home: &Path) -> Result<(), String> {
     let stdin = io::stdin();
     let mut stdout = io::BufWriter::new(io::stdout());
+    let mut readiness = HostReadiness::default();
     for line in stdin.lock().lines() {
         let line = line.map_err(|err| format!("read MCP stdin: {err}"))?;
         if line.trim().is_empty() {
@@ -65,7 +68,7 @@ pub fn run(home: &Path) -> Result<(), String> {
         {
             continue;
         }
-        let response = handle_request(home, &request);
+        let response = handle_request(home, &request, &mut readiness);
         write_message(&mut stdout, &response)?;
     }
     stdout
@@ -73,7 +76,38 @@ pub fn run(home: &Path) -> Result<(), String> {
         .map_err(|err| format!("flush MCP stdout: {err}"))
 }
 
-fn handle_request(home: &Path, request: &Value) -> Value {
+#[derive(Default)]
+struct HostReadiness {
+    locator: Option<Locator>,
+}
+
+impl HostReadiness {
+    fn ensure_locator(&mut self, home: &Path) -> Result<Locator, String> {
+        if let Some(locator) = &self.locator {
+            return Ok(locator.clone());
+        }
+        let locator = ensure(home, Duration::from_secs(10))?;
+        self.locator = Some(locator.clone());
+        Ok(locator)
+    }
+
+    fn request(&mut self, home: &Path, request: ControlRequest) -> Result<ControlResponse, String> {
+        let locator = self.ensure_locator(home)?;
+        match send_to_locator(&locator, &request) {
+            Ok(response) => Ok(response),
+            Err(first_error) => {
+                self.locator = None;
+                let locator = ensure(home, Duration::from_secs(10))?;
+                self.locator = Some(locator.clone());
+                send_to_locator(&locator, &request).map_err(|retry_error| {
+                    format!("host request failed: {first_error}; recovery failed: {retry_error}")
+                })
+            }
+        }
+    }
+}
+
+fn handle_request(home: &Path, request: &Value, readiness: &mut HostReadiness) -> Value {
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
     match method {
@@ -83,7 +117,11 @@ fn handle_request(home: &Path, request: &Value) -> Value {
             "jsonrpc": "2.0", "id": id,
             "result": {"tools": tool_definitions()}
         }),
-        "tools/call" => match call_tool(home, request.get("params").unwrap_or(&Value::Null)) {
+        "tools/call" => match call_tool(
+            home,
+            request.get("params").unwrap_or(&Value::Null),
+            readiness,
+        ) {
             Ok(text) => {
                 json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": text}], "isError": false}})
             }
@@ -133,7 +171,7 @@ fn initialize_result(protocol_version: &str) -> Value {
     })
 }
 
-fn call_tool(home: &Path, params: &Value) -> Result<String, String> {
+fn call_tool(home: &Path, params: &Value, readiness: &mut HostReadiness) -> Result<String, String> {
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -148,10 +186,10 @@ fn call_tool(home: &Path, params: &Value) -> Result<String, String> {
     let (op, payload) = tool_operation(name, args)?;
     let total_started = Instant::now();
     let ensure_started = Instant::now();
-    ensure(home, Duration::from_secs(10))?;
+    let _ = readiness.ensure_locator(home)?;
     let ensure_ms = ensure_started.elapsed().as_secs_f64() * 1000.0;
     let host_started = Instant::now();
-    let response = send(home, control_request(op, payload))?;
+    let response = readiness.request(home, control_request(op, payload))?;
     let host_ms = host_started.elapsed().as_secs_f64() * 1000.0;
     timing::log(
         "mcp.tool_call",
