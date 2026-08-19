@@ -1,5 +1,6 @@
 use crate::paths::{locator_path, lock_path, run_dir};
 use crate::store::{trim_token_budget, NativeStore};
+use crate::timing;
 use crate::worker::WorkerClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -213,7 +214,9 @@ fn handle_connection(
     }
     expire_leases(state);
     state.last_activity = Instant::now();
-    match request.op.as_str() {
+    let operation = request.op.clone();
+    let started = Instant::now();
+    let response = match request.op.as_str() {
         "health" => ok_response(request.request_id, health_payload(state)),
         "lease_acquire" => {
             let lease_id = string_or(&request.payload, "lease_id", &Uuid::new_v4().to_string());
@@ -259,7 +262,17 @@ fn handle_connection(
             request.request_id,
             format!("unknown host operation: {}", request.op),
         ),
-    }
+    };
+    timing::log(
+        "host.request",
+        started,
+        json!({
+            "op": operation,
+            "request_bytes": body.len(),
+            "ok": response.ok,
+        }),
+    );
+    response
 }
 
 fn embed(
@@ -393,6 +406,7 @@ fn memory_recall(
         .and_then(Value::as_bool)
         .unwrap_or(true)
         && !project.is_empty();
+    let handler_started = Instant::now();
     state.in_flight = true;
     let result = if use_dense {
         ensure_worker(state, python).and_then(|()| {
@@ -418,6 +432,15 @@ fn memory_recall(
         )
     };
     state.in_flight = false;
+    timing::log(
+        "host.memory_recall",
+        handler_started,
+        json!({
+            "project": project,
+            "dense": use_dense,
+            "ok": result.is_ok(),
+        }),
+    );
     if use_dense {
         state.last_model_activity = Some(Instant::now());
     }
@@ -442,6 +465,7 @@ fn memory_smart_search(
         .and_then(Value::as_bool)
         .unwrap_or(true)
         && !project.is_empty();
+    let handler_started = Instant::now();
     state.in_flight = true;
     let result = if use_dense {
         ensure_worker(state, python).and_then(|()| {
@@ -469,6 +493,15 @@ fn memory_smart_search(
         )
     };
     state.in_flight = false;
+    timing::log(
+        "host.memory_smart_search",
+        handler_started,
+        json!({
+            "project": project,
+            "dense": use_dense,
+            "ok": result.is_ok(),
+        }),
+    );
     if use_dense {
         state.last_model_activity = Some(Instant::now());
     }

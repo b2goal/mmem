@@ -5,10 +5,11 @@
 //! `tools/list` remains model-free and a stdio connection can be short-lived.
 
 use crate::host::{control_request, ensure, send};
+use crate::timing;
 use serde_json::{json, Map, Value};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const EMPTY_RECALL: &str = "No matching observations found.";
 const MCP_PROTOCOL_VERSION: &str = "2026-07-28";
@@ -145,8 +146,23 @@ fn call_tool(home: &Path, params: &Value) -> Result<String, String> {
         return Err("tools/call arguments must be an object".to_owned());
     }
     let (op, payload) = tool_operation(name, args)?;
+    let total_started = Instant::now();
+    let ensure_started = Instant::now();
     ensure(home, Duration::from_secs(10))?;
+    let ensure_ms = ensure_started.elapsed().as_secs_f64() * 1000.0;
+    let host_started = Instant::now();
     let response = send(home, control_request(op, payload))?;
+    let host_ms = host_started.elapsed().as_secs_f64() * 1000.0;
+    timing::log(
+        "mcp.tool_call",
+        total_started,
+        json!({
+            "tool": name,
+            "ensure_host_ms": ensure_ms,
+            "host_roundtrip_ms": host_ms,
+            "ok": response.ok,
+        }),
+    );
     if !response.ok {
         return Err(response
             .error

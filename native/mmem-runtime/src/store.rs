@@ -5,6 +5,7 @@
 //! status.  This lets both runtimes read the same data during migration and
 //! makes a Rust host restart lossless.
 
+use crate::timing;
 use crate::worker::WorkerClient;
 use chrono::{SecondsFormat, Utc};
 use fs4::fs_std::FileExt;
@@ -780,8 +781,18 @@ impl NativeStore {
             Some(project_slug(project))
         };
         let mut worker = worker;
-        for _ in 0..3 {
+        for attempt in 0..3 {
+            let load_started = std::time::Instant::now();
             let loaded = self.load_project(project_filter.as_deref())?;
+            timing::log(
+                "store.load_project",
+                load_started,
+                json!({
+                    "project": project_filter,
+                    "attempt": attempt,
+                    "units": loaded.units.len(),
+                }),
+            );
             match self.recall_loaded(
                 query,
                 project_filter.as_deref(),
@@ -811,12 +822,18 @@ impl NativeStore {
         mut worker: Option<&mut WorkerClient>,
     ) -> Result<String, String> {
         let units = &loaded.units;
+        let total_started = std::time::Instant::now();
+        let lexical_started = std::time::Instant::now();
         let lexical = lexical_scores_with_index(query, units, &loaded.lexical);
+        let lexical_ms = lexical_started.elapsed().as_secs_f64() * 1000.0;
+        let dense_started = std::time::Instant::now();
         let dense = if let Some(worker) = worker.as_deref_mut() {
             self.dense_scores(query, project, loaded, worker)?
         } else {
             HashMap::new()
         };
+        let dense_ms = dense_started.elapsed().as_secs_f64() * 1000.0;
+        let fusion_started = std::time::Instant::now();
         let scores = fuse_scores(&lexical, &dense);
         let unit_map: HashMap<String, TraceUnit> =
             units.iter().cloned().map(|u| (u.id.clone(), u)).collect();
@@ -865,7 +882,25 @@ impl NativeStore {
             }
         }
         ranked.truncate(limit.max(1));
-        format_hits(&ranked, format)
+        let fusion_rank_ms = fusion_started.elapsed().as_secs_f64() * 1000.0;
+        let format_started = std::time::Instant::now();
+        let result = format_hits(&ranked, format)?;
+        timing::log(
+            "store.recall_stages",
+            total_started,
+            json!({
+                "project": project,
+                "units": units.len(),
+                "lexical_candidates": lexical.len(),
+                "dense_candidates": dense.len(),
+                "returned": ranked.len(),
+                "lexical_bm25_ms": lexical_ms,
+                "dense_path_ms": dense_ms,
+                "fusion_rank_ms": fusion_rank_ms,
+                "format_ms": format_started.elapsed().as_secs_f64() * 1000.0,
+            }),
+        );
+        Ok(result)
     }
 
     pub fn smart_search(
@@ -1035,7 +1070,10 @@ impl NativeStore {
         let Some(project) = project else {
             return Ok(HashMap::new());
         };
+        let dense_started = std::time::Instant::now();
+        let embed_started = std::time::Instant::now();
         let response = worker.embed(vec![query.to_owned()])?;
+        let embed_ms = embed_started.elapsed().as_secs_f64() * 1000.0;
         if !response.ok {
             return Err(response
                 .error
@@ -1056,7 +1094,9 @@ impl NativeStore {
                 query_vector.len()
             ));
         }
+        let ensure_started = std::time::Instant::now();
         let index = self.ensure_dense_index(project, loaded, worker, Some(query_vector.len()))?;
+        let ensure_ms = ensure_started.elapsed().as_secs_f64() * 1000.0;
         if index.dimension != query_vector.len() {
             return Err(format!(
                 "dense query vector contract mismatch: expected dimension {}, got {}",
@@ -1064,7 +1104,23 @@ impl NativeStore {
                 query_vector.len()
             ));
         }
-        Ok(index.score_all(&query_vector))
+        let score_started = std::time::Instant::now();
+        let scores = index.score_all(&query_vector);
+        timing::log(
+            "store.dense_stages",
+            dense_started,
+            json!({
+                "project": project,
+                "vector_count": index.vector_count(),
+                "dimension": index.dimension,
+                "mapped": index.mapped.is_some(),
+                "query_embedding_and_decode_ms": embed_ms,
+                "ensure_index_ms": ensure_ms,
+                "score_all_ms": score_started.elapsed().as_secs_f64() * 1000.0,
+                "scores": scores.len(),
+            }),
+        );
+        Ok(scores)
     }
 
     fn ensure_dense_index(

@@ -5,6 +5,7 @@ mod paths;
 mod process_owner;
 mod protocol;
 mod store;
+mod timing;
 mod worker;
 
 use clap::{Parser, Subcommand};

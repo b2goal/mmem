@@ -1,5 +1,6 @@
 use crate::process_owner::ProcessOwner;
 use crate::protocol::{decode, encode, WorkerRequest, WorkerResponse};
+use crate::timing;
 use serde_json::json;
 use std::io;
 use std::net::TcpListener;
@@ -199,8 +200,13 @@ impl WorkerClient {
         request: WorkerRequest,
         wait: Duration,
     ) -> Result<WorkerResponse, String> {
+        let total_started = Instant::now();
+        let operation = request.op.clone();
         let request_id = request.request_id.clone();
+        let encode_started = Instant::now();
         let encoded = encode(&request)?;
+        let request_bytes = encoded.len();
+        let encode_ms = encode_started.elapsed().as_secs_f64() * 1000.0;
         let timeout_ms = wait.as_millis().clamp(1, i32::MAX as u128) as i32;
         self.socket
             .set_sndtimeo(timeout_ms)
@@ -208,18 +214,35 @@ impl WorkerClient {
         self.socket
             .set_rcvtimeo(timeout_ms.min(1_000))
             .map_err(|err| format!("set ZeroMQ receive timeout: {err}"))?;
+        let send_started = Instant::now();
         self.socket
             .send(encoded, 0)
             .map_err(|err| format!("ZeroMQ send failed: {err}"))?;
+        let send_ms = send_started.elapsed().as_secs_f64() * 1000.0;
+        let receive_started = Instant::now();
         let deadline = Instant::now() + wait;
         loop {
-            let response = match self.socket.recv_bytes(0) {
+            let response_bytes = match self.socket.recv_bytes(0) {
                 Ok(response) => response,
                 Err(_err) if Instant::now() < deadline => continue,
                 Err(err) => return Err(format!("ZeroMQ receive failed: {err}")),
             };
-            let response: WorkerResponse = decode(&response)?;
+            let response_size = response_bytes.len();
+            let response: WorkerResponse = decode(&response_bytes)?;
             if response.request_id == request_id {
+                timing::log(
+                    "worker.exchange",
+                    total_started,
+                    json!({
+                        "op": operation,
+                        "request_bytes": request_bytes,
+                        "response_bytes": response_size,
+                        "encode_ms": encode_ms,
+                        "send_ms": send_ms,
+                        "receive_decode_ms": receive_started.elapsed().as_secs_f64() * 1000.0,
+                        "ok": response.ok,
+                    }),
+                );
                 return Ok(response);
             }
             // A timed-out request may still complete in the worker. Drain

@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import math
 import os
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from time import monotonic
 from typing import Any
@@ -43,10 +45,32 @@ def _backend_name() -> str:
 _backend: Any = None
 
 
+def _timing_log(stage: str, started: float, **fields: Any) -> None:
+    if "MMEM_RUNTIME_TIMING" not in os.environ and "MMEM_RUNTIME_TIMING_FILE" not in os.environ:
+        return
+    record = {
+        "stage": stage,
+        "elapsed_ms": (monotonic() - started) * 1000.0,
+        "pid": os.getpid(),
+        **fields,
+    }
+    line = json.dumps(record, separators=(",", ":"))
+    path = os.environ.get("MMEM_RUNTIME_TIMING_FILE")
+    if path:
+        try:
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+        except OSError:
+            pass
+    else:
+        print(f"[mmem-timing] {line}", file=sys.stderr, flush=True)
+
+
 def _get_backend() -> Any:
     """Load the real embedder lazily, after the host has completed hello."""
     global _backend
     if _backend is None:
+        started = monotonic()
         backend_name = _backend_name()
         if backend_name == "fixed":
             return None
@@ -56,6 +80,7 @@ def _get_backend() -> Any:
         from mmem.embed import get_embedder
 
         _backend = get_embedder()
+        _timing_log("worker.model_load", started, backend=backend_name)
     return _backend
 
 
@@ -127,6 +152,7 @@ def _handle(request: dict[str, Any], nonce: str) -> tuple[dict[str, Any], bool]:
         texts = payload.get("texts")
         if not isinstance(texts, list) or not all(isinstance(text, str) for text in texts):
             return _response(request, ok=False, error="embed payload requires texts[]"), False
+        started = monotonic()
         if _backend_name() == "fixed":
             vectors = [_vector_for_text(text) for text in texts]
             dimension = DIMENSION
@@ -134,6 +160,14 @@ def _handle(request: dict[str, Any], nonce: str) -> tuple[dict[str, Any], bool]:
             backend = _get_backend()
             vectors = backend.embed(texts)
             dimension = int(getattr(backend, "dimension"))
+        _timing_log(
+            "worker.model_embed",
+            started,
+            backend=_backend_name(),
+            text_count=len(texts),
+            text_chars=sum(len(text) for text in texts),
+            dimension=dimension,
+        )
         return _response(
             request,
             ok=True,
