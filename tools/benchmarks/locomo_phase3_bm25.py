@@ -44,6 +44,8 @@ MCP_ENV_KEYS = [
     "MMEM_HOME",
     "MMEM_RUNTIME_WORKER_BACKEND",
     "MMEM_NATIVE_DENSE_STORAGE",
+    "MMEM_NATIVE_DENSE_KERNEL",
+    "MMEM_NATIVE_DENSE_CANDIDATES",
     "MMEM_HOST_IDLE_TTL_SECS",
     "MMEM_MODEL_IDLE_TTL_SECS",
 ]
@@ -436,6 +438,31 @@ def dense_storage_stats(root: Path) -> dict[str, int]:
     }
 
 
+def summarize_timing(path: Path) -> dict[str, Any]:
+    records_by_stage: dict[str, list[float]] = {}
+    if not path.is_file():
+        return {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        stage = record.get("stage")
+        elapsed = record.get("elapsed_ms")
+        if isinstance(stage, str) and isinstance(elapsed, (int, float)):
+            records_by_stage.setdefault(stage, []).append(float(elapsed))
+    summary: dict[str, Any] = {}
+    for stage, values in records_by_stage.items():
+        values.sort()
+        summary[stage] = {
+            "count": len(values),
+            "p50_ms": values[len(values) // 2],
+            "p95_ms": values[int(len(values) * 0.95)],
+            "mean_ms": statistics.fmean(values),
+        }
+    return summary
+
+
 def run_benchmark(
     output: Path,
     baseline: Path | None,
@@ -444,6 +471,7 @@ def run_benchmark(
     backend: str = "fixed",
     python_reference: bool = False,
     storage: str = "mmap",
+    timing: bool = False,
 ) -> tuple[dict[str, Any], int]:
     corpus = load_arrow("corpus", "single_hop")
     docs = [f"{row['title']}\n{row['text']}" for row in corpus]
@@ -472,7 +500,7 @@ def run_benchmark(
             queries.append((subset, query_id, text))
             subset_counts[subset] = subset_counts.get(subset, 0) + 1
 
-    binary = ROOT / "native" / "target" / "debug" / "mmem.exe"
+    binary = ROOT / "native" / "target" / "release" / "mmem.exe"
     binary_sha256 = build_binary(binary)
     output = output.resolve()
     work_root = ROOT / ".temp"
@@ -489,6 +517,9 @@ def run_benchmark(
         "MMEM_HOST_IDLE_TTL_SECS": "600",
         "MMEM_MODEL_IDLE_TTL_SECS": "600",
     })
+    timing_path = home / "runtime-timing.jsonl"
+    if timing:
+        env["MMEM_RUNTIME_TIMING_FILE"] = str(timing_path)
     proc: subprocess.Popen[str] | None = None
     try:
         observation_ids: dict[str, str] = {}
@@ -632,6 +663,8 @@ def run_benchmark(
                 "mapped_file_residency_bytes": None,
                 "accounting": "peak of summed current working/private bytes across the native process tree",
             },
+            "timing_enabled": timing,
+            "stage_timing": summarize_timing(timing_path) if timing else {},
         }
         if python_reference:
             result["python_bm25_dense"] = run_python_bm25_dense(docs, doc_ids, queries, qrels)
@@ -655,6 +688,8 @@ def run_benchmark(
             command.extend(["--dense", "--backend", backend, "--storage", storage])
             if python_reference:
                 command.append("--python-reference")
+        if timing:
+            command.append("--timing")
         manifest = {
             "schema_version": 1,
             "benchmark": "locomo-phase4-native-bm25-dense" if dense else "locomo-phase3-native-resident-bm25",
@@ -688,6 +723,7 @@ def run_benchmark(
                 "first_recall": "request write through native MCP stdio until response; native process is spawned before timer",
                 "fresh_process_reload": "stop the first host, spawn a fresh native MCP/host process, then time one dense recall against the published mmap artifact",
                 "warm_queries": "same native MCP process, one request per query, after first recall; p50/p95/mean use response wall time",
+                "stage_timing": "disabled by default; enabled with --timing and written by Rust host and Python worker",
                 "dense": dense,
                 "worker_backend": backend,
                 "python_reference": python_reference,
@@ -727,6 +763,7 @@ def main() -> int:
     parser.add_argument("--backend", default="fixed")
     parser.add_argument("--python-reference", action="store_true")
     parser.add_argument("--storage", choices=("mmap", "heap"), default="mmap")
+    parser.add_argument("--timing", action="store_true", help="persist per-stage timing records")
     args = parser.parse_args()
     document, status = run_benchmark(
         args.output,
@@ -735,6 +772,7 @@ def main() -> int:
         backend=args.backend,
         python_reference=args.python_reference,
         storage=args.storage,
+        timing=args.timing,
     )
     print(json.dumps({
         "output": str(args.output.resolve()),
