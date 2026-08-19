@@ -122,7 +122,10 @@ pub fn ensure(home: &Path, timeout: Duration) -> Result<Locator, String> {
                     }
                 }
             }
-            thread::sleep(Duration::from_millis(50));
+            // Waiting for a newly spawned host is a lifecycle backoff, not a
+            // request-path poll. Park the thread without scheduling a wakeup
+            // tick in the resident host loop.
+            thread::park_timeout(Duration::from_millis(50));
         }
         return Err("mmem host did not become ready before timeout".to_owned());
     }
