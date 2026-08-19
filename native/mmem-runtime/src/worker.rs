@@ -294,3 +294,95 @@ fn worker_deadline_ms() -> u64 {
         .filter(|value| *value > 0)
         .unwrap_or(120_000)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    #[ignore = "explicit warm Rust-to-ZeroMQ-to-Python performance gate"]
+    fn warm_ipc_orchestration_p95_stays_below_two_ms() {
+        let samples = std::env::var("MMEM_IPC_BENCH_SAMPLES")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|value| *value >= 100)
+            .unwrap_or(500);
+        let python = std::env::var("MMEM_PYTHON").unwrap_or_else(|_| "python".to_owned());
+        let timing_path = tempdir().expect("create IPC benchmark directory");
+        let timing_file = timing_path.path().join("timing.jsonl");
+        let previous_backend = std::env::var("MMEM_RUNTIME_WORKER_BACKEND").ok();
+        let previous_timing = std::env::var("MMEM_RUNTIME_TIMING_FILE").ok();
+        let previous_delay = std::env::var("MMEM_TEST_WORKER_DELAY_MS").ok();
+        std::env::set_var("MMEM_RUNTIME_WORKER_BACKEND", "fixed");
+        std::env::set_var("MMEM_RUNTIME_TIMING_FILE", &timing_file);
+        std::env::remove_var("MMEM_TEST_WORKER_DELAY_MS");
+
+        let result = (|| {
+            let mut client = WorkerClient::spawn(
+                &python,
+                "fixed/hash/v1",
+                Duration::from_secs(30),
+            )
+            .expect("spawn fixed Python worker for IPC benchmark");
+            for index in 0..samples {
+                let response = client
+                    .embed(vec![format!("warm IPC benchmark query {index}")])
+                    .expect("warm embed request must succeed");
+                assert!(response.ok);
+            }
+            drop(client);
+
+            let records = fs::read_to_string(&timing_file)
+                .expect("IPC timing file must be written")
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .collect::<Vec<_>>();
+            let exchanges = records
+                .iter()
+                .filter(|record| {
+                    record.get("stage").and_then(Value::as_str) == Some("worker.exchange")
+                        && record.get("op").and_then(Value::as_str) == Some("embed")
+                })
+                .filter_map(|record| record.get("elapsed_ms").and_then(Value::as_f64))
+                .collect::<Vec<_>>();
+            let models = records
+                .iter()
+                .filter(|record| {
+                    record.get("stage").and_then(Value::as_str) == Some("worker.model_embed")
+                        && record.get("text_count").and_then(Value::as_u64) == Some(1)
+                })
+                .filter_map(|record| record.get("elapsed_ms").and_then(Value::as_f64))
+                .collect::<Vec<_>>();
+            let count = exchanges.len().min(models.len()).min(samples);
+            assert_eq!(count, samples, "timing samples must pair one-to-one");
+            let mut overhead = exchanges
+                .into_iter()
+                .rev()
+                .take(count)
+                .zip(models.into_iter().rev().take(count))
+                .map(|(exchange, model)| exchange - model)
+                .collect::<Vec<_>>();
+            overhead.sort_by(f64::total_cmp);
+            let p95 = overhead[((count - 1) * 95) / 100];
+            println!("warm IPC samples={count} p95_overhead_ms={p95:.3}");
+            assert!(p95 < 2.0, "IPC/orchestration p95 {p95:.3}ms must stay below 2ms");
+        })();
+
+        match previous_backend {
+            Some(value) => std::env::set_var("MMEM_RUNTIME_WORKER_BACKEND", value),
+            None => std::env::remove_var("MMEM_RUNTIME_WORKER_BACKEND"),
+        }
+        match previous_timing {
+            Some(value) => std::env::set_var("MMEM_RUNTIME_TIMING_FILE", value),
+            None => std::env::remove_var("MMEM_RUNTIME_TIMING_FILE"),
+        }
+        match previous_delay {
+            Some(value) => std::env::set_var("MMEM_TEST_WORKER_DELAY_MS", value),
+            None => std::env::remove_var("MMEM_TEST_WORKER_DELAY_MS"),
+        }
+        result
+    }
+}

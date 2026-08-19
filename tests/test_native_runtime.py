@@ -18,7 +18,14 @@ ROOT = Path(__file__).resolve().parents[1]
 NATIVE_BINARY = ROOT / "native" / "target" / "debug" / "mmem.exe"
 
 
-def _run_native(args: list[str], *, data_dir: Path, input_text: str, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
+def _run_native(
+    args: list[str],
+    *,
+    data_dir: Path,
+    input_text: str,
+    timeout: float = 30.0,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     if not NATIVE_BINARY.exists():
         pytest.skip("native runtime binary is not built")
     env = os.environ.copy()
@@ -31,6 +38,8 @@ def _run_native(args: list[str], *, data_dir: Path, input_text: str, timeout: fl
             "MMEM_MODEL_IDLE_TTL_SECS": "1",
         }
     )
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(
         [str(NATIVE_BINARY), *args],
         cwd=ROOT,
@@ -85,6 +94,97 @@ def test_native_mcp_contract_and_write_retrieval(tmp_path: Path) -> None:
     assert "required" not in explain_schema
     assert responses[2]["result"]["isError"] is False
     assert "native Rust parity trace" in responses[3]["result"]["content"][0]["text"]
+
+
+def test_native_mcp_readiness_cache_recovers_after_host_restart(tmp_path: Path) -> None:
+    if not NATIVE_BINARY.exists():
+        pytest.skip("native runtime binary is not built")
+    home = tmp_path / "runtime"
+    data_dir = tmp_path / "data"
+    timing_file = tmp_path / "timing.jsonl"
+    env = os.environ.copy()
+    env.update(
+        {
+            "MMEM_DATA_DIR": str(data_dir),
+            "MMEM_PYTHON": sys.executable,
+            "MMEM_RUNTIME_WORKER_BACKEND": "fixed",
+            "MMEM_RUNTIME_TIMING_FILE": str(timing_file),
+            "MMEM_HOST_IDLE_TTL_SECS": "600",
+            "MMEM_MODEL_IDLE_TTL_SECS": "600",
+        }
+    )
+    process = subprocess.Popen(
+        [str(NATIVE_BINARY), "--home", str(home), "mcp"],
+        cwd=ROOT,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+        env=env,
+    )
+
+    def call(request_id: int, content: str) -> dict:
+        assert process.stdin is not None
+        assert process.stdout is not None
+        request = {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_observe",
+                "arguments": {"content": content, "project": "mmem"},
+            },
+        }
+        process.stdin.write(json.dumps(request) + "\n")
+        process.stdin.flush()
+        line = process.stdout.readline()
+        assert line, "native MCP must answer each request"
+        return json.loads(line)
+
+    try:
+        first = call(1, "readiness cache before restart")
+        assert first["result"]["isError"] is False
+
+        stopped = subprocess.run(
+            [str(NATIVE_BINARY), "--home", str(home), "stop"],
+            cwd=ROOT,
+            input="",
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=10,
+            check=False,
+        )
+        assert stopped.returncode == 0, stopped.stderr
+
+        second = call(2, "readiness cache after restart")
+        assert second["result"]["isError"] is False
+        stopped_again = subprocess.run(
+            [str(NATIVE_BINARY), "--home", str(home), "stop"],
+            cwd=ROOT,
+            input="",
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=10,
+            check=False,
+        )
+        assert stopped_again.returncode == 0, stopped_again.stderr
+    finally:
+        if process.stdin is not None:
+            process.stdin.close()
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=10)
+
+    records = [json.loads(line) for line in timing_file.read_text(encoding="utf-8").splitlines()]
+    health_requests = [
+        record
+        for record in records
+        if record.get("stage") == "host.request" and record.get("op") == "health"
+    ]
+    assert len(health_requests) == 2, "one health probe per host generation"
 
 
 def test_native_mcp_rejects_unsupported_protocol_version(tmp_path: Path) -> None:

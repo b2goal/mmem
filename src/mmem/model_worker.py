@@ -17,7 +17,7 @@ import os
 import sys
 from contextlib import suppress
 from concurrent.futures import ThreadPoolExecutor
-from time import monotonic
+from time import monotonic, sleep
 from typing import Any
 
 PROTOCOL_VERSION = 1
@@ -115,6 +115,17 @@ def _response(request: dict[str, Any], *, ok: bool, payload: Any = None,
     }
 
 
+def _test_delay() -> None:
+    """Add deterministic latency only for subprocess contract tests."""
+    raw = os.environ.get("MMEM_TEST_WORKER_DELAY_MS", "")
+    try:
+        delay_ms = max(float(raw), 0.0)
+    except ValueError:
+        delay_ms = 0.0
+    if delay_ms:
+        sleep(delay_ms / 1000.0)
+
+
 def _handle(request: dict[str, Any], nonce: str) -> tuple[dict[str, Any], bool]:
     if request.get("version") != PROTOCOL_VERSION:
         return _response(request, ok=False, error="worker protocol version mismatch"), False
@@ -154,6 +165,7 @@ def _handle(request: dict[str, Any], nonce: str) -> tuple[dict[str, Any], bool]:
         texts = payload.get("texts")
         if not isinstance(texts, list) or not all(isinstance(text, str) for text in texts):
             return _response(request, ok=False, error="embed payload requires texts[]"), False
+        _test_delay()
         started = monotonic()
         if _backend_name() == "fixed":
             vectors = [_vector_for_text(text) for text in texts]
@@ -229,6 +241,18 @@ async def _run_async(endpoint: str, nonce: str) -> int:
                 continue
 
             if active is not None and active["future"] in done:
+                # A Future and the deadline timer can become ready in the
+                # same event-loop turn. Deadline wins at the boundary so a
+                # late completion can never be reported as a success.
+                if not active["deadline_sent"] and monotonic() >= active["deadline"]:
+                    active["deadline_sent"] = True
+                    active["suppressed"] = True
+                    timeout_response = _response(
+                        active["request"],
+                        ok=False,
+                        error="worker request deadline exceeded",
+                    )
+                    await send_response(active["identity"], timeout_response)
                 try:
                     response, should_stop = active["future"].result()
                 except Exception as exc:  # worker errors stay typed on the wire

@@ -203,6 +203,9 @@ pub fn run(
             loop {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        stream
+                            .set_nonblocking(false)
+                            .map_err(|err| format!("set control stream blocking mode: {err}"))?;
                         let response = handle_connection(&mut stream, &mut state, python);
                         let encoded = serde_json::to_vec(&response)
                             .map_err(|err| format!("encode host response: {err}"))?;
@@ -214,6 +217,9 @@ pub fn run(
                 }
             }
         }
+        poller
+            .modify(&listener, Event::readable(LISTENER_KEY))
+            .map_err(|err| format!("re-arm host listener: {err}"))?;
     }
 
     poller
@@ -672,20 +678,40 @@ fn host_expired(state: &HostState) -> bool {
 }
 
 fn next_maintenance_timeout(state: &HostState) -> Option<Duration> {
-    let now = Instant::now();
+    next_maintenance_timeout_at(
+        Instant::now(),
+        state.last_activity,
+        state.host_idle_ttl,
+        state.last_model_activity,
+        state.model_idle_ttl,
+        state.in_flight,
+        &state.active_leases,
+    )
+}
+
+fn next_maintenance_timeout_at(
+    now: Instant,
+    last_activity: Instant,
+    host_idle_ttl: Duration,
+    last_model_activity: Option<Instant>,
+    model_idle_ttl: Duration,
+    in_flight: bool,
+    active_leases: &HashMap<String, Instant>,
+) -> Option<Duration> {
     let mut deadline = None;
-    if state.host_idle_ttl > Duration::ZERO {
-        deadline = Some(state.last_activity + state.host_idle_ttl);
+    let idle_maintenance_allowed = !in_flight && active_leases.is_empty();
+    if idle_maintenance_allowed && host_idle_ttl > Duration::ZERO {
+        deadline = Some(last_activity + host_idle_ttl);
     }
-    if state.model_idle_ttl > Duration::ZERO {
-        if let Some(last_model_activity) = state.last_model_activity {
+    if idle_maintenance_allowed && model_idle_ttl > Duration::ZERO {
+        if let Some(last_model_activity) = last_model_activity {
             deadline = Some(match deadline {
-                Some(current) => current.min(last_model_activity + state.model_idle_ttl),
-                None => last_model_activity + state.model_idle_ttl,
+                Some(current) => current.min(last_model_activity + model_idle_ttl),
+                None => last_model_activity + model_idle_ttl,
             });
         }
     }
-    for lease_deadline in state.active_leases.values() {
+    for lease_deadline in active_leases.values() {
         deadline = Some(match deadline {
             Some(current) => current.min(*lease_deadline),
             None => *lease_deadline,
@@ -699,6 +725,49 @@ fn shutdown_worker(state: &mut HostState) {
         worker.shutdown(Duration::from_secs(3));
     }
     state.last_model_activity = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maintenance_wait_does_not_spin_on_idle_deadlines_blocked_by_lease() {
+        let now = Instant::now();
+        let mut leases = HashMap::new();
+        leases.insert("lease".to_owned(), now + Duration::from_secs(5));
+
+        let timeout = next_maintenance_timeout_at(
+            now,
+            now - Duration::from_secs(30),
+            Duration::from_secs(1),
+            Some(now - Duration::from_secs(30)),
+            Duration::from_secs(1),
+            false,
+            &leases,
+        )
+        .expect("lease expiry must remain a maintenance deadline");
+
+        assert!(timeout >= Duration::from_secs(4));
+        assert!(timeout <= Duration::from_secs(5));
+    }
+
+    #[test]
+    fn maintenance_wait_has_no_deadline_when_idle_expiry_is_disabled() {
+        let now = Instant::now();
+        assert_eq!(
+            next_maintenance_timeout_at(
+                now,
+                now,
+                Duration::ZERO,
+                None,
+                Duration::ZERO,
+                false,
+                &HashMap::new(),
+            ),
+            None
+        );
+    }
 }
 
 fn ok_response(request_id: String, payload: Value) -> ControlResponse {
