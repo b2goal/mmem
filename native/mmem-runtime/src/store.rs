@@ -5,6 +5,7 @@
 //! status.  This lets both runtimes read the same data during migration and
 //! makes a Rust host restart lossless.
 
+use crate::retrieval;
 use crate::timing;
 use crate::worker::WorkerClient;
 use chrono::{SecondsFormat, Utc};
@@ -338,6 +339,7 @@ struct LoadedProject {
     units: Vec<TraceUnit>,
     unit_positions: HashMap<String, usize>,
     lexical: LexicalIndex,
+    hierarchy: Arc<retrieval::Hierarchy>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -917,7 +919,23 @@ impl NativeStore {
         };
         let dense_ms = dense_started.elapsed().as_secs_f64() * 1000.0;
         let fusion_started = std::time::Instant::now();
-        let scores = fuse_score_vectors(&lexical, dense.as_ref());
+        let combined_seed = fuse_score_vectors(&lexical, dense.as_ref());
+        let scoped = project.map(|_| {
+            retrieval::scoped_retrieval(
+                query,
+                units,
+                &loaded.hierarchy,
+                &lexical,
+                &combined_seed,
+                limit,
+                include_invalid,
+                include_meta,
+            )
+        });
+        let scores = scoped
+            .as_ref()
+            .map(|retrieval| retrieval.scores.clone())
+            .unwrap_or_else(|| combined_seed.clone());
         let mut ranked: Vec<ScoredPosition> = units
             .iter()
             .enumerate()
@@ -1008,6 +1026,10 @@ impl NativeStore {
                     .map_or(0, |scores| scores.present.iter().filter(|present| **present).count()),
                 "dense_kernel": dense_kernel_name(),
                 "returned": ranked_output.len(),
+                "route": scoped.as_ref().map(|retrieval| retrieval.route.as_str()),
+                "hierarchy": scoped
+                    .as_ref()
+                    .map(|retrieval| json!(retrieval.hierarchy)),
                 "lexical_bm25_ms": lexical_ms,
                 "dense_path_ms": dense_ms,
                 "fusion_rank_ms": fusion_rank_ms,
@@ -1109,7 +1131,19 @@ impl NativeStore {
         } else {
             Some(project_slug(project))
         };
-        let units = self.load_units(project_filter.as_deref())?;
+        let loaded = self.load_project(project_filter.as_deref())?;
+        let units = &loaded.units;
+        let lexical = lexical_scores_with_index(query, units, &loaded.lexical);
+        let scoped = retrieval::scoped_retrieval(
+            query,
+            units,
+            &loaded.hierarchy,
+            &lexical,
+            &lexical,
+            10,
+            false,
+            false,
+        );
         let dense_indexed = project_filter
             .as_deref()
             .map(|name| {
@@ -1124,7 +1158,12 @@ impl NativeStore {
             "project": project_filter,
             "units": units.len(),
             "dense_indexed": dense_indexed,
-            "retrieval": "bm25 + optional OpenVINO dense fusion",
+            "retrieval": "bm25 + optional dense fusion + hierarchy-only calibration",
+            "profile": scoped.profile,
+            "route": scoped.route,
+            "hierarchy": scoped.hierarchy,
+            "hierarchy_top": score_preview(&scoped.hierarchy_scores, units),
+            "fused_top": score_preview(&scoped.scores, units),
             "status": status_summary(&units),
         });
         serde_json::to_string_pretty(&payload).map_err(|err| format!("encode explanation: {err}"))
@@ -1840,6 +1879,7 @@ impl NativeStore {
                     .map(|(position, unit)| (unit.id.clone(), position))
                     .collect(),
                 lexical,
+                hierarchy: Arc::new(retrieval::build_hierarchy(&units)),
                 units,
             });
             self.units_cache
@@ -2801,13 +2841,87 @@ fn format_values(values: Vec<Value>, format: &str) -> String {
                 let content = value.get("content").and_then(Value::as_str).unwrap_or("");
                 let short_id: String = id.chars().take(8).collect();
                 let short_content: String = content.chars().take(160).collect();
-                format!("- [{short_id}] score={score:.3} {short_content}")
+                let marker = value
+                    .get("supersedes")
+                    .and_then(Value::as_str)
+                    .map(|supersedes| {
+                        let reason = value
+                            .get("supersedes_reason")
+                            .and_then(Value::as_str)
+                            .filter(|reason| !reason.is_empty())
+                            .map(|reason| format!(" — {reason}"))
+                            .unwrap_or_default();
+                        format!(
+                            " (superseded: {}{reason})",
+                            supersedes.chars().take(8).collect::<String>()
+                        )
+                    })
+                    .unwrap_or_default();
+                format!("- [{short_id}] score={score:.3}{marker} {short_content}")
             })
             .collect::<Vec<_>>()
             .join("\n");
     }
+    if format == "narrative" {
+        return values
+            .iter()
+            .map(|value| {
+                let id = value
+                    .get("observation_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let session = value
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .filter(|session| !session.is_empty())
+                    .map(|session| format!("From session {session} at "))
+                    .unwrap_or_default();
+                let timestamp = value.get("timestamp").and_then(Value::as_str).unwrap_or("");
+                let content = value.get("content").and_then(Value::as_str).unwrap_or("");
+                let marker = value
+                    .get("supersedes")
+                    .and_then(Value::as_str)
+                    .map(|supersedes| {
+                        let reason = value
+                            .get("supersedes_reason")
+                            .and_then(Value::as_str)
+                            .filter(|reason| !reason.is_empty())
+                            .map(|reason| format!(" — {reason}"))
+                            .unwrap_or_default();
+                        format!(" (superseded: {supersedes}{reason})")
+                    })
+                    .unwrap_or_default();
+                format!("{session}{timestamp} (observation_id: {id}){marker}: {content}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+    }
     serde_json::to_string_pretty(&values)
         .unwrap_or_else(|_| "No matching observations found.".to_owned())
+}
+
+fn score_preview(scores: &[f32], units: &[TraceUnit]) -> Vec<Value> {
+    let mut ranked: Vec<usize> = scores
+        .iter()
+        .enumerate()
+        .filter_map(|(position, score)| (*score > 0.0).then_some(position))
+        .collect();
+    ranked.sort_by(|left, right| {
+        scores[*right]
+            .total_cmp(&scores[*left])
+            .then_with(|| units[*left].id.cmp(&units[*right].id))
+    });
+    ranked
+        .into_iter()
+        .take(5)
+        .map(|position| {
+            json!({
+                "unit_id": units[position].id,
+                "score": (scores[position] as f64 * 10000.0).round() / 10000.0,
+                "preview": units[position].content.replace('\n', " ").chars().take(120).collect::<String>(),
+            })
+        })
+        .collect()
 }
 
 fn status_summary(units: &[TraceUnit]) -> Value {
@@ -3227,6 +3341,7 @@ mod tests {
             units: Vec::new(),
             unit_positions: HashMap::new(),
             lexical: LexicalIndex::build(&[]),
+            hierarchy: Arc::new(crate::retrieval::Hierarchy::default()),
         };
         let selected = store
             .read_compatible_dense_index("mmem", &loaded, "test-model-a", Some(3))
