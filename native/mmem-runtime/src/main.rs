@@ -4,6 +4,7 @@ mod mcp;
 mod paths;
 mod process_owner;
 mod protocol;
+mod retrieval;
 mod store;
 mod timing;
 mod worker;
