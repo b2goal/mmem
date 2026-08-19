@@ -953,7 +953,10 @@ impl NativeStore {
             let superseded = units
                 .iter()
                 .enumerate()
-                .filter(|(_, unit)| unit.status == "superseded")
+                .filter(|(_, unit)| {
+                    unit.status == "superseded"
+                        && (include_meta || !is_meta_observation(&unit.content))
+                })
                 .filter_map(|(position, unit)| {
                     lexical_seed
                         .get(position)
@@ -3245,6 +3248,39 @@ mod tests {
             )
             .expect("visible tool envelope");
         assert!(visible.contains(&tool));
+    }
+
+    #[test]
+    fn hidden_tool_envelopes_cannot_resolve_superseded_recall() {
+        let root = tempdir().expect("temp store");
+        let store = NativeStore::new(root.path().to_path_buf()).expect("store init");
+        let old = store
+            .observe(
+                "[apply_patch] args={\"query\":\"alpha\"}".to_owned(),
+                "session-1".to_owned(),
+                "mmem".to_owned(),
+                "post_tool_use".to_owned(),
+                "observation".to_owned(),
+                serde_json::json!({}),
+            )
+            .expect("tool envelope");
+        let replacement = store
+            .save(
+                "unrelated replacement".to_owned(),
+                "session-1".to_owned(),
+                "mmem".to_owned(),
+                "decision".to_owned(),
+                String::new(),
+                String::new(),
+                old,
+                "curated replacement".to_owned(),
+            )
+            .expect("replacement");
+        let recalled = store
+            .recall("alpha", "mmem", 10, "full", false, false, None)
+            .expect("recall");
+        assert_eq!(recalled, "No matching observations found.");
+        assert!(!recalled.contains(&replacement));
     }
 
     #[test]
