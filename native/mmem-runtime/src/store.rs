@@ -1040,12 +1040,9 @@ impl NativeStore {
         let persistent = lexical_index.persistent.as_ref().ok_or_else(|| {
             "candidate mode requires persistent Tantivy lexical backend".to_owned()
         })?;
-        let lexical_hits = persistent.search_scores(
-            query,
-            env_usize("MMEM_NATIVE_LEXICAL_CANDIDATES", 256)
-                .max(env_usize("MMEM_NATIVE_LEXICAL_MAX", 2048)),
-            Some(project),
-        )?;
+        let lexical_base = env_usize("MMEM_NATIVE_LEXICAL_CANDIDATES", 256).max(1);
+        let lexical_hard_max = env_usize("MMEM_NATIVE_LEXICAL_MAX", 2048).max(lexical_base);
+        let mut lexical_hits = persistent.search_scores(query, lexical_base, Some(project))?;
         let mut candidate_ids = lexical_hits
             .iter()
             .map(|(id, _)| id.clone())
@@ -1053,11 +1050,9 @@ impl NativeStore {
         let hierarchy_index = TantivyHierarchyIndex::open(
             &self.project_dir(project).join("rust_hierarchy_index-v2"),
         )?;
-        let hierarchy_hits = hierarchy_index.search(
-            query,
-            env_usize("MMEM_NATIVE_HIERARCHY_CANDIDATES", 64)
-                .max(env_usize("MMEM_NATIVE_HIERARCHY_MAX", 512)),
-        )?;
+        let hierarchy_base = env_usize("MMEM_NATIVE_HIERARCHY_CANDIDATES", 64).max(1);
+        let hierarchy_hard_max = env_usize("MMEM_NATIVE_HIERARCHY_MAX", 512).max(hierarchy_base);
+        let mut hierarchy_hits = hierarchy_index.search(query, hierarchy_base)?;
         let hierarchy_member_cap = env_usize("MMEM_NATIVE_HIERARCHY_MEMBER_CAP", 32);
         let hierarchy_total_cap = env_usize("MMEM_NATIVE_HIERARCHY_TOTAL_CAP", 512);
         let mut hierarchy_members = 0;
@@ -1075,6 +1070,9 @@ impl NativeStore {
         }
 
         let mut dense_scores = HashMap::new();
+        let mut dense_hits = Vec::new();
+        let dense_base = env_usize("MMEM_DENSE_QDRANT_LIMIT", 512).max(1);
+        let dense_hard_max = env_usize("MMEM_DENSE_QDRANT_MAX", 4096).max(dense_base);
         if use_qdrant_dense() {
             if let Some(worker) = worker.as_deref_mut() {
                 let model_identity = worker.model_identity().to_owned();
@@ -1084,11 +1082,7 @@ impl NativeStore {
                 let qdrant_path = self.project_dir(project).join("rust_qdrant_dense");
                 if qdrant_path.join("edge_config.json").exists() {
                     let ann = QdrantDenseIndex::open_existing(&qdrant_path)?;
-                    let dense_hits = ann.search(
-                        query_vector,
-                        env_usize("MMEM_DENSE_QDRANT_LIMIT", 512)
-                            .max(env_usize("MMEM_DENSE_QDRANT_MAX", 4096)),
-                    )?;
+                    dense_hits = ann.search(query_vector, dense_base)?;
                     candidate_ids.extend(dense_hits.iter().map(|(id, _)| id.clone()));
                     dense_scores = exact_dense_candidate_scores(
                         &self.project_dir(project),
@@ -1100,7 +1094,7 @@ impl NativeStore {
                 }
             }
         }
-        let span_members = self.load_candidate_span_members(
+        let mut span_members = self.load_candidate_span_members(
             project,
             &candidate_ids,
             env_usize("MMEM_NATIVE_SPAN_MEMBER_CAP", 32),
@@ -1110,10 +1104,81 @@ impl NativeStore {
             candidate_ids.extend(members.iter().cloned());
         }
 
+        let mut units = self.load_candidate_units(project, &candidate_ids)?;
+        let eligible_count = units
+            .iter()
+            .filter(|unit| {
+                (include_invalid || unit.status == "active" || unit.status == "superseded")
+                    && (include_meta || !is_meta_observation(&unit.content))
+            })
+            .count();
+        if eligible_count < limit {
+            if lexical_hits.len() < lexical_hard_max {
+                let expanded = persistent.search_scores(query, lexical_hard_max, Some(project))?;
+                for hit in expanded {
+                    candidate_ids.insert(hit.0.clone());
+                    lexical_hits.push(hit);
+                }
+            }
+            if hierarchy_hits.len() < hierarchy_hard_max {
+                hierarchy_hits = hierarchy_index.search(query, hierarchy_hard_max)?;
+                let mut hierarchy_members = 0;
+                for hit in &hierarchy_hits {
+                    for member in hit.members.iter().take(hierarchy_member_cap) {
+                        if hierarchy_members >= hierarchy_total_cap {
+                            break;
+                        }
+                        candidate_ids.insert(member.clone());
+                        hierarchy_members += 1;
+                    }
+                    if hierarchy_members >= hierarchy_total_cap {
+                        break;
+                    }
+                }
+            }
+            if use_qdrant_dense() {
+                if let Some(worker) = worker.as_deref_mut() {
+                    let model_identity = worker.model_identity().to_owned();
+                    let query_vector = query_vector
+                        .as_ref()
+                        .ok_or_else(|| "Qdrant candidate mode requires a worker".to_owned())?;
+                    let qdrant_path = self.project_dir(project).join("rust_qdrant_dense");
+                    if qdrant_path.join("edge_config.json").exists() {
+                        let ann = QdrantDenseIndex::open_existing(&qdrant_path)?;
+                        if dense_hits.len() < dense_hard_max {
+                            dense_hits = ann.search(query_vector, dense_hard_max)?;
+                            candidate_ids.extend(dense_hits.iter().map(|(id, _)| id.clone()));
+                            dense_scores = exact_dense_candidate_scores(
+                                &self.project_dir(project),
+                                &model_identity,
+                                query_vector.len(),
+                                query_vector,
+                                &dense_hits,
+                            )?;
+                        }
+                    }
+                }
+            }
+            let expanded_span_members = self.load_candidate_span_members(
+                project,
+                &candidate_ids,
+                env_usize("MMEM_NATIVE_SPAN_MEMBER_CAP", 32),
+                env_usize("MMEM_NATIVE_SPAN_TOTAL_CAP", 512),
+            )?;
+            for (seed, members) in expanded_span_members {
+                let entry = span_members.entry(seed).or_default();
+                for member in members {
+                    candidate_ids.insert(member.clone());
+                    if !entry.contains(&member) {
+                        entry.push(member);
+                    }
+                }
+            }
+            units = self.load_candidate_units(project, &candidate_ids)?;
+        }
         if candidate_ids.is_empty() {
             return Ok("No matching observations found.".to_owned());
         }
-        let mut units = self.load_candidate_units(project, &candidate_ids)?;
         if !include_invalid {
             for _ in 0..8 {
                 let replacement_ids = units
@@ -3024,9 +3089,12 @@ impl NativeStore {
         let conn = self.connection()?;
         let mut stmt = conn
             .prepare(
-                "SELECT span_id, member_id FROM hierarchy_span_member
-                 WHERE project = ?1 AND member_id = ?2
-                 ORDER BY span_id, member_id LIMIT ?3",
+                "SELECT members.span_id, members.member_id
+                 FROM hierarchy_span_member seeds
+                 JOIN hierarchy_span_member members
+                   ON members.project = seeds.project AND members.span_id = seeds.span_id
+                 WHERE seeds.project = ?1 AND seeds.member_id = ?2
+                 ORDER BY members.span_id, members.member_id LIMIT ?3",
             )
             .map_err(|err| format!("prepare candidate span members: {err}"))?;
         let mut output = HashMap::new();
