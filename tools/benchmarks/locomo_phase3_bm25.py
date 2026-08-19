@@ -177,11 +177,16 @@ def dependency_versions() -> dict[str, str]:
 
 
 def build_binary(binary: Path) -> str:
-    subprocess.run(
-        ["cargo", "build", "--locked", "--manifest-path", str(ROOT / "native" / "Cargo.toml")],
-        cwd=ROOT,
-        check=True,
-    )
+    profile = os.environ.get("MMEM_NATIVE_PROFILE", "release").strip().lower()
+    if profile not in {"debug", "release"}:
+        raise ValueError("MMEM_NATIVE_PROFILE must be debug or release")
+    command = ["cargo", "build", "--locked", "--manifest-path", str(ROOT / "native" / "Cargo.toml")]
+    if profile == "release":
+        command.insert(2, "--release")
+    target_dir = os.environ.get("MMEM_NATIVE_TARGET_DIR")
+    if target_dir:
+        command.extend(["--target-dir", target_dir])
+    subprocess.run(command, cwd=ROOT, check=True)
     if not binary.is_file():
         raise RuntimeError(f"cargo build completed but required binary is missing: {binary}")
     return sha256_file(binary)
@@ -500,7 +505,9 @@ def run_benchmark(
             queries.append((subset, query_id, text))
             subset_counts[subset] = subset_counts.get(subset, 0) + 1
 
-    binary = ROOT / "native" / "target" / "release" / "mmem.exe"
+    target_dir = Path(os.environ.get("MMEM_NATIVE_TARGET_DIR", str(ROOT / "native" / "target")))
+    profile = os.environ.get("MMEM_NATIVE_PROFILE", "release").strip().lower()
+    binary = target_dir / profile / "mmem.exe"
     binary_sha256 = build_binary(binary)
     output = output.resolve()
     work_root = ROOT / ".temp"
