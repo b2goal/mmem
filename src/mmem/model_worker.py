@@ -9,11 +9,13 @@ The worker never opens the memory store or spawns descendants.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import hashlib
 import json
 import math
 import os
 import sys
+from contextlib import suppress
 from concurrent.futures import ThreadPoolExecutor
 from time import monotonic
 from typing import Any
@@ -180,35 +182,42 @@ def _handle(request: dict[str, Any], nonce: str) -> tuple[dict[str, Any], bool]:
     return _response(request, ok=False, error=f"unknown worker operation: {op}"), False
 
 
-def run(endpoint: str, nonce: str) -> int:
-    """Serve requests until ``shutdown`` or process termination."""
+async def _run_async(endpoint: str, nonce: str) -> int:
+    """Serve requests with asyncio-owned ZeroMQ and executor completion."""
     try:
         import msgpack  # type: ignore[import-not-found]
-        import zmq  # type: ignore[import-not-found]
+        import zmq.asyncio  # type: ignore[import-not-found]
     except ImportError as exc:  # pragma: no cover - exercised by deployment
         raise RuntimeError("install the [worker] extras: pyzmq and msgpack") from exc
 
-    context = zmq.Context()
+    context = zmq.asyncio.Context()
     socket = context.socket(zmq.ROUTER)
     socket.setsockopt(zmq.LINGER, 0)
     socket.bind(endpoint)
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mmem-inference")
+    loop = asyncio.get_running_loop()
     active: dict[str, Any] | None = None
+    receive_task = asyncio.ensure_future(socket.recv_multipart())
+
+    async def send_response(identity: bytes, response: dict[str, Any]) -> None:
+        await socket.send_multipart([identity, msgpack.packb(response, use_bin_type=True)])
+
     try:
         while True:
+            waitables = {receive_task}
+            timeout: float | None = None
             if active is not None:
-                future = active["future"]
-                if future.done():
-                    try:
-                        response, should_stop = future.result()
-                    except Exception as exc:  # worker errors stay typed on the wire
-                        response, should_stop = _response(active["request"], ok=False, error=str(exc)), False
-                    if not active["suppressed"]:
-                        socket.send_multipart([active["identity"], msgpack.packb(response, use_bin_type=True)])
-                    active = None
-                    if should_stop:
-                        break
-                elif not active["deadline_sent"] and monotonic() >= active["deadline"]:
+                waitables.add(active["future"])
+                if not active["deadline_sent"]:
+                    timeout = max(0.0, active["deadline"] - monotonic())
+
+            done, _ = await asyncio.wait(
+                waitables,
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                if active is not None and not active["deadline_sent"]:
                     active["deadline_sent"] = True
                     active["suppressed"] = True
                     timeout_response = _response(
@@ -216,11 +225,24 @@ def run(endpoint: str, nonce: str) -> int:
                         ok=False,
                         error="worker request deadline exceeded",
                     )
-                    socket.send_multipart([active["identity"], msgpack.packb(timeout_response, use_bin_type=True)])
-
-            if socket.poll(50) == 0:
+                    await send_response(active["identity"], timeout_response)
                 continue
-            frames = socket.recv_multipart()
+
+            if active is not None and active["future"] in done:
+                try:
+                    response, should_stop = active["future"].result()
+                except Exception as exc:  # worker errors stay typed on the wire
+                    response, should_stop = _response(active["request"], ok=False, error=str(exc)), False
+                if not active["suppressed"]:
+                    await send_response(active["identity"], response)
+                active = None
+                if should_stop:
+                    break
+
+            if receive_task not in done:
+                continue
+            frames = receive_task.result()
+            receive_task = asyncio.ensure_future(socket.recv_multipart())
             if len(frames) < 2:
                 continue
             identity, body = frames[0], frames[-1]
@@ -228,8 +250,8 @@ def run(endpoint: str, nonce: str) -> int:
                 request = msgpack.unpackb(body, raw=False)
             except Exception as exc:
                 request = {"request_id": "unknown"}
-                response, should_stop = _response(request, ok=False, error=f"decode request failed: {exc}"), False
-                socket.send_multipart([identity, msgpack.packb(response, use_bin_type=True)])
+                response = _response(request, ok=False, error=f"decode request failed: {exc}")
+                await send_response(identity, response)
                 continue
 
             op = request.get("op")
@@ -239,13 +261,13 @@ def run(endpoint: str, nonce: str) -> int:
                 if matched:
                     active["suppressed"] = True
                 response = _response(request, ok=True, payload={"cancelled": bool(matched), "request_id": target})
-                socket.send_multipart([identity, msgpack.packb(response, use_bin_type=True)])
+                await send_response(identity, response)
                 continue
-            if active is not None and op == "embed":
+            if active is not None and op in {"embed", "warmup"}:
                 response = _response(request, ok=False, error="worker busy with another request")
-                socket.send_multipart([identity, msgpack.packb(response, use_bin_type=True)])
+                await send_response(identity, response)
                 continue
-            if op == "embed":
+            if op in {"embed", "warmup"}:
                 deadline_ms = request.get("deadline_ms", 120_000)
                 try:
                     deadline_ms = max(int(deadline_ms), 1)
@@ -254,7 +276,7 @@ def run(endpoint: str, nonce: str) -> int:
                 active = {
                     "identity": identity,
                     "request": request,
-                    "future": executor.submit(_handle, request, nonce),
+                    "future": loop.run_in_executor(executor, _handle, request, nonce),
                     "deadline": monotonic() + deadline_ms / 1000.0,
                     "deadline_sent": False,
                     "suppressed": False,
@@ -264,14 +286,26 @@ def run(endpoint: str, nonce: str) -> int:
                 response, should_stop = _handle(request, nonce)
             except Exception as exc:  # worker errors stay typed on the wire
                 response, should_stop = _response(request, ok=False, error=str(exc)), False
-            socket.send_multipart([identity, msgpack.packb(response, use_bin_type=True)])
+            await send_response(identity, response)
             if should_stop:
                 break
     finally:
+        receive_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await receive_task
         executor.shutdown(wait=False, cancel_futures=True)
         socket.close(0)
         context.term()
     return 0
+
+
+def run(endpoint: str, nonce: str) -> int:
+    """Serve requests until ``shutdown`` or process termination."""
+    if sys.platform == "win32":
+        # pyzmq.asyncio integrates through add_reader/add_writer. Python's
+        # default Windows Proactor loop does not expose those methods.
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    return asyncio.run(_run_async(endpoint, nonce))
 
 
 def main(argv: list[str] | None = None) -> int:
