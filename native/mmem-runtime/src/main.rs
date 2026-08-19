@@ -1,5 +1,6 @@
 mod hook;
 mod host;
+mod lexical;
 mod mcp;
 mod paths;
 mod process_owner;

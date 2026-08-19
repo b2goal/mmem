@@ -5,6 +5,7 @@
 //! status.  This lets both runtimes read the same data during migration and
 //! makes a Rust host restart lossless.
 
+use crate::lexical::TantivyLexicalIndex;
 use crate::retrieval;
 use crate::timing;
 use crate::worker::WorkerClient;
@@ -355,6 +356,7 @@ struct LexicalIndex {
     document_lengths: Vec<u32>,
     idf: Vec<f32>,
     avg_len: f32,
+    persistent: Option<Arc<TantivyLexicalIndex>>,
 }
 
 impl LexicalIndex {
@@ -408,7 +410,13 @@ impl LexicalIndex {
             document_lengths,
             idf,
             avg_len,
+            persistent: None,
         }
+    }
+
+    fn with_persistent(mut self, persistent: TantivyLexicalIndex) -> Self {
+        self.persistent = Some(Arc::new(persistent));
+        self
     }
 }
 
@@ -545,6 +553,23 @@ impl NativeStore {
                     invalidated_at TEXT,
                     invalidated_reason TEXT,
                     invalidated_by TEXT
+                );
+                CREATE TABLE IF NOT EXISTS observation_projection (
+                    observation_id TEXT PRIMARY KEY,
+                    project TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    hook_type TEXT NOT NULL,
+                    source_type TEXT NOT NULL,
+                    metadata TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS observation_projection_project_order
+                    ON observation_projection(project, session_id, seq, timestamp, observation_id);
+                CREATE TABLE IF NOT EXISTS lexical_index_state (
+                    index_name TEXT PRIMARY KEY,
+                    last_projection_rowid INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS project_generation (
                     project TEXT PRIMARY KEY,
@@ -683,6 +708,25 @@ impl NativeStore {
             params![unit.session_id, unit.project],
         )
         .map_err(|err| format!("update trace sequence: {err}"))?;
+        let metadata = serde_json::to_string(&unit.metadata)
+            .map_err(|err| format!("encode projection metadata: {err}"))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO observation_projection
+             (observation_id, project, session_id, seq, timestamp, content, hook_type, source_type, metadata)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                unit.id,
+                unit.project,
+                unit.session_id,
+                unit.seq.unwrap_or(seq),
+                unit.timestamp,
+                unit.content,
+                unit.hook_type,
+                unit.source_type,
+                metadata,
+            ],
+        )
+        .map_err(|err| format!("write observation projection: {err}"))?;
         tx.execute(
             "INSERT INTO project_generation (project, generation) VALUES (?1, 1)
              ON CONFLICT(project) DO UPDATE SET generation = generation + 1",
@@ -1903,7 +1947,7 @@ impl NativeStore {
             }
 
             let units = self.load_units_uncached(project)?;
-            let lexical = LexicalIndex::build(&units);
+            let lexical = self.build_lexical_index(&units)?;
             let final_generation = self.project_generation(project)?;
             let final_content_generation = self.project_content_generation(project)?;
             let final_signature = self.store_signature(project)?;
@@ -1940,10 +1984,78 @@ impl NativeStore {
         Ok(self.load_project(project)?.units.clone())
     }
 
-    fn load_units_uncached(&self, project: Option<&str>) -> Result<Vec<TraceUnit>, String> {
+    fn build_lexical_index(&self, units: &[TraceUnit]) -> Result<LexicalIndex, String> {
+        let legacy = LexicalIndex::build(units);
+        let backend = std::env::var("MMEM_LEXICAL_BACKEND")
+            .unwrap_or_else(|_| "tantivy".to_owned())
+            .to_lowercase();
+        if backend == "legacy" {
+            return Ok(legacy);
+        }
+        // The Tantivy artifact is global so project-scoped and unscoped
+        // queries share one BM25 corpus. Backfill every project before using
+        // the global projection rowid watermark; otherwise loading project B
+        // after project A could skip rows whose rowids are lower than A's.
+        self.ensure_projection_backfilled(None)?;
+        let path = self.root.join("indexes").join("lexical");
+        let index = TantivyLexicalIndex::open(&path)?;
+        let conn = self.connection()?;
+        let last_rowid: i64 = conn
+            .query_row(
+                "SELECT last_projection_rowid FROM lexical_index_state WHERE index_name = 'default'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| format!("read lexical index state: {err}"))?
+            .unwrap_or(0);
+        let mut stmt = conn
+            .prepare(
+                "SELECT rowid, observation_id, content
+                 FROM observation_projection
+                 WHERE rowid > ?1
+                 ORDER BY rowid",
+            )
+            .map_err(|err| format!("prepare lexical projection rows: {err}"))?;
+        let rows = stmt
+            .query_map(params![last_rowid], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|err| format!("read lexical projection rows: {err}"))?;
+        let mut pending = Vec::new();
+        for row in rows {
+            let (rowid, observation_id, content) =
+                row.map_err(|err| format!("decode lexical projection row: {err}"))?;
+            pending.push((rowid, observation_id, content));
+        }
+        drop(stmt);
+        drop(conn);
+        if let Some(max_rowid) = pending.last().map(|row| row.0) {
+            index.add_rows(
+                pending
+                    .iter()
+                    .map(|(_, observation_id, content)| (observation_id.clone(), content.clone())),
+            )?;
+            let conn = self.connection()?;
+            conn.execute(
+                "INSERT INTO lexical_index_state (index_name, last_projection_rowid)
+                 VALUES ('default', ?1)
+                 ON CONFLICT(index_name) DO UPDATE SET last_projection_rowid = excluded.last_projection_rowid",
+                params![max_rowid],
+            )
+            .map_err(|err| format!("write lexical index state: {err}"))?;
+        }
+        Ok(legacy.with_persistent(index))
+    }
+
+    fn ensure_projection_backfilled(&self, project: Option<&str>) -> Result<(), String> {
         let projects_root = self.root.join("projects");
         if !projects_root.exists() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let mut project_dirs: Vec<PathBuf> = fs::read_dir(&projects_root)
             .map_err(|err| format!("read projects: {err}"))?
@@ -1956,46 +2068,120 @@ impl NativeStore {
             })
             .collect();
         project_dirs.sort();
-        let statuses = self.statuses()?;
-        let mut units = Vec::new();
-        let mut sequence: HashMap<(String, String), i64> = HashMap::new();
+        let mut conn = self.connection()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| format!("begin projection backfill: {err}"))?;
         for project_dir in project_dirs {
+            let Some(project_name) = project_dir.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let existing: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM observation_projection WHERE project = ?1",
+                    params![project_name],
+                    |row| row.get(0),
+                )
+                .map_err(|err| format!("check projection backfill: {err}"))?;
+            if existing > 0 {
+                continue;
+            }
             let traces = project_dir.join("traces");
             if !traces.exists() {
                 continue;
             }
             let mut files: Vec<PathBuf> = fs::read_dir(&traces)
-                .map_err(|err| format!("read traces: {err}"))?
+                .map_err(|err| format!("read traces for projection backfill: {err}"))?
                 .filter_map(|entry| entry.ok().map(|entry| entry.path()))
                 .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("jsonl"))
                 .collect();
             files.sort();
+            let mut sequence: HashMap<(String, String), i64> = HashMap::new();
             for file in files {
-                let reader =
-                    BufReader::new(File::open(&file).map_err(|err| format!("open trace: {err}"))?);
+                let reader = BufReader::new(
+                    File::open(&file).map_err(|err| format!("open trace for projection: {err}"))?,
+                );
                 for line in reader.lines() {
-                    let line = line.map_err(|err| format!("read trace: {err}"))?;
+                    let line = line.map_err(|err| format!("read trace for projection: {err}"))?;
                     if line.trim().is_empty() {
                         continue;
                     }
                     let mut unit: TraceUnit = serde_json::from_str(&line)
-                        .map_err(|err| format!("decode trace unit: {err}"))?;
+                        .map_err(|err| format!("decode trace for projection: {err}"))?;
                     if unit.seq.is_none() {
                         let key = (unit.project.clone(), unit.session_id.clone());
                         let next = sequence.entry(key).or_insert(0);
                         unit.seq = Some(*next);
                         *next += 1;
                     }
-                    if let Some(status) = statuses.get(&unit.id) {
-                        unit.status = status.status.clone();
-                        unit.superseded_by = status.superseded_by.clone();
-                        unit.invalidated_reason = status.invalidated_reason.clone();
-                    } else {
-                        unit.status = "active".to_owned();
-                    }
-                    units.push(unit);
+                    let metadata = serde_json::to_string(&unit.metadata)
+                        .map_err(|err| format!("encode backfill metadata: {err}"))?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO observation_projection
+                         (observation_id, project, session_id, seq, timestamp, content, hook_type, source_type, metadata)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        params![
+                            unit.id,
+                            unit.project,
+                            unit.session_id,
+                            unit.seq.unwrap_or(0),
+                            unit.timestamp,
+                            unit.content,
+                            unit.hook_type,
+                            unit.source_type,
+                            metadata,
+                        ],
+                    )
+                    .map_err(|err| format!("backfill observation projection: {err}"))?;
                 }
             }
+        }
+        tx.commit()
+            .map_err(|err| format!("commit projection backfill: {err}"))?;
+        Ok(())
+    }
+
+    fn load_units_uncached(&self, project: Option<&str>) -> Result<Vec<TraceUnit>, String> {
+        self.ensure_projection_backfilled(project)?;
+        let mut units = Vec::new();
+        let statuses = self.statuses()?;
+        let conn = self.connection()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT observation_id, project, session_id, seq, timestamp, content,
+                        hook_type, source_type, metadata
+                 FROM observation_projection
+                 WHERE (?1 IS NULL OR project = ?1)
+                 ORDER BY project, session_id, seq, timestamp, observation_id",
+            )
+            .map_err(|err| format!("prepare observation projection: {err}"))?;
+        let rows = stmt
+            .query_map(params![project], |row| {
+                let metadata: String = row.get(8)?;
+                Ok(TraceUnit {
+                    id: row.get(0)?,
+                    project: row.get(1)?,
+                    session_id: row.get(2)?,
+                    seq: Some(row.get(3)?),
+                    timestamp: row.get(4)?,
+                    content: row.get(5)?,
+                    hook_type: row.get(6)?,
+                    source_type: row.get(7)?,
+                    metadata: serde_json::from_str(&metadata).unwrap_or_else(|_| json!({})),
+                    status: "active".to_owned(),
+                    superseded_by: None,
+                    invalidated_reason: None,
+                })
+            })
+            .map_err(|err| format!("read observation projection: {err}"))?;
+        for row in rows {
+            let mut unit = row.map_err(|err| format!("decode observation projection: {err}"))?;
+            if let Some(status) = statuses.get(&unit.id) {
+                unit.status = status.status.clone();
+                unit.superseded_by = status.superseded_by.clone();
+                unit.invalidated_reason = status.invalidated_reason.clone();
+            }
+            units.push(unit);
         }
         Ok(units)
     }
@@ -2638,6 +2824,25 @@ fn lexical_scores_with_index(query: &str, units: &[TraceUnit], index: &LexicalIn
     if query_tokens.is_empty() || units.is_empty() {
         return vec![0.0; units.len()];
     }
+    if let Some(persistent) = index.persistent.as_ref() {
+        let mut output = vec![0.0; units.len()];
+        let positions = units
+            .iter()
+            .enumerate()
+            .map(|(position, unit)| (unit.id.as_str(), position))
+            .collect::<HashMap<_, _>>();
+        let persistent_query = query_tokens.join(" ");
+        if let Ok(hits) = persistent.search_scores(&persistent_query, units.len()) {
+            for (observation_id, score) in hits {
+                if let Some(position) = positions.get(observation_id.as_str()) {
+                    output[*position] = score;
+                }
+            }
+            if output.iter().any(|score| *score > 0.0) {
+                return output;
+            }
+        }
+    }
     let k1 = 1.5;
     let b = 0.75;
     let query_terms: Vec<usize> = query_tokens
@@ -3037,6 +3242,7 @@ mod tests {
     use fs4::fs_std::FileExt;
     use serde_json::{json, Value};
     use std::collections::HashMap;
+    use std::fs;
     use std::sync::Arc;
     use tempfile::tempdir;
 
@@ -3084,6 +3290,53 @@ mod tests {
             .expect("reactivate");
         let sessions = store.sessions("mmem").expect("sessions");
         assert!(sessions.contains("session-1"));
+    }
+
+    #[test]
+    fn persisted_projection_reopens_without_trace_replay() {
+        let root = tempdir().expect("temp store");
+        let store = NativeStore::new(root.path().to_path_buf()).expect("store init");
+        let id = store
+            .observe(
+                "projection survives a trace file removal".to_owned(),
+                "session-1".to_owned(),
+                "mmem".to_owned(),
+                "observation".to_owned(),
+                "observation".to_owned(),
+                json!({"test": true}),
+            )
+            .expect("observe");
+        let trace = root
+            .path()
+            .join("projects")
+            .join("mmem")
+            .join("traces")
+            .join("session-1.jsonl");
+        let _ = store
+            .recall(
+                "projection survives",
+                "mmem",
+                10,
+                "full",
+                false,
+                false,
+                None,
+            )
+            .expect("initial recall");
+        fs::remove_file(trace).expect("remove source trace after projection commit");
+        let reopened = NativeStore::new(root.path().to_path_buf()).expect("reopen store");
+        let recalled = reopened
+            .recall(
+                "projection survives",
+                "mmem",
+                10,
+                "full",
+                false,
+                false,
+                None,
+            )
+            .expect("projection recall");
+        assert!(recalled.contains(&id));
     }
 
     #[test]

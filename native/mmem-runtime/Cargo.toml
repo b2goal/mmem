@@ -19,6 +19,8 @@ memmap2 = "0.9"
 sha2 = "0.10"
 polling = "3.11"
 wait-timeout = "0.2"
+tantivy = "0.26.1"
+qdrant-edge = "0.8.0"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
