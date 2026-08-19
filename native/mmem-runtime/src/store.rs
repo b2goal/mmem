@@ -1008,6 +1008,7 @@ impl NativeStore {
         include_meta: bool,
         mut worker: Option<&mut WorkerClient>,
     ) -> Result<String, String> {
+        self.ensure_candidate_indexes(project, worker.as_deref_mut())?;
         let lexical_index = self.build_lexical_index(&[])?;
         let persistent = lexical_index.persistent.as_ref().ok_or_else(|| {
             "candidate mode requires persistent Tantivy lexical backend".to_owned()
@@ -1026,8 +1027,20 @@ impl NativeStore {
         )?;
         let hierarchy_hits =
             hierarchy_index.search(query, env_usize("MMEM_NATIVE_HIERARCHY_CANDIDATES", 64))?;
+        let hierarchy_member_cap = env_usize("MMEM_NATIVE_HIERARCHY_MEMBER_CAP", 32);
+        let hierarchy_total_cap = env_usize("MMEM_NATIVE_HIERARCHY_TOTAL_CAP", 512);
+        let mut hierarchy_members = 0;
         for hit in &hierarchy_hits {
-            candidate_ids.extend(hit.members.iter().cloned());
+            for member in hit.members.iter().take(hierarchy_member_cap) {
+                if hierarchy_members >= hierarchy_total_cap {
+                    break;
+                }
+                candidate_ids.insert(member.clone());
+                hierarchy_members += 1;
+            }
+            if hierarchy_members >= hierarchy_total_cap {
+                break;
+            }
         }
 
         let mut dense_scores = HashMap::new();
@@ -1072,7 +1085,21 @@ impl NativeStore {
         if candidate_ids.is_empty() {
             return Ok("No matching observations found.".to_owned());
         }
-        let units = self.load_candidate_units(project, &candidate_ids)?;
+        let mut units = self.load_candidate_units(project, &candidate_ids)?;
+        if !include_invalid {
+            let mut replacement_ids = HashSet::new();
+            for unit in &units {
+                if unit.status == "superseded" {
+                    if let Some(replacement) = unit.superseded_by.as_ref() {
+                        replacement_ids.insert(replacement.clone());
+                    }
+                }
+            }
+            if !replacement_ids.is_empty() {
+                candidate_ids.extend(replacement_ids);
+                units = self.load_candidate_units(project, &candidate_ids)?;
+            }
+        }
         let lexical_scores = lexical_hits.into_iter().collect::<HashMap<_, _>>();
         let mut hierarchy_scores = HashMap::new();
         for hit in hierarchy_hits {
@@ -1086,24 +1113,89 @@ impl NativeStore {
         let lexical_scores = normalize_sparse_scores(&lexical_scores);
         let dense_scores = normalize_sparse_scores(&dense_scores);
         let hierarchy_scores = normalize_sparse_scores(&hierarchy_scores);
+        let profile = retrieval::build_query_profile(query);
+        let (lexical_weight, dense_weight, hierarchy_weight) =
+            if retrieval::route_query(&profile) == "local" {
+                (0.55_f32, 0.25_f32, 0.20_f32)
+            } else {
+                (0.50_f32, 0.35_f32, 0.15_f32)
+            };
+        let mut replacement_scores = HashMap::<String, (f32, String, Option<String>)>::new();
+        let date_cues = profile
+            .temporal_cues
+            .iter()
+            .filter(|cue| cue.len() == 10)
+            .collect::<Vec<_>>();
+        units.sort_by_key(|unit| if unit.status == "superseded" { 0 } else { 1 });
         let mut hits = units
             .into_iter()
             .filter(|unit| {
-                (include_invalid || unit.status == "active")
-                    && (include_meta || !is_meta_observation(&unit.content))
+                if !include_invalid && unit.status != "active" && unit.status != "superseded" {
+                    return false;
+                }
+                if !include_meta && is_meta_observation(&unit.content) {
+                    return false;
+                }
+                date_cues.is_empty()
+                    || date_cues
+                        .iter()
+                        .any(|cue| unit.timestamp.starts_with(cue.as_str()))
             })
-            .map(|unit| {
-                let score = 0.55 * lexical_scores.get(&unit.id).copied().unwrap_or(0.0)
-                    + 0.30 * dense_scores.get(&unit.id).copied().unwrap_or(0.0)
-                    + 0.15 * hierarchy_scores.get(&unit.id).copied().unwrap_or(0.0);
-                ScoredUnit {
+            .filter_map(|unit| {
+                let lexical = lexical_scores.get(&unit.id).copied().unwrap_or(0.0);
+                let dense = dense_scores.get(&unit.id).copied().unwrap_or(0.0);
+                let hierarchy = hierarchy_scores.get(&unit.id).copied().unwrap_or(0.0);
+                if !profile.identifiers.is_empty() && lexical <= 0.0 {
+                    return None;
+                }
+                let mut score =
+                    lexical_weight * lexical + dense_weight * dense + hierarchy_weight * hierarchy;
+                let lowered = unit.content.to_lowercase();
+                if !profile.subject.is_empty() && lowered.contains(&profile.subject) {
+                    score += 0.05;
+                }
+                if profile.answer_type == "number"
+                    && unit.content.chars().any(|ch| ch.is_ascii_digit())
+                {
+                    score += 0.03;
+                }
+                if unit.status == "superseded" && !include_invalid {
+                    if let Some(replacement) = unit.superseded_by.as_ref() {
+                        let marker = (score, unit.id.clone(), unit.invalidated_reason.clone());
+                        replacement_scores
+                            .entry(replacement.clone())
+                            .and_modify(|existing| {
+                                if marker.0 > existing.0 {
+                                    *existing = marker.clone();
+                                }
+                            })
+                            .or_insert(marker);
+                    }
+                    return None;
+                }
+                let marker = replacement_scores.remove(&unit.id);
+                if let Some((replacement_score, old_id, reason)) = marker {
+                    score = score.max(replacement_score);
+                    if score <= 0.0 {
+                        return None;
+                    }
+                    return Some(ScoredUnit {
+                        unit,
+                        score: f64::from(score),
+                        supersedes: Some(old_id),
+                        supersedes_reason: reason,
+                    });
+                }
+                if score <= 0.0 {
+                    return None;
+                }
+                Some(ScoredUnit {
                     unit,
                     score: f64::from(score),
                     supersedes: None,
                     supersedes_reason: None,
-                }
+                })
             })
-            .filter(|hit| hit.score > 0.0)
             .collect::<Vec<_>>();
         hits.sort_by(|left, right| {
             right
@@ -1131,6 +1223,198 @@ impl NativeStore {
             })
             .collect();
         Ok(format_values(payload, format))
+    }
+
+    fn ensure_candidate_indexes(
+        &self,
+        project: &str,
+        mut worker: Option<&mut WorkerClient>,
+    ) -> Result<(), String> {
+        self.ensure_projection_backfilled(Some(project))?;
+        let content_generation = self.project_content_generation(Some(project))?;
+        let generation = generation_number(&content_generation);
+        let key = project;
+        let hierarchy_ready = self.with_connection(|conn| {
+            let state: Option<i64> = conn
+                .query_row(
+                    "SELECT last_content_generation FROM hierarchy_index_state WHERE project = ?1",
+                    params![key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|err| format!("read candidate hierarchy state: {err}"))?;
+            let tail_stale: bool = conn
+                .query_row(
+                    "SELECT EXISTS(
+                       SELECT 1 FROM observation_projection p
+                       LEFT JOIN hierarchy_session_tail t
+                         ON t.project = ?1 AND t.session_id = p.session_id
+                       WHERE p.project = ?1
+                         AND p.seq = (
+                           SELECT MAX(p2.seq) FROM observation_projection p2
+                           WHERE p2.project = p.project AND p2.session_id = p.session_id
+                         )
+                         AND (t.last_observation_id IS NULL OR t.last_observation_id <> p.observation_id)
+                     )",
+                    params![key],
+                    |row| row.get(0),
+                )
+                .map_err(|err| format!("read candidate hierarchy tail: {err}"))?;
+            Ok(state == Some(generation) && !tail_stale)
+        })?;
+        if !hierarchy_ready {
+            let units = self.load_units_uncached(Some(project))?;
+            let hierarchy =
+                self.load_or_build_hierarchy(Some(project), &units, &content_generation)?;
+            self.sync_hierarchy_index(Some(project), &hierarchy, &units, &content_generation)?;
+        }
+        if use_qdrant_dense() {
+            if let Some(worker) = worker.as_deref_mut() {
+                self.sync_qdrant_candidate(project, worker)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_qdrant_candidate(
+        &self,
+        project: &str,
+        worker: &mut WorkerClient,
+    ) -> Result<(), String> {
+        let model_identity = worker.model_identity().to_owned();
+        let state = self.with_connection(|conn| {
+            conn.query_row(
+                "SELECT model_identity, dimension, normalization
+                 FROM qdrant_dense_state WHERE project = ?1",
+                params![project],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, usize>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|err| format!("read candidate Qdrant state: {err}"))
+        })?;
+        let contract_matches = state.as_ref().is_some_and(|(model, _, normalization)| {
+            model == &model_identity && normalization == DENSE_NORMALIZATION
+        });
+        let qdrant_path = self.project_dir(project).join("rust_qdrant_dense");
+        if !contract_matches {
+            if qdrant_path.exists() {
+                fs::remove_dir_all(&qdrant_path)
+                    .map_err(|err| format!("reset candidate Qdrant shard: {err}"))?;
+            }
+            self.with_connection(|conn| {
+                conn.execute(
+                    "DELETE FROM qdrant_dense_membership WHERE project = ?1",
+                    params![project],
+                )
+                .map_err(|err| format!("reset candidate Qdrant membership: {err}"))?;
+                Ok(())
+            })?;
+        }
+        let pending = self.with_connection(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT p.observation_id, p.content
+                     FROM observation_projection p
+                     LEFT JOIN qdrant_dense_membership m
+                       ON m.project = p.project AND m.observation_id = p.observation_id
+                     WHERE p.project = ?1 AND m.observation_id IS NULL
+                     ORDER BY p.rowid",
+                )
+                .map_err(|err| format!("prepare candidate Qdrant rows: {err}"))?;
+            let rows = stmt
+                .query_map(params![project], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|err| format!("read candidate Qdrant rows: {err}"))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|err| format!("decode candidate Qdrant rows: {err}"))
+        })?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut ann = None;
+        let mut dimension = state
+            .as_ref()
+            .map(|(_, dimension, _)| *dimension)
+            .unwrap_or(0);
+        let mut inserted = Vec::new();
+        for chunk in pending.chunks(32) {
+            let response =
+                worker.embed(chunk.iter().map(|(_, content)| content.clone()).collect())?;
+            if !response.ok {
+                return Err(response
+                    .error
+                    .unwrap_or_else(|| "candidate dense indexing failed".to_owned()));
+            }
+            let vectors: Vec<Vec<f32>> = serde_json::from_value(
+                response
+                    .payload
+                    .get("vectors")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            )
+            .map_err(|err| format!("decode candidate dense vectors: {err}"))?;
+            if vectors.len() != chunk.len() {
+                return Err("candidate dense vector count mismatch".to_owned());
+            }
+            dimension = response
+                .dimension
+                .unwrap_or_else(|| vectors.first().map_or(0, Vec::len));
+            if dimension == 0
+                || vectors
+                    .iter()
+                    .any(|vector| vector.len() != dimension || !is_l2_normalized(vector))
+            {
+                return Err("candidate dense vector contract mismatch".to_owned());
+            }
+            if ann.is_none() {
+                ann = Some(QdrantDenseIndex::open(&qdrant_path, dimension)?);
+            }
+            ann.as_ref()
+                .expect("candidate Qdrant index initialized")
+                .upsert(chunk.iter().zip(vectors).map(|((id, _), vector)| {
+                    inserted.push(id.clone());
+                    (id.clone(), vector)
+                }))?;
+        }
+        let mut conn = self.connection()?;
+        {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|err| format!("begin candidate Qdrant state: {err}"))?;
+            for id in &inserted {
+                tx.execute(
+                    "INSERT OR IGNORE INTO qdrant_dense_membership (project, observation_id)
+                     VALUES (?1, ?2)",
+                    params![project, id],
+                )
+                .map_err(|err| format!("write candidate Qdrant membership: {err}"))?;
+            }
+            tx.execute(
+                "INSERT INTO qdrant_dense_state (project, model_identity, dimension, normalization)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(project) DO UPDATE SET
+                   model_identity = excluded.model_identity,
+                   dimension = excluded.dimension,
+                   normalization = excluded.normalization",
+                params![
+                    project,
+                    model_identity,
+                    dimension as i64,
+                    DENSE_NORMALIZATION
+                ],
+            )
+            .map_err(|err| format!("write candidate Qdrant state: {err}"))?;
+            tx.commit()
+                .map_err(|err| format!("commit candidate Qdrant state: {err}"))?;
+        }
+        Ok(())
     }
 
     fn recall_loaded(
@@ -2439,7 +2723,6 @@ impl NativeStore {
         project: &str,
         ids: &HashSet<String>,
     ) -> Result<Vec<TraceUnit>, String> {
-        let statuses = self.statuses()?;
         let conn = self.connection()?;
         let mut output = Vec::with_capacity(ids.len());
         let mut stmt = conn
@@ -2474,10 +2757,25 @@ impl NativeStore {
             else {
                 continue;
             };
-            if let Some(status) = statuses.get(&unit.id) {
-                unit.status = status.status.clone();
-                unit.superseded_by = status.superseded_by.clone();
-                unit.invalidated_reason = status.invalidated_reason.clone();
+            if let Some(status) = conn
+                .query_row(
+                    "SELECT status, superseded_by, invalidated_reason
+                     FROM unit_status WHERE observation_id = ?1 AND project = ?2",
+                    params![unit.id, project],
+                    |row| {
+                        Ok(StatusRow {
+                            status: row.get(0)?,
+                            superseded_by: row.get(1)?,
+                            invalidated_reason: row.get(2)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(|err| format!("read candidate status: {err}"))?
+            {
+                unit.status = status.status;
+                unit.superseded_by = status.superseded_by;
+                unit.invalidated_reason = status.invalidated_reason;
             }
             output.push(unit);
         }
