@@ -77,6 +77,18 @@ struct DenseIndex {
     mapped: Option<Arc<MappedDense>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DenseKernel {
+    ScalarF32,
+    Avx2,
+}
+
+#[derive(Debug, Clone)]
+struct DenseScores {
+    values: Vec<f32>,
+    present: Vec<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DenseManifest {
     version: u8,
@@ -138,29 +150,70 @@ impl DenseIndex {
         }
         let mapped = self.mapped.as_ref()?;
         let row = *self.id_to_row.get(id)?;
-        self.score_mapped_row(mapped, row, query)
+        self.score_mapped_row_f32(mapped, row, query, DenseKernel::ScalarF32)
+            .map(f64::from)
     }
 
-    fn score_all(&self, query: &[f32]) -> HashMap<String, f64> {
-        let mut scores = HashMap::with_capacity(self.vector_count());
+    fn score_all_f32(&self, query: &[f32], kernel: DenseKernel) -> Vec<f32> {
+        let mut scores = vec![0.0; self.vector_count()];
         if let Some(mapped) = self.mapped.as_ref() {
             // The artifact is written in row order. Scoring rows sequentially
             // keeps the OS/page-cache path linear instead of following the
             // trace-order ID lookup into random mmap pages for every query.
+            self.score_mapped_scalar(mapped, query, &mut scores, kernel);
+        } else {
             for (row, id) in self.ids.iter().enumerate() {
-                if let Some(score) = self.score_mapped_row(mapped, row, query) {
-                    scores.insert(id.clone(), score);
+                if let Some(vector) = self.vectors.get(id) {
+                    scores[row] = cosine_f32(query, vector, kernel);
                 }
             }
-        } else {
-            for (id, vector) in &self.vectors {
-                scores.insert(id.clone(), cosine(query, vector));
+            if self.ids.is_empty() {
+                for (row, vector) in self.vectors.values().enumerate() {
+                    scores[row] = cosine_f32(query, vector, kernel);
+                }
             }
         }
         scores
     }
 
-    fn score_mapped_row(&self, mapped: &MappedDense, row: usize, query: &[f32]) -> Option<f64> {
+    fn score_rows_f32(&self, query: &[f32], rows: &[usize], kernel: DenseKernel) -> Vec<f32> {
+        rows.iter()
+            .map(|row| {
+                self.mapped
+                    .as_ref()
+                    .and_then(|mapped| self.score_mapped_row_f32(mapped, *row, query, kernel))
+                    .or_else(|| {
+                        self.ids
+                            .get(*row)
+                            .and_then(|id| self.vectors.get(id))
+                            .map(|vector| cosine_f32(query, vector, kernel))
+                    })
+                    .unwrap_or(0.0)
+            })
+            .collect()
+    }
+
+    fn score_mapped_scalar(
+        &self,
+        mapped: &MappedDense,
+        query: &[f32],
+        scores: &mut [f32],
+        kernel: DenseKernel,
+    ) {
+        for row in 0..scores.len() {
+            scores[row] = self
+                .score_mapped_row_f32(mapped, row, query, kernel)
+                .unwrap_or(0.0);
+        }
+    }
+
+    fn score_mapped_row_f32(
+        &self,
+        mapped: &MappedDense,
+        row: usize,
+        query: &[f32],
+        kernel: DenseKernel,
+    ) -> Option<f32> {
         if row >= mapped.vector_count || query.len() != mapped.dimension {
             return None;
         }
@@ -182,23 +235,17 @@ impl DenseIndex {
                     mapped.dimension,
                 )
             };
-            Some(
-                query
-                    .iter()
-                    .zip(vector)
-                    .map(|(left, right)| f64::from(*left) * f64::from(*right))
-                    .sum(),
-            )
+            Some(cosine_f32(query, vector, kernel))
         }
         #[cfg(not(target_endian = "little"))]
         {
             let bytes = _bytes;
-            let mut dot = 0.0_f64;
+            let mut dot = 0.0_f32;
             for (index, value) in query.iter().enumerate() {
                 let offset = index * std::mem::size_of::<f32>();
                 let vector_value =
                     f32::from_le_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?);
-                dot += f64::from(*value) * f64::from(vector_value);
+                dot += *value * vector_value;
             }
             Some(dot)
         }
@@ -240,8 +287,6 @@ impl DenseIndex {
             vectors.insert(id.clone(), vector);
         }
         self.vectors = vectors;
-        self.ids.clear();
-        self.id_to_row.clear();
         Ok(())
     }
 }
@@ -265,12 +310,19 @@ struct ScoredUnit {
     supersedes_reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ScoredPosition {
+    position: usize,
+    score: f32,
+}
+
 #[derive(Debug, Clone)]
 struct LoadedProject {
     signature: StoreSignature,
     generation: GenerationSnapshot,
     content_generation: GenerationSnapshot,
     units: Vec<TraceUnit>,
+    unit_positions: HashMap<String, usize>,
     lexical: LexicalIndex,
 }
 
@@ -292,50 +344,60 @@ struct FileSignature {
 
 #[derive(Debug, Clone)]
 struct LexicalIndex {
-    term_frequencies: Vec<HashMap<String, usize>>,
-    document_lengths: Vec<usize>,
-    idf: HashMap<String, f64>,
-    avg_len: f64,
+    terms: HashMap<String, usize>,
+    term_frequencies: Vec<HashMap<usize, u32>>,
+    document_lengths: Vec<u32>,
+    idf: Vec<f32>,
+    avg_len: f32,
 }
 
 impl LexicalIndex {
     fn build(units: &[TraceUnit]) -> Self {
+        let mut terms = HashMap::new();
         let mut term_frequencies = Vec::with_capacity(units.len());
         let mut document_lengths = Vec::with_capacity(units.len());
-        let mut document_frequency: HashMap<String, usize> = HashMap::new();
+        let mut document_frequency = Vec::new();
 
         for unit in units {
-            let tokens = tokenize(&unit.content);
             let mut frequencies = HashMap::new();
-            for token in tokens {
-                *frequencies.entry(token).or_insert(0) += 1;
+            for token in tokenize(&unit.content) {
+                let term_id = if let Some(term_id) = terms.get(&token) {
+                    *term_id
+                } else {
+                    let term_id = document_frequency.len();
+                    terms.insert(token, term_id);
+                    document_frequency.push(0);
+                    term_id
+                };
+                *frequencies.entry(term_id).or_insert(0) += 1;
             }
-            for token in frequencies.keys() {
-                *document_frequency.entry(token.clone()).or_default() += 1;
+            for term_id in frequencies.keys() {
+                document_frequency[*term_id] += 1;
             }
             document_lengths.push(frequencies.values().sum());
             term_frequencies.push(frequencies);
         }
 
-        let n = term_frequencies.len() as f64;
-        let avg_len = document_lengths.iter().sum::<usize>() as f64 / n.max(1.0);
-        let mut idf = HashMap::new();
-        for (token, frequency) in document_frequency {
-            let df = frequency as f64;
-            idf.insert(token, ((n - df + 0.5) / (df + 0.5)).ln());
+        let n = term_frequencies.len() as f32;
+        let avg_len = document_lengths.iter().sum::<u32>() as f32 / n.max(1.0);
+        let mut idf = Vec::with_capacity(document_frequency.len());
+        for frequency in document_frequency {
+            let df = frequency as f32;
+            idf.push(((n - df + 0.5) / (df + 0.5)).ln());
         }
         let average_idf = if idf.is_empty() {
             0.0
         } else {
-            idf.values().sum::<f64>() / idf.len() as f64
+            idf.iter().sum::<f32>() / idf.len() as f32
         };
-        for value in idf.values_mut() {
+        for value in &mut idf {
             if *value < 0.0 {
                 *value = 0.25 * average_idf;
             }
         }
 
         Self {
+            terms,
             term_frequencies,
             document_lengths,
             idf,
@@ -826,74 +888,111 @@ impl NativeStore {
         let lexical_started = std::time::Instant::now();
         let lexical = lexical_scores_with_index(query, units, &loaded.lexical);
         let lexical_ms = lexical_started.elapsed().as_secs_f64() * 1000.0;
+        let candidate_positions = dense_candidate_positions(&lexical, units);
         let dense_started = std::time::Instant::now();
         let dense = if let Some(worker) = worker.as_deref_mut() {
-            self.dense_scores(query, project, loaded, worker)?
+            Some(self.dense_scores(
+                query,
+                project,
+                loaded,
+                worker,
+                candidate_positions.as_deref(),
+            )?)
         } else {
-            HashMap::new()
+            None
         };
         let dense_ms = dense_started.elapsed().as_secs_f64() * 1000.0;
         let fusion_started = std::time::Instant::now();
-        let scores = fuse_scores(&lexical, &dense);
-        let unit_map: HashMap<String, TraceUnit> =
-            units.iter().cloned().map(|u| (u.id.clone(), u)).collect();
-        let mut ranked: Vec<ScoredUnit> = units
+        let scores = fuse_score_vectors(&lexical, dense.as_ref());
+        let mut ranked: Vec<ScoredPosition> = units
             .iter()
-            .cloned()
-            .filter_map(|unit| {
+            .enumerate()
+            .filter_map(|(position, unit)| {
                 if !include_invalid && unit.status != "active" {
                     return None;
                 }
                 if !include_meta && is_meta_observation(&unit.content) {
                     return None;
                 }
-                let score = scores.get(&unit.id).copied().unwrap_or(0.0);
+                let score = scores.get(position).copied().unwrap_or(0.0);
                 if score <= 0.0 {
                     return None;
                 }
-                Some(ScoredUnit {
-                    unit,
-                    score,
+                Some(ScoredPosition { position, score })
+            })
+            .collect();
+
+        let replacement = if !include_invalid {
+            let superseded = units
+                .iter()
+                .enumerate()
+                .filter(|(_, unit)| unit.status == "superseded")
+                .filter_map(|(position, unit)| {
+                    scores
+                        .get(position)
+                        .copied()
+                        .map(|score| (position, unit, score))
+                })
+                .max_by(|left, right| left.2.total_cmp(&right.2));
+            let active = ranked
+                .iter()
+                .map(|candidate| candidate.score)
+                .max_by(f32::total_cmp);
+            superseded.and_then(|(position, old, old_score)| {
+                if active.is_none_or(|score| old_score > score) {
+                    let replacement_position =
+                        resolve_superseded_position(&old.id, units, &loaded.unit_positions)?;
+                    Some(ScoredUnit {
+                        unit: units[replacement_position].clone(),
+                        score: f64::from(old_score),
+                        supersedes: Some(units[position].id.clone()),
+                        supersedes_reason: units[position].invalidated_reason.clone(),
+                    })
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+
+        let ranked_output = if let Some(replacement) = replacement {
+            vec![replacement]
+        } else {
+            let requested_limit = limit.max(1);
+            if ranked.len() > requested_limit {
+                let kth = requested_limit - 1;
+                ranked.select_nth_unstable_by(kth, |left, right| {
+                    compare_scored_positions(left, right, units)
+                });
+                ranked.truncate(requested_limit);
+            }
+            ranked.sort_unstable_by(|left, right| compare_scored_positions(left, right, units));
+            ranked
+                .into_iter()
+                .map(|candidate| ScoredUnit {
+                    unit: units[candidate.position].clone(),
+                    score: f64::from(candidate.score),
                     supersedes: None,
                     supersedes_reason: None,
                 })
-            })
-            .collect();
-        ranked.sort_by(|left, right| right.score.total_cmp(&left.score));
-
-        if !include_invalid {
-            let superseded = unit_map
-                .values()
-                .filter(|unit| unit.status == "superseded")
-                .filter_map(|unit| scores.get(&unit.id).map(|score| (unit, *score)))
-                .max_by(|left, right| left.1.total_cmp(&right.1));
-            let active = ranked.first().map(|item| item.score);
-            if let Some((old, old_score)) = superseded {
-                if active.is_none_or(|score| old_score > score) {
-                    if let Some(replacement) = resolve_superseded(&old.id, &unit_map) {
-                        ranked = vec![ScoredUnit {
-                            unit: replacement,
-                            score: old_score,
-                            supersedes: Some(old.id.clone()),
-                            supersedes_reason: old.invalidated_reason.clone(),
-                        }];
-                    }
-                }
-            }
-        }
-        ranked.truncate(limit.max(1));
+                .collect()
+        };
         let fusion_rank_ms = fusion_started.elapsed().as_secs_f64() * 1000.0;
         let format_started = std::time::Instant::now();
-        let result = format_hits(&ranked, format)?;
+        let result = format_hits(&ranked_output, format)?;
         timing::log(
             "store.recall_stages",
             total_started,
             json!({
                 "project": project,
                 "units": units.len(),
-                "lexical_candidates": lexical.len(),
-                "dense_candidates": dense.len(),
-                "returned": ranked.len(),
+                "lexical_candidates": lexical.iter().filter(|score| **score > 0.0).count(),
+                "dense_candidates": dense
+                    .as_ref()
+                    .map_or(0, |scores| scores.present.iter().filter(|present| **present).count()),
+                "dense_kernel": dense_kernel_name(),
+                "returned": ranked_output.len(),
                 "lexical_bm25_ms": lexical_ms,
                 "dense_path_ms": dense_ms,
                 "fusion_rank_ms": fusion_rank_ms,
@@ -1062,13 +1161,20 @@ impl NativeStore {
         project: Option<&str>,
         loaded: &LoadedProject,
         worker: &mut WorkerClient,
-    ) -> Result<HashMap<String, f64>, String> {
+        candidate_positions: Option<&[usize]>,
+    ) -> Result<DenseScores, String> {
         let units = &loaded.units;
         if query.trim().is_empty() || units.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(DenseScores {
+                values: vec![0.0; units.len()],
+                present: vec![false; units.len()],
+            });
         }
         let Some(project) = project else {
-            return Ok(HashMap::new());
+            return Ok(DenseScores {
+                values: vec![0.0; units.len()],
+                present: vec![false; units.len()],
+            });
         };
         let dense_started = std::time::Instant::now();
         let embed_started = std::time::Instant::now();
@@ -1105,7 +1211,53 @@ impl NativeStore {
             ));
         }
         let score_started = std::time::Instant::now();
-        let scores = index.score_all(&query_vector);
+        let kernel = dense_kernel();
+        let (row_scores, selected_positions): (Vec<f32>, Option<Vec<usize>>) =
+            if let Some(candidate_positions) = candidate_positions {
+                let selected_positions: Vec<usize> = candidate_positions
+                    .iter()
+                    .filter_map(|position| {
+                        let position = *position;
+                        units
+                            .get(position)
+                            .is_some_and(|unit| index.id_to_row.contains_key(&unit.id))
+                            .then_some(position)
+                    })
+                    .collect();
+                let rows: Vec<usize> = selected_positions
+                    .iter()
+                    .filter_map(|position| {
+                        units
+                            .get(*position)
+                            .and_then(|unit| index.id_to_row.get(&unit.id).copied())
+                    })
+                    .collect();
+                (
+                    index.score_rows_f32(&query_vector, &rows, kernel),
+                    Some(selected_positions),
+                )
+            } else {
+                (index.score_all_f32(&query_vector, kernel), None)
+            };
+        let mut values = vec![0.0; units.len()];
+        let mut present = vec![false; units.len()];
+        if let Some(candidate_positions) = selected_positions {
+            for (index, position) in candidate_positions.iter().enumerate() {
+                if let Some(score) = row_scores.get(index) {
+                    values[*position] = *score;
+                    present[*position] = true;
+                }
+            }
+        } else {
+            for (row, id) in index.ids.iter().enumerate() {
+                if let Some(position) = loaded.unit_positions.get(id) {
+                    if let Some(score) = row_scores.get(row) {
+                        values[*position] = *score;
+                        present[*position] = true;
+                    }
+                }
+            }
+        }
         timing::log(
             "store.dense_stages",
             dense_started,
@@ -1114,13 +1266,14 @@ impl NativeStore {
                 "vector_count": index.vector_count(),
                 "dimension": index.dimension,
                 "mapped": index.mapped.is_some(),
+                "kernel": dense_kernel_name(),
                 "query_embedding_and_decode_ms": embed_ms,
                 "ensure_index_ms": ensure_ms,
                 "score_all_ms": score_started.elapsed().as_secs_f64() * 1000.0,
-                "scores": scores.len(),
+                "scores": present.iter().filter(|value| **value).count(),
             }),
         );
-        Ok(scores)
+        Ok(DenseScores { values, present })
     }
 
     fn ensure_dense_index(
@@ -1665,6 +1818,11 @@ impl NativeStore {
                 signature: final_signature,
                 generation: final_generation,
                 content_generation: final_content_generation,
+                unit_positions: units
+                    .iter()
+                    .enumerate()
+                    .map(|(position, unit)| (unit.id.clone(), position))
+                    .collect(),
                 lexical,
                 units,
             });
@@ -2285,97 +2443,263 @@ fn tokenize(text: &str) -> Vec<String> {
     tokens
 }
 
-fn lexical_scores_with_index(
-    query: &str,
+fn dense_kernel() -> DenseKernel {
+    let requested = std::env::var("MMEM_NATIVE_DENSE_KERNEL")
+        .unwrap_or_else(|_| "avx2".to_owned())
+        .to_ascii_lowercase();
+    if requested == "scalar" || requested == "scalar-f32" {
+        return DenseKernel::ScalarF32;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        return DenseKernel::Avx2;
+    }
+    #[cfg(target_arch = "x86")]
+    if std::is_x86_feature_detected!("avx2") {
+        return DenseKernel::Avx2;
+    }
+    DenseKernel::ScalarF32
+}
+
+fn dense_kernel_name() -> &'static str {
+    match dense_kernel() {
+        DenseKernel::ScalarF32 => "scalar-f32",
+        DenseKernel::Avx2 => "avx2",
+    }
+}
+
+fn dense_candidate_positions(lexical: &[f32], units: &[TraceUnit]) -> Option<Vec<usize>> {
+    let limit = std::env::var("MMEM_NATIVE_DENSE_CANDIDATES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)?;
+    let mut candidates: Vec<ScoredPosition> = lexical
+        .iter()
+        .enumerate()
+        .filter_map(|(position, score)| {
+            (*score > 0.0).then_some(ScoredPosition {
+                position,
+                score: *score,
+            })
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    if candidates.len() > limit {
+        let kth = limit - 1;
+        candidates.select_nth_unstable_by(kth, |left, right| {
+            compare_scored_positions(left, right, units)
+        });
+        candidates.truncate(limit);
+    }
+    candidates.sort_unstable_by(|left, right| compare_scored_positions(left, right, units));
+    Some(
+        candidates
+            .into_iter()
+            .map(|candidate| candidate.position)
+            .collect(),
+    )
+}
+
+fn compare_scored_positions(
+    left: &ScoredPosition,
+    right: &ScoredPosition,
     units: &[TraceUnit],
-    index: &LexicalIndex,
-) -> HashMap<String, f64> {
+) -> std::cmp::Ordering {
+    right
+        .score
+        .total_cmp(&left.score)
+        .then_with(|| units[left.position].id.cmp(&units[right.position].id))
+}
+
+fn lexical_scores_with_index(query: &str, units: &[TraceUnit], index: &LexicalIndex) -> Vec<f32> {
     let query_tokens = tokenize(query);
     if query_tokens.is_empty() || units.is_empty() {
-        return HashMap::new();
+        return vec![0.0; units.len()];
     }
     let k1 = 1.5;
     let b = 0.75;
-    let mut output = HashMap::new();
-    for (position, unit) in units.iter().enumerate() {
+    let query_terms: Vec<usize> = query_tokens
+        .iter()
+        .filter_map(|token| index.terms.get(token).copied())
+        .collect();
+    let mut output = vec![0.0; units.len()];
+    for position in 0..units.len() {
         let Some(counts) = index.term_frequencies.get(position) else {
             continue;
         };
         let document_len = index.document_lengths[position];
-        let mut score = 0.0;
-        for token in &query_tokens {
-            let tf = *counts.get(token).unwrap_or(&0) as f64;
+        let mut score = 0.0_f32;
+        for term_id in &query_terms {
+            let tf = *counts.get(term_id).unwrap_or(&0) as f32;
             if tf == 0.0 {
                 continue;
             }
-            let idf = *index.idf.get(token).unwrap_or(&0.0);
+            let idf = index.idf.get(*term_id).copied().unwrap_or(0.0);
             let denominator =
-                tf + k1 * (1.0 - b + b * document_len as f64 / index.avg_len.max(1.0));
+                tf + k1 * (1.0 - b + b * document_len as f32 / index.avg_len.max(1.0));
             score += idf * (tf * (k1 + 1.0) / denominator);
         }
         if score > 0.0 {
-            output.insert(unit.id.clone(), score);
+            output[position] = score;
         }
     }
-    if output.is_empty() {
-        for (position, unit) in units.iter().enumerate() {
+    if !output.iter().any(|score| *score > 0.0) {
+        for position in 0..units.len() {
             let Some(tokens) = index.term_frequencies.get(position) else {
                 continue;
             };
             let overlap = query_tokens
                 .iter()
-                .filter(|token| tokens.contains_key(*token))
-                .count() as f64;
+                .filter_map(|token| index.terms.get(token))
+                .filter(|term_id| tokens.contains_key(term_id))
+                .count() as f32;
             if overlap > 0.0 {
-                output.insert(unit.id.clone(), overlap);
+                output[position] = overlap;
             }
         }
     }
     output
 }
 
-fn fuse_scores(
-    lexical: &HashMap<String, f64>,
-    dense: &HashMap<String, f64>,
-) -> HashMap<String, f64> {
-    if dense.is_empty() {
-        return lexical.clone();
+fn fuse_score_vectors(lexical: &[f32], dense: Option<&DenseScores>) -> Vec<f32> {
+    let Some(dense) = dense else {
+        return lexical.to_vec();
+    };
+    if dense.values.len() != lexical.len() || dense.present.len() != lexical.len() {
+        return lexical.to_vec();
     }
-    let lexical_norm = normalize_scores(lexical);
-    let dense_norm = normalize_scores(dense);
-    let ids: HashSet<String> = lexical.keys().chain(dense.keys()).cloned().collect();
-    ids.into_iter()
-        .map(|id| {
-            let lexical_score = lexical_norm.get(&id).copied().unwrap_or(0.0);
-            let dense_score = dense_norm.get(&id).copied().unwrap_or(0.0);
-            (id, 0.55 * lexical_score + 0.45 * dense_score)
+    let mut lexical_norm = lexical.to_vec();
+    normalize_positive_in_place(&mut lexical_norm);
+    let mut dense_norm = dense.values.clone();
+    normalize_present_in_place(&mut dense_norm, &dense.present);
+    lexical_norm
+        .iter()
+        .enumerate()
+        .map(|(position, lexical_score)| {
+            let dense_score = if dense.present[position] {
+                dense_norm[position]
+            } else {
+                0.0
+            };
+            0.55 * *lexical_score + 0.45 * dense_score
         })
         .collect()
 }
 
-fn normalize_scores(scores: &HashMap<String, f64>) -> HashMap<String, f64> {
-    if scores.is_empty() {
-        return HashMap::new();
+fn normalize_positive_in_place(scores: &mut [f32]) {
+    let mut minimum = f32::INFINITY;
+    let mut maximum = f32::NEG_INFINITY;
+    for score in scores.iter().copied().filter(|score| *score > 0.0) {
+        minimum = minimum.min(score);
+        maximum = maximum.max(score);
     }
-    let minimum = scores.values().copied().fold(f64::INFINITY, f64::min);
-    let maximum = scores.values().copied().fold(f64::NEG_INFINITY, f64::max);
+    if !minimum.is_finite() {
+        scores.fill(0.0);
+        return;
+    }
     if maximum <= minimum {
-        return scores.keys().map(|key| (key.clone(), 1.0)).collect();
+        for score in scores {
+            *score = if *score > 0.0 { 1.0 } else { 0.0 };
+        }
+        return;
     }
-    scores
-        .iter()
-        .map(|(key, value)| (key.clone(), (value - minimum) / (maximum - minimum)))
-        .collect()
+    for score in scores {
+        *score = if *score > 0.0 {
+            (*score - minimum) / (maximum - minimum)
+        } else {
+            0.0
+        };
+    }
+}
+
+fn normalize_present_in_place(scores: &mut [f32], present: &[bool]) {
+    let mut minimum = f32::INFINITY;
+    let mut maximum = f32::NEG_INFINITY;
+    for (score, _is_present) in scores.iter().zip(present).filter(|(_, present)| **present) {
+        minimum = minimum.min(*score);
+        maximum = maximum.max(*score);
+    }
+    if !minimum.is_finite() {
+        scores.fill(0.0);
+        return;
+    }
+    for (score, is_present) in scores.iter_mut().zip(present) {
+        if !*is_present {
+            *score = 0.0;
+        } else if maximum <= minimum {
+            *score = 1.0;
+        } else {
+            *score = (*score - minimum) / (maximum - minimum);
+        }
+    }
 }
 
 fn cosine(left: &[f32], right: &[f32]) -> f64 {
+    f64::from(cosine_f32(left, right, DenseKernel::ScalarF32))
+}
+
+fn cosine_f32(left: &[f32], right: &[f32], kernel: DenseKernel) -> f32 {
     if left.len() != right.len() {
         return 0.0;
     }
-    left.iter()
-        .zip(right)
-        .map(|(a, b)| (*a as f64) * (*b as f64))
-        .sum()
+    #[cfg(target_arch = "x86_64")]
+    if kernel == DenseKernel::Avx2 {
+        // dense_kernel() only returns Avx2 after the runtime feature check.
+        return unsafe { cosine_avx2(left, right) };
+    }
+    #[cfg(target_arch = "x86")]
+    if kernel == DenseKernel::Avx2 {
+        return unsafe { cosine_avx2(left, right) };
+    }
+    left.iter().zip(right).map(|(a, b)| *a * *b).sum()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn cosine_avx2(left: &[f32], right: &[f32]) -> f32 {
+    use std::arch::x86_64::{_mm256_add_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_setzero_ps};
+
+    let mut index = 0;
+    let mut accumulator = _mm256_setzero_ps();
+    while index + 8 <= left.len() {
+        let left_values = _mm256_loadu_ps(left.as_ptr().add(index));
+        let right_values = _mm256_loadu_ps(right.as_ptr().add(index));
+        accumulator = _mm256_add_ps(accumulator, _mm256_mul_ps(left_values, right_values));
+        index += 8;
+    }
+    let mut lanes = [0.0_f32; 8];
+    std::arch::x86_64::_mm256_storeu_ps(lanes.as_mut_ptr(), accumulator);
+    let mut total = lanes.iter().sum::<f32>();
+    while index < left.len() {
+        total += left[index] * right[index];
+        index += 1;
+    }
+    total
+}
+
+#[cfg(target_arch = "x86")]
+#[target_feature(enable = "avx2")]
+unsafe fn cosine_avx2(left: &[f32], right: &[f32]) -> f32 {
+    use std::arch::x86::{_mm256_add_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_setzero_ps};
+
+    let mut index = 0;
+    let mut accumulator = _mm256_setzero_ps();
+    while index + 8 <= left.len() {
+        let left_values = _mm256_loadu_ps(left.as_ptr().add(index));
+        let right_values = _mm256_loadu_ps(right.as_ptr().add(index));
+        accumulator = _mm256_add_ps(accumulator, _mm256_mul_ps(left_values, right_values));
+        index += 8;
+    }
+    let mut lanes = [0.0_f32; 8];
+    std::arch::x86::_mm256_storeu_ps(lanes.as_mut_ptr(), accumulator);
+    let mut total = lanes.iter().sum::<f32>();
+    while index < left.len() {
+        total += left[index] * right[index];
+        index += 1;
+    }
+    total
 }
 
 fn is_l2_normalized(vector: &[f32]) -> bool {
@@ -2397,16 +2721,21 @@ fn is_meta_observation(content: &str) -> bool {
     suffix.starts_with(" args=") && MEMORY_TOOLS.contains(&tool.split("__").last().unwrap_or(tool))
 }
 
-fn resolve_superseded(id: &str, units: &HashMap<String, TraceUnit>) -> Option<TraceUnit> {
+fn resolve_superseded_position(
+    id: &str,
+    units: &[TraceUnit],
+    positions: &HashMap<String, usize>,
+) -> Option<usize> {
     let mut current = id.to_owned();
     let mut seen = HashSet::new();
     for _ in 0..10 {
         if !seen.insert(current.clone()) {
             return None;
         }
-        let unit = units.get(&current)?;
+        let position = *positions.get(&current)?;
+        let unit = units.get(position)?;
         match unit.status.as_str() {
-            "active" => return Some(unit.clone()),
+            "active" => return Some(position),
             "invalid" => return None,
             "superseded" => current = unit.superseded_by.clone()?,
             _ => return None,
@@ -2672,8 +3001,8 @@ mod tests {
         let index = LexicalIndex::build(&units);
         let once = lexical_scores_with_index("rust", &units, &index);
         let twice = lexical_scores_with_index("rust rust", &units, &index);
-        assert!((twice["one"] - 2.0 * once["one"]).abs() < 1e-12);
-        assert!((twice["two"] - 2.0 * once["two"]).abs() < 1e-12);
+        assert!((twice[0] - 2.0 * once[0]).abs() < 1e-6);
+        assert!((twice[1] - 2.0 * once[1]).abs() < 1e-6);
 
         let common_units = vec![
             TraceUnit {
@@ -2707,8 +3036,8 @@ mod tests {
         ];
         let common_index = LexicalIndex::build(&common_units);
         let fallback = lexical_scores_with_index("common common", &common_units, &common_index);
-        assert_eq!(fallback["a"], 2.0);
-        assert_eq!(fallback["b"], 2.0);
+        assert_eq!(fallback[0], 2.0);
+        assert_eq!(fallback[1], 2.0);
     }
 
     #[test]
@@ -2792,6 +3121,7 @@ mod tests {
             generation: GenerationSnapshot(vec![("mmem".to_owned(), 1)]),
             content_generation: GenerationSnapshot(vec![("mmem".to_owned(), 2)]),
             units: Vec::new(),
+            unit_positions: HashMap::new(),
             lexical: LexicalIndex::build(&[]),
         };
         let selected = store
