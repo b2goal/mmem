@@ -5,9 +5,9 @@ use serde_json::json;
 use std::io;
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
-use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+use wait_timeout::ChildExt;
 
 pub struct WorkerClient {
     socket: zmq::Socket,
@@ -134,7 +134,6 @@ impl WorkerClient {
                     if let Ok(Some(status)) = client.child.try_wait() {
                         return Err(format!("worker exited during startup: {status}"));
                     }
-                    thread::sleep(Duration::from_millis(50));
                 }
                 Err(err) => {
                     let _ = client.child.kill();
@@ -274,13 +273,9 @@ fn reserve_port() -> io::Result<u16> {
 }
 
 fn reap_child(child: &mut Child, grace: Duration) {
-    let deadline = Instant::now() + grace;
-    while Instant::now() < deadline {
-        match child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) => thread::sleep(Duration::from_millis(25)),
-            Err(_) => break,
-        }
+    match child.wait_timeout(grace) {
+        Ok(Some(_)) => return,
+        Ok(None) | Err(_) => {}
     }
     let _ = child.kill();
     let _ = child.wait();

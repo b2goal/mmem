@@ -17,6 +17,8 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 fs4 = "0.13"
 memmap2 = "0.9"
 sha2 = "0.10"
+polling = "3.11"
+wait-timeout = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

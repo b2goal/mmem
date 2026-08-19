@@ -2,6 +2,7 @@ use crate::paths::{locator_path, lock_path, run_dir};
 use crate::store::{trim_token_budget, NativeStore};
 use crate::timing;
 use crate::worker::WorkerClient;
+use polling::{Event, Events, Poller};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -133,6 +134,14 @@ pub fn run(
     listener
         .set_nonblocking(true)
         .map_err(|err| format!("set host listener mode: {err}"))?;
+    let poller = Poller::new().map_err(|err| format!("create host readiness poller: {err}"))?;
+    const LISTENER_KEY: usize = 1;
+    unsafe {
+        poller
+            .add(&listener, Event::readable(LISTENER_KEY))
+            .map_err(|err| format!("register host listener: {err}"))?;
+    }
+    let mut events = Events::new();
     let endpoint = listener
         .local_addr()
         .map_err(|err| format!("read host endpoint: {err}"))?;
@@ -166,26 +175,40 @@ pub fn run(
 
     loop {
         expire_leases(&mut state);
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                let response = handle_connection(&mut stream, &mut state, python);
-                let encoded = serde_json::to_vec(&response)
-                    .map_err(|err| format!("encode host response: {err}"))?;
-                let _ = stream.write_all(&encoded);
-                let _ = stream.shutdown(Shutdown::Both);
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(err) => return Err(format!("accept host request: {err}")),
-        }
-
         maybe_unload_worker(&mut state);
         if state.stopping || host_expired(&state) {
             shutdown_worker(&mut state);
             break;
         }
-        thread::sleep(Duration::from_millis(20));
+
+        events.clear();
+        poller
+            .wait(&mut events, next_maintenance_timeout(&state))
+            .map_err(|err| format!("wait for host readiness: {err}"))?;
+
+        for event in events.iter() {
+            if event.key != LISTENER_KEY || !event.readable {
+                continue;
+            }
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let response = handle_connection(&mut stream, &mut state, python);
+                        let encoded = serde_json::to_vec(&response)
+                            .map_err(|err| format!("encode host response: {err}"))?;
+                        let _ = stream.write_all(&encoded);
+                        let _ = stream.shutdown(Shutdown::Both);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(err) => return Err(format!("accept host request: {err}")),
+                }
+            }
+        }
     }
 
+    poller
+        .delete(&listener)
+        .map_err(|err| format!("unregister host listener: {err}"))?;
     remove_locator_if(&locator_path(home), &locator.instance_id)?;
     Ok(())
 }
@@ -636,6 +659,29 @@ fn host_expired(state: &HostState) -> bool {
         && !state.in_flight
         && state.host_idle_ttl > Duration::ZERO
         && state.last_activity.elapsed() >= state.host_idle_ttl
+}
+
+fn next_maintenance_timeout(state: &HostState) -> Option<Duration> {
+    let now = Instant::now();
+    let mut deadline = None;
+    if state.host_idle_ttl > Duration::ZERO {
+        deadline = Some(state.last_activity + state.host_idle_ttl);
+    }
+    if state.model_idle_ttl > Duration::ZERO {
+        if let Some(last_model_activity) = state.last_model_activity {
+            deadline = Some(match deadline {
+                Some(current) => current.min(last_model_activity + state.model_idle_ttl),
+                None => last_model_activity + state.model_idle_ttl,
+            });
+        }
+    }
+    for lease_deadline in state.active_leases.values() {
+        deadline = Some(match deadline {
+            Some(current) => current.min(*lease_deadline),
+            None => *lease_deadline,
+        });
+    }
+    deadline.map(|value| value.saturating_duration_since(now))
 }
 
 fn shutdown_worker(state: &mut HostState) {
