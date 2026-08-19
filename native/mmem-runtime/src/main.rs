@@ -1,3 +1,4 @@
+mod hierarchy_index;
 mod hook;
 mod host;
 mod lexical;
@@ -5,6 +6,7 @@ mod mcp;
 mod paths;
 mod process_owner;
 mod protocol;
+mod qdrant_dense;
 mod retrieval;
 mod store;
 mod timing;

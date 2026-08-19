@@ -9,7 +9,7 @@ use crate::store::TraceUnit;
 use chrono::{DateTime, FixedOffset};
 use serde::Serialize;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 const WINDOW_TURNS: usize = 3;
 const EPISODE_GAP_MINUTES: i64 = 30;
@@ -26,7 +26,7 @@ pub struct QueryProfile {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct TurnNode {
     pub id: String,
     pub session_id: String,
@@ -35,7 +35,7 @@ pub struct TurnNode {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct WindowNode {
     pub id: String,
     pub session_id: String,
@@ -44,7 +44,7 @@ pub struct WindowNode {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct EpisodeNode {
     pub id: String,
     pub session_id: String,
@@ -54,7 +54,7 @@ pub struct EpisodeNode {
     pub ended_at: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, serde::Deserialize)]
 pub struct Hierarchy {
     pub turns: Vec<TurnNode>,
     pub windows: Vec<WindowNode>,
@@ -309,13 +309,38 @@ pub fn scoped_retrieval(
     include_invalid: bool,
     include_meta: bool,
 ) -> ScopedRetrieval {
+    scoped_retrieval_with_candidates(
+        query,
+        units,
+        hierarchy,
+        lexical_seed,
+        combined_seed,
+        limit,
+        include_invalid,
+        include_meta,
+        None,
+    )
+}
+
+pub fn scoped_retrieval_with_candidates(
+    query: &str,
+    units: &[TraceUnit],
+    hierarchy: &Hierarchy,
+    lexical_seed: &[f32],
+    combined_seed: &[f32],
+    limit: usize,
+    include_invalid: bool,
+    include_meta: bool,
+    candidate_positions: Option<&HashSet<usize>>,
+) -> ScopedRetrieval {
     let profile = build_query_profile(query);
     let route = route_query(&profile).to_owned();
     let eligible = |position: usize| {
-        units.get(position).is_some_and(|unit| {
-            (include_invalid || unit.status == "active")
-                && (include_meta || !is_meta_observation(&unit.content))
-        })
+        candidate_positions.is_none_or(|candidates| candidates.contains(&position))
+            && units.get(position).is_some_and(|unit| {
+                (include_invalid || unit.status == "active")
+                    && (include_meta || !is_meta_observation(&unit.content))
+            })
     };
     let hierarchy_scores = score_hierarchy(&profile, hierarchy, units, combined_seed, &eligible);
     let combined_norm = normalize_scores(combined_seed, &eligible);

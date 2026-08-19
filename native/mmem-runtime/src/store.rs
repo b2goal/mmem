@@ -5,7 +5,9 @@
 //! status.  This lets both runtimes read the same data during migration and
 //! makes a Rust host restart lossless.
 
+use crate::hierarchy_index::{HierarchyNodeRecord, TantivyHierarchyIndex};
 use crate::lexical::TantivyLexicalIndex;
+use crate::qdrant_dense::QdrantDenseIndex;
 use crate::retrieval;
 use crate::timing;
 use crate::worker::WorkerClient;
@@ -67,6 +69,7 @@ struct DenseIndex {
     ids: Vec<String>,
     id_to_row: HashMap<String, usize>,
     mapped: Option<Arc<MappedDense>>,
+    ann: Option<Arc<QdrantDenseIndex>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,10 +334,17 @@ struct LoadedProject {
     unit_positions: HashMap<String, usize>,
     lexical: LexicalIndex,
     hierarchy: Arc<retrieval::Hierarchy>,
+    hierarchy_search: Option<Arc<TantivyHierarchyIndex>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct GenerationSnapshot(Vec<(String, i64)>);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HierarchyArtifact {
+    content_generation: GenerationSnapshot,
+    hierarchy: retrieval::Hierarchy,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StoreSignature {
@@ -570,6 +580,20 @@ impl NativeStore {
                 CREATE TABLE IF NOT EXISTS lexical_index_state (
                     index_name TEXT PRIMARY KEY,
                     last_projection_rowid INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS qdrant_dense_membership (
+                    project TEXT NOT NULL,
+                    observation_id TEXT NOT NULL,
+                    PRIMARY KEY (project, observation_id)
+                );
+                CREATE TABLE IF NOT EXISTS hierarchy_index_state (
+                    project TEXT PRIMARY KEY,
+                    last_content_generation INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS hierarchy_node_membership (
+                    project TEXT NOT NULL,
+                    node_id TEXT NOT NULL,
+                    PRIMARY KEY (project, node_id)
                 );
                 CREATE TABLE IF NOT EXISTS project_generation (
                     project TEXT PRIMARY KEY,
@@ -938,7 +962,12 @@ impl NativeStore {
         let lexical_started = std::time::Instant::now();
         let lexical = lexical_scores_with_index(query, units, &loaded.lexical);
         let lexical_ms = lexical_started.elapsed().as_secs_f64() * 1000.0;
-        let candidate_positions = dense_candidate_positions(&lexical, units);
+        let candidate_mode = env_flag("MMEM_NATIVE_CANDIDATE_MODE");
+        let dense_candidate_positions = if candidate_mode {
+            None
+        } else {
+            dense_candidate_positions(&lexical, units)
+        };
         let dense_started = std::time::Instant::now();
         let dense = if let Some(worker) = worker.as_deref_mut() {
             Some(self.dense_scores(
@@ -946,21 +975,51 @@ impl NativeStore {
                 project,
                 loaded,
                 worker,
-                candidate_positions.as_deref(),
+                dense_candidate_positions.as_deref(),
             )?)
         } else {
             None
         };
         let dense_ms = dense_started.elapsed().as_secs_f64() * 1000.0;
         let fusion_started = std::time::Instant::now();
+        let candidate_set = if candidate_mode {
+            let mut candidates = lexical
+                .iter()
+                .enumerate()
+                .filter_map(|(position, score)| (*score > 0.0).then_some(position))
+                .collect::<HashSet<_>>();
+            if let Some(dense) = dense.as_ref() {
+                candidates.extend(
+                    dense
+                        .present
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(position, present)| (*present).then_some(position)),
+                );
+            }
+            if let Some(hierarchy_search) = loaded.hierarchy_search.as_ref() {
+                let hierarchy_limit = env_usize("MMEM_NATIVE_HIERARCHY_CANDIDATES", 64);
+                if let Ok(hits) = hierarchy_search.search(query, hierarchy_limit) {
+                    candidates.extend(hierarchy_candidate_positions(&hits, &loaded.hierarchy));
+                }
+            }
+            (!candidates.is_empty()).then_some(candidates)
+        } else {
+            None
+        };
         let lexical_seed = if project.is_some() {
-            lexical_seed_vector(&lexical, units, limit.max(1).saturating_mul(2).max(10))
+            let seed_limit = if candidate_mode {
+                env_usize("MMEM_NATIVE_LEXICAL_CANDIDATES", 256)
+            } else {
+                limit.max(1).saturating_mul(2).max(10)
+            };
+            lexical_seed_vector(&lexical, units, seed_limit)
         } else {
             lexical.clone()
         };
         let combined_seed = fuse_score_vectors(&lexical_seed, dense.as_ref());
         let scoped = project.map(|_| {
-            retrieval::scoped_retrieval(
+            retrieval::scoped_retrieval_with_candidates(
                 query,
                 units,
                 &loaded.hierarchy,
@@ -969,6 +1028,7 @@ impl NativeStore {
                 limit,
                 include_invalid,
                 include_meta,
+                candidate_set.as_ref(),
             )
         });
         let scores = scoped
@@ -1355,7 +1415,23 @@ impl NativeStore {
         let score_started = std::time::Instant::now();
         let kernel = dense_kernel();
         let (row_scores, selected_positions): (Vec<f32>, Option<Vec<usize>>) =
-            if let Some(candidate_positions) = candidate_positions {
+            if use_qdrant_dense() && candidate_positions.is_none() {
+                let limit = env_usize("MMEM_DENSE_QDRANT_LIMIT", units.len()).max(1);
+                let ann = index
+                    .ann
+                    .as_ref()
+                    .ok_or_else(|| "Qdrant dense backend was not attached".to_owned())?;
+                let hits = ann.search(&query_vector, limit)?;
+                let mut selected_positions = Vec::with_capacity(hits.len());
+                let mut row_scores = Vec::with_capacity(hits.len());
+                for (observation_id, score) in hits {
+                    if let Some(position) = loaded.unit_positions.get(&observation_id) {
+                        selected_positions.push(*position);
+                        row_scores.push(score);
+                    }
+                }
+                (row_scores, Some(selected_positions))
+            } else if let Some(candidate_positions) = candidate_positions {
                 let selected_positions: Vec<usize> = candidate_positions
                     .iter()
                     .filter_map(|position| {
@@ -1459,6 +1535,7 @@ impl NativeStore {
                     {
                         let mut cached = cached;
                         cached.content_generation = loaded.content_generation.clone();
+                        self.attach_qdrant_dense(project, &mut cached)?;
                         let cached = Arc::new(cached);
                         self.dense_cache
                             .lock()
@@ -1499,6 +1576,7 @@ impl NativeStore {
                 if index.content_generation == loaded.content_generation
                     && index.ids_complete(&current_ids)
                 {
+                    self.attach_qdrant_dense(project, &mut index)?;
                     let index = Arc::new(index);
                     self.dense_cache
                         .lock()
@@ -1522,6 +1600,7 @@ impl NativeStore {
                     ids: Vec::new(),
                     id_to_row: HashMap::new(),
                     mapped: None,
+                    ann: None,
                 }
             }
         };
@@ -1603,6 +1682,8 @@ impl NativeStore {
         } else {
             index
         };
+        let mut index = index;
+        self.attach_qdrant_dense(project, &mut index)?;
         let index = Arc::new(index);
         self.dense_cache
             .lock()
@@ -1610,6 +1691,73 @@ impl NativeStore {
             .insert(project.to_owned(), Arc::clone(&index));
         self.touch_dense_cache(project);
         Ok(index)
+    }
+
+    fn attach_qdrant_dense(&self, project: &str, index: &mut DenseIndex) -> Result<(), String> {
+        if !use_qdrant_dense() || index.ann.is_some() {
+            return Ok(());
+        }
+        let ann = QdrantDenseIndex::open(
+            &self.project_dir(project).join("rust_qdrant_dense"),
+            index.dimension,
+        )?;
+        let conn = self.connection()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT observation_id FROM qdrant_dense_membership
+                 WHERE project = ?1",
+            )
+            .map_err(|err| format!("prepare Qdrant membership: {err}"))?;
+        let existing = stmt
+            .query_map(params![project], |row| row.get::<_, String>(0))
+            .map_err(|err| format!("read Qdrant membership: {err}"))?
+            .collect::<Result<HashSet<_>, _>>()
+            .map_err(|err| format!("decode Qdrant membership: {err}"))?;
+        drop(stmt);
+        drop(conn);
+        let current = index.ids.iter().cloned().collect::<HashSet<_>>();
+        let additions = current.difference(&existing).cloned().collect::<Vec<_>>();
+        let removals = existing.difference(&current).cloned().collect::<Vec<_>>();
+        if !additions.is_empty() {
+            if additions.iter().any(|id| !index.vectors.contains_key(id)) {
+                index.materialize_vectors()?;
+            }
+            ann.upsert(additions.iter().filter_map(|id| {
+                index
+                    .vectors
+                    .get(id)
+                    .map(|vector| (id.clone(), vector.clone()))
+            }))?;
+        }
+        ann.delete(removals.iter().cloned())?;
+        if (!additions.is_empty() || !removals.is_empty()) && env_flag("MMEM_QDRANT_OPTIMIZE") {
+            ann.optimize()?;
+        }
+        if !additions.is_empty() || !removals.is_empty() {
+            let mut conn = self.connection()?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|err| format!("begin Qdrant membership update: {err}"))?;
+            for id in &removals {
+                tx.execute(
+                    "DELETE FROM qdrant_dense_membership WHERE project = ?1 AND observation_id = ?2",
+                    params![project, id],
+                )
+                .map_err(|err| format!("delete Qdrant membership: {err}"))?;
+            }
+            for id in &additions {
+                tx.execute(
+                    "INSERT OR IGNORE INTO qdrant_dense_membership (project, observation_id)
+                     VALUES (?1, ?2)",
+                    params![project, id],
+                )
+                .map_err(|err| format!("insert Qdrant membership: {err}"))?;
+            }
+            tx.commit()
+                .map_err(|err| format!("commit Qdrant membership: {err}"))?;
+        }
+        index.ann = Some(Arc::new(ann));
+        Ok(())
     }
 
     fn cached_dense_index(
@@ -1632,6 +1780,7 @@ impl NativeStore {
                     && index.normalization == DENSE_NORMALIZATION
                     && expected_dimension.is_none_or(|dimension| index.dimension == dimension)
                     && index.ids_complete(current_ids)
+                    && (!use_qdrant_dense() || index.ann.is_some())
             })
             .cloned();
         if cached.is_some() {
@@ -1921,6 +2070,7 @@ impl NativeStore {
                 vector_count: manifest.vector_count,
                 dimension: manifest.dimension,
             })),
+            ann: None,
         })
     }
 
@@ -1957,17 +2107,22 @@ impl NativeStore {
             {
                 continue;
             }
+            let hierarchy =
+                self.load_or_build_hierarchy(project, &units, &final_content_generation)?;
+            let hierarchy_search =
+                self.sync_hierarchy_index(project, &hierarchy, &units, &final_content_generation)?;
             let loaded = Arc::new(LoadedProject {
                 signature: final_signature,
                 generation: final_generation,
-                content_generation: final_content_generation,
+                content_generation: final_content_generation.clone(),
                 unit_positions: units
                     .iter()
                     .enumerate()
                     .map(|(position, unit)| (unit.id.clone(), position))
                     .collect(),
                 lexical,
-                hierarchy: Arc::new(retrieval::build_hierarchy(&units)),
+                hierarchy: Arc::new(hierarchy),
+                hierarchy_search,
                 units,
             });
             self.units_cache
@@ -1982,6 +2137,142 @@ impl NativeStore {
 
     fn load_units(&self, project: Option<&str>) -> Result<Vec<TraceUnit>, String> {
         Ok(self.load_project(project)?.units.clone())
+    }
+
+    fn load_or_build_hierarchy(
+        &self,
+        project: Option<&str>,
+        units: &[TraceUnit],
+        content_generation: &GenerationSnapshot,
+    ) -> Result<retrieval::Hierarchy, String> {
+        let path = project
+            .map(|project| self.project_dir(project).join("rust_hierarchy.json"))
+            .unwrap_or_else(|| self.root.join("indexes").join("rust_hierarchy.json"));
+        if let Ok(bytes) = fs::read(&path) {
+            if let Ok(artifact) = serde_json::from_slice::<HierarchyArtifact>(&bytes) {
+                let positions_valid = artifact
+                    .hierarchy
+                    .turns
+                    .iter()
+                    .flat_map(|turn| turn.positions.iter())
+                    .all(|position| *position < units.len())
+                    && artifact
+                        .hierarchy
+                        .windows
+                        .iter()
+                        .flat_map(|window| window.positions.iter())
+                        .all(|position| *position < units.len())
+                    && artifact
+                        .hierarchy
+                        .episodes
+                        .iter()
+                        .flat_map(|episode| episode.positions.iter())
+                        .all(|position| *position < units.len())
+                    && artifact
+                        .hierarchy
+                        .local_spans
+                        .values()
+                        .flat_map(|positions| positions.iter())
+                        .all(|position| *position < units.len());
+                if artifact.content_generation == *content_generation && positions_valid {
+                    return Ok(artifact.hierarchy);
+                }
+            }
+        }
+        let hierarchy = retrieval::build_hierarchy(units);
+        let artifact = HierarchyArtifact {
+            content_generation: content_generation.clone(),
+            hierarchy: hierarchy.clone(),
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("create hierarchy directory: {err}"))?;
+        }
+        let temp = path.with_extension(format!("tmp.{}", Uuid::new_v4().simple()));
+        let bytes = serde_json::to_vec(&artifact)
+            .map_err(|err| format!("encode hierarchy artifact: {err}"))?;
+        fs::write(&temp, bytes).map_err(|err| format!("write hierarchy artifact: {err}"))?;
+        atomic_replace(&temp, &path).map_err(|err| format!("publish hierarchy artifact: {err}"))?;
+        Ok(hierarchy)
+    }
+
+    fn sync_hierarchy_index(
+        &self,
+        project: Option<&str>,
+        hierarchy: &retrieval::Hierarchy,
+        units: &[TraceUnit],
+        content_generation: &GenerationSnapshot,
+    ) -> Result<Option<Arc<TantivyHierarchyIndex>>, String> {
+        if std::env::var("MMEM_HIERARCHY_BACKEND")
+            .ok()
+            .is_some_and(|value| value.eq_ignore_ascii_case("legacy"))
+        {
+            return Ok(None);
+        }
+        let key = project.unwrap_or("__all__");
+        let path = project
+            .map(|project| self.project_dir(project).join("rust_hierarchy_index"))
+            .unwrap_or_else(|| self.root.join("indexes").join("rust_hierarchy_index"));
+        let index = TantivyHierarchyIndex::open(&path)?;
+        let generation = generation_number(content_generation);
+        let conn = self.connection()?;
+        let last_generation: i64 = conn
+            .query_row(
+                "SELECT last_content_generation FROM hierarchy_index_state WHERE project = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| format!("read hierarchy index state: {err}"))?
+            .unwrap_or(-1);
+        let mut stmt = conn
+            .prepare("SELECT node_id FROM hierarchy_node_membership WHERE project = ?1")
+            .map_err(|err| format!("prepare hierarchy membership: {err}"))?;
+        let existing = stmt
+            .query_map(params![key], |row| row.get::<_, String>(0))
+            .map_err(|err| format!("read hierarchy membership: {err}"))?
+            .collect::<Result<HashSet<_>, _>>()
+            .map_err(|err| format!("decode hierarchy membership: {err}"))?;
+        drop(stmt);
+        drop(conn);
+        let records = hierarchy_node_records(hierarchy, units);
+        let current = records
+            .iter()
+            .map(|record| record.id.clone())
+            .collect::<HashSet<_>>();
+        let removed = existing.difference(&current).cloned().collect::<Vec<_>>();
+        if last_generation != generation || !path.join("meta.json").exists() {
+            index.sync(&records, &removed)?;
+            let mut conn = self.connection()?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|err| format!("begin hierarchy membership update: {err}"))?;
+            for node_id in &removed {
+                tx.execute(
+                    "DELETE FROM hierarchy_node_membership WHERE project = ?1 AND node_id = ?2",
+                    params![key, node_id],
+                )
+                .map_err(|err| format!("delete hierarchy membership: {err}"))?;
+            }
+            for node_id in &current {
+                tx.execute(
+                    "INSERT OR IGNORE INTO hierarchy_node_membership (project, node_id)
+                     VALUES (?1, ?2)",
+                    params![key, node_id],
+                )
+                .map_err(|err| format!("insert hierarchy membership: {err}"))?;
+            }
+            tx.execute(
+                "INSERT INTO hierarchy_index_state (project, last_content_generation)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(project) DO UPDATE SET last_content_generation = excluded.last_content_generation",
+                params![key, generation],
+            )
+            .map_err(|err| format!("write hierarchy index state: {err}"))?;
+            tx.commit()
+                .map_err(|err| format!("commit hierarchy index state: {err}"))?;
+        }
+        Ok(Some(Arc::new(index)))
     }
 
     fn build_lexical_index(&self, units: &[TraceUnit]) -> Result<LexicalIndex, String> {
@@ -2819,6 +3110,81 @@ fn compare_scored_positions(
         .then_with(|| units[left.position].id.cmp(&units[right.position].id))
 }
 
+fn hierarchy_node_records(
+    hierarchy: &retrieval::Hierarchy,
+    units: &[TraceUnit],
+) -> Vec<HierarchyNodeRecord> {
+    let mut records = Vec::new();
+    for turn in &hierarchy.turns {
+        records.push(HierarchyNodeRecord {
+            id: format!("turn:{}", turn.id),
+            content: hierarchy_text(&turn.positions, units),
+        });
+    }
+    for window in &hierarchy.windows {
+        records.push(HierarchyNodeRecord {
+            id: format!("window:{}", window.id),
+            content: hierarchy_text(&window.positions, units),
+        });
+    }
+    for episode in &hierarchy.episodes {
+        records.push(HierarchyNodeRecord {
+            id: format!("episode:{}", episode.id),
+            content: hierarchy_text(&episode.positions, units),
+        });
+    }
+    for (turn_id, positions) in &hierarchy.local_spans {
+        records.push(HierarchyNodeRecord {
+            id: format!("span:{turn_id}"),
+            content: hierarchy_text(positions, units),
+        });
+    }
+    records
+}
+
+fn hierarchy_text(positions: &[usize], units: &[TraceUnit]) -> String {
+    positions
+        .iter()
+        .filter_map(|position| units.get(*position).map(|unit| unit.content.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn hierarchy_candidate_positions(
+    hits: &[(String, f32)],
+    hierarchy: &retrieval::Hierarchy,
+) -> HashSet<usize> {
+    let mut positions = HashSet::new();
+    for (node_id, _) in hits {
+        if let Some(turn_id) = node_id.strip_prefix("turn:") {
+            if let Some(turn) = hierarchy.turns.iter().find(|turn| turn.id == turn_id) {
+                positions.extend(turn.positions.iter().copied());
+            }
+        } else if let Some(window_id) = node_id.strip_prefix("window:") {
+            if let Some(window) = hierarchy
+                .windows
+                .iter()
+                .find(|window| window.id == window_id)
+            {
+                positions.extend(window.positions.iter().copied());
+            }
+        } else if let Some(episode_id) = node_id.strip_prefix("episode:") {
+            if let Some(episode) = hierarchy
+                .episodes
+                .iter()
+                .find(|episode| episode.id == episode_id)
+            {
+                positions.extend(episode.positions.iter().copied());
+            }
+        } else if let Some(turn_id) = node_id.strip_prefix("span:") {
+            if let Some(span) = hierarchy.local_spans.get(turn_id) {
+                positions.extend(span.iter().copied());
+            }
+        }
+    }
+    positions
+}
+
 fn lexical_scores_with_index(query: &str, units: &[TraceUnit], index: &LexicalIndex) -> Vec<f32> {
     let query_tokens = tokenize(query);
     if query_tokens.is_empty() || units.is_empty() {
@@ -2832,7 +3198,12 @@ fn lexical_scores_with_index(query: &str, units: &[TraceUnit], index: &LexicalIn
             .map(|(position, unit)| (unit.id.as_str(), position))
             .collect::<HashMap<_, _>>();
         let persistent_query = query_tokens.join(" ");
-        if let Ok(hits) = persistent.search_scores(&persistent_query, units.len()) {
+        let lexical_limit = if env_flag("MMEM_NATIVE_CANDIDATE_MODE") {
+            env_usize("MMEM_NATIVE_LEXICAL_CANDIDATES", 256)
+        } else {
+            units.len()
+        };
+        if let Ok(hits) = persistent.search_scores(&persistent_query, lexical_limit.max(1)) {
             for (observation_id, score) in hits {
                 if let Some(position) = positions.get(observation_id.as_str()) {
                     output[*position] = score;
@@ -2921,6 +3292,30 @@ fn env_f32(name: &str, default: f32) -> f32 {
         .and_then(|value| value.parse::<f32>().ok())
         .filter(|value| value.is_finite())
         .unwrap_or(default)
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(default)
+}
+
+fn use_qdrant_dense() -> bool {
+    std::env::var("MMEM_DENSE_BACKEND")
+        .ok()
+        .map(|value| value.eq_ignore_ascii_case("qdrant"))
+        .unwrap_or(false)
+        || std::env::var("MMEM_DENSE_ANN")
+            .ok()
+            .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "yes"))
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "yes"))
 }
 
 fn normalize_positive_in_place(scores: &mut [f32]) {
@@ -3609,6 +4004,7 @@ mod tests {
             ids: Vec::new(),
             id_to_row: HashMap::new(),
             mapped: None,
+            ann: None,
         };
         index.rebuild_row_index();
         assert_eq!(index.ids, vec!["doc-a", "doc-b"]);
@@ -3783,6 +4179,7 @@ mod tests {
                 ids: Vec::new(),
                 id_to_row: HashMap::new(),
                 mapped: None,
+                ann: None,
             }
         };
         store
@@ -3841,6 +4238,7 @@ mod tests {
             unit_positions: HashMap::new(),
             lexical: LexicalIndex::build(&[]),
             hierarchy: Arc::new(crate::retrieval::Hierarchy::default()),
+            hierarchy_search: None,
         };
         let selected = store
             .read_compatible_dense_index("mmem", &loaded, "test-model-a", Some(3))
@@ -3888,6 +4286,7 @@ mod tests {
                     ids: Vec::new(),
                     id_to_row: HashMap::new(),
                     mapped: None,
+                    ann: None,
                 },
             )
             .expect("publish dense artifact");
@@ -3964,6 +4363,7 @@ mod tests {
                 ids: Vec::new(),
                 id_to_row: HashMap::new(),
                 mapped: None,
+                ann: None,
             })
         };
         store
