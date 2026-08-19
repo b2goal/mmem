@@ -5,7 +5,7 @@
 //! status.  This lets both runtimes read the same data during migration and
 //! makes a Rust host restart lossless.
 
-use crate::hierarchy_index::{HierarchyNodeRecord, TantivyHierarchyIndex};
+use crate::hierarchy_index::{HierarchyNodeHit, HierarchyNodeRecord, TantivyHierarchyIndex};
 use crate::lexical::TantivyLexicalIndex;
 use crate::qdrant_dense::QdrantDenseIndex;
 use crate::retrieval;
@@ -626,6 +626,14 @@ impl NativeStore {
                     content_hash TEXT NOT NULL,
                     PRIMARY KEY (project, node_id)
                 );
+                CREATE TABLE IF NOT EXISTS hierarchy_session_tail (
+                    project TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    last_observation_id TEXT NOT NULL,
+                    last_seq INTEGER NOT NULL,
+                    last_timestamp TEXT NOT NULL,
+                    PRIMARY KEY (project, session_id)
+                );
                 CREATE TABLE IF NOT EXISTS project_generation (
                     project TEXT PRIMARY KEY,
                     generation INTEGER NOT NULL DEFAULT 0
@@ -947,6 +955,19 @@ impl NativeStore {
         } else {
             Some(project_slug(project))
         };
+        if env_flag("MMEM_NATIVE_CANDIDATE_MODE") {
+            if let Some(project) = project_filter.as_deref() {
+                return self.recall_candidate(
+                    query,
+                    project,
+                    limit,
+                    format,
+                    include_invalid,
+                    include_meta,
+                    worker,
+                );
+            }
+        }
         let mut worker = worker;
         for attempt in 0..3 {
             let load_started = std::time::Instant::now();
@@ -975,6 +996,141 @@ impl NativeStore {
             }
         }
         Err("store changed repeatedly while recalling".to_owned())
+    }
+
+    fn recall_candidate(
+        &self,
+        query: &str,
+        project: &str,
+        limit: usize,
+        format: &str,
+        include_invalid: bool,
+        include_meta: bool,
+        mut worker: Option<&mut WorkerClient>,
+    ) -> Result<String, String> {
+        let lexical_index = self.build_lexical_index(&[])?;
+        let persistent = lexical_index.persistent.as_ref().ok_or_else(|| {
+            "candidate mode requires persistent Tantivy lexical backend".to_owned()
+        })?;
+        let lexical_hits = persistent.search_scores(
+            query,
+            env_usize("MMEM_NATIVE_LEXICAL_CANDIDATES", 256),
+            Some(project),
+        )?;
+        let mut candidate_ids = lexical_hits
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect::<HashSet<_>>();
+        let hierarchy_index = TantivyHierarchyIndex::open(
+            &self.project_dir(project).join("rust_hierarchy_index-v2"),
+        )?;
+        let hierarchy_hits =
+            hierarchy_index.search(query, env_usize("MMEM_NATIVE_HIERARCHY_CANDIDATES", 64))?;
+        for hit in &hierarchy_hits {
+            candidate_ids.extend(hit.members.iter().cloned());
+        }
+
+        let mut dense_scores = HashMap::new();
+        if use_qdrant_dense() {
+            if let Some(worker) = worker.as_deref_mut() {
+                let model_identity = worker.model_identity().to_owned();
+                let response = worker.embed(vec![query.to_owned()])?;
+                if !response.ok {
+                    return Err(response
+                        .error
+                        .unwrap_or_else(|| "dense query failed".to_owned()));
+                }
+                let query_vector: Vec<f32> = serde_json::from_value(
+                    response
+                        .payload
+                        .get("vectors")
+                        .and_then(|value| value.get(0))
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                )
+                .map_err(|err| format!("decode dense query: {err}"))?;
+                if !is_l2_normalized(&query_vector) {
+                    return Err("dense query vector contract mismatch".to_owned());
+                }
+                let qdrant_path = self.project_dir(project).join("rust_qdrant_dense");
+                if qdrant_path.join("edge_config.json").exists() {
+                    let ann = QdrantDenseIndex::open_existing(&qdrant_path)?;
+                    let dense_hits =
+                        ann.search(&query_vector, env_usize("MMEM_DENSE_QDRANT_LIMIT", 512))?;
+                    candidate_ids.extend(dense_hits.iter().map(|(id, _)| id.clone()));
+                    dense_scores = exact_dense_candidate_scores(
+                        &self.project_dir(project),
+                        &model_identity,
+                        query_vector.len(),
+                        &query_vector,
+                        &dense_hits,
+                    )?;
+                }
+            }
+        }
+
+        if candidate_ids.is_empty() {
+            return Ok("No matching observations found.".to_owned());
+        }
+        let units = self.load_candidate_units(project, &candidate_ids)?;
+        let lexical_scores = lexical_hits.into_iter().collect::<HashMap<_, _>>();
+        let mut hierarchy_scores = HashMap::new();
+        for hit in hierarchy_hits {
+            for member in hit.members {
+                hierarchy_scores
+                    .entry(member)
+                    .and_modify(|score| *score = f32::max(*score, hit.score))
+                    .or_insert(hit.score);
+            }
+        }
+        let lexical_scores = normalize_sparse_scores(&lexical_scores);
+        let dense_scores = normalize_sparse_scores(&dense_scores);
+        let hierarchy_scores = normalize_sparse_scores(&hierarchy_scores);
+        let mut hits = units
+            .into_iter()
+            .filter(|unit| {
+                (include_invalid || unit.status == "active")
+                    && (include_meta || !is_meta_observation(&unit.content))
+            })
+            .map(|unit| {
+                let score = 0.55 * lexical_scores.get(&unit.id).copied().unwrap_or(0.0)
+                    + 0.30 * dense_scores.get(&unit.id).copied().unwrap_or(0.0)
+                    + 0.15 * hierarchy_scores.get(&unit.id).copied().unwrap_or(0.0);
+                ScoredUnit {
+                    unit,
+                    score: f64::from(score),
+                    supersedes: None,
+                    supersedes_reason: None,
+                }
+            })
+            .filter(|hit| hit.score > 0.0)
+            .collect::<Vec<_>>();
+        hits.sort_by(|left, right| {
+            right
+                .score
+                .total_cmp(&left.score)
+                .then_with(|| left.unit.id.cmp(&right.unit.id))
+        });
+        hits.truncate(limit.max(1));
+        let payload = hits
+            .into_iter()
+            .map(|hit| {
+                json!({
+                    "observation_id": hit.unit.id,
+                    "score": hit.score,
+                    "session_id": hit.unit.session_id,
+                    "project": hit.unit.project,
+                    "timestamp": hit.unit.timestamp,
+                    "hook_type": hit.unit.hook_type,
+                    "source_type": hit.unit.source_type,
+                    "content": hit.unit.content,
+                    "metadata": hit.unit.metadata,
+                    "supersedes": hit.supersedes,
+                    "supersedes_reason": hit.supersedes_reason,
+                })
+            })
+            .collect();
+        Ok(format_values(payload, format))
     }
 
     fn recall_loaded(
@@ -1037,7 +1193,11 @@ impl NativeStore {
             if let Some(hierarchy_search) = loaded.hierarchy_search.as_ref() {
                 let hierarchy_limit = env_usize("MMEM_NATIVE_HIERARCHY_CANDIDATES", 64);
                 if let Ok(hits) = hierarchy_search.search(query, hierarchy_limit) {
-                    candidates.extend(hierarchy_candidate_positions(&hits, &loaded.hierarchy));
+                    candidates.extend(hierarchy_candidate_positions(
+                        &hits,
+                        &loaded.hierarchy,
+                        units,
+                    ));
                 }
             }
             Some(candidates)
@@ -2274,6 +2434,56 @@ impl NativeStore {
         Ok(self.load_project(project)?.units.clone())
     }
 
+    fn load_candidate_units(
+        &self,
+        project: &str,
+        ids: &HashSet<String>,
+    ) -> Result<Vec<TraceUnit>, String> {
+        let statuses = self.statuses()?;
+        let conn = self.connection()?;
+        let mut output = Vec::with_capacity(ids.len());
+        let mut stmt = conn
+            .prepare(
+                "SELECT observation_id, project, session_id, seq, timestamp, content,
+                        hook_type, source_type, metadata
+                 FROM observation_projection
+                 WHERE project = ?1 AND observation_id = ?2",
+            )
+            .map_err(|err| format!("prepare candidate projection rows: {err}"))?;
+        for id in ids {
+            let Some(mut unit) = stmt
+                .query_row(params![project, id], |row| {
+                    let metadata: String = row.get(8)?;
+                    Ok(TraceUnit {
+                        id: row.get(0)?,
+                        project: row.get(1)?,
+                        session_id: row.get(2)?,
+                        seq: Some(row.get(3)?),
+                        timestamp: row.get(4)?,
+                        content: row.get(5)?,
+                        hook_type: row.get(6)?,
+                        source_type: row.get(7)?,
+                        metadata: serde_json::from_str(&metadata).unwrap_or_else(|_| json!({})),
+                        status: "active".to_owned(),
+                        superseded_by: None,
+                        invalidated_reason: None,
+                    })
+                })
+                .optional()
+                .map_err(|err| format!("read candidate projection row: {err}"))?
+            else {
+                continue;
+            };
+            if let Some(status) = statuses.get(&unit.id) {
+                unit.status = status.status.clone();
+                unit.superseded_by = status.superseded_by.clone();
+                unit.invalidated_reason = status.invalidated_reason.clone();
+            }
+            output.push(unit);
+        }
+        Ok(output)
+    }
+
     fn load_or_build_hierarchy(
         &self,
         project: Option<&str>,
@@ -2321,13 +2531,63 @@ impl NativeStore {
                 } else {
                     incremental_hierarchy(&artifact, units)
                 };
-                self.write_hierarchy_artifact(&path, content_generation, units, &hierarchy)?;
+                if artifact.unit_ids.is_empty() {
+                    self.write_hierarchy_artifact(&path, content_generation, units, &hierarchy)?;
+                }
+                self.persist_hierarchy_session_tails(project, units)?;
                 return Ok(hierarchy);
             }
         }
         let hierarchy = retrieval::build_hierarchy(units);
         self.write_hierarchy_artifact(&path, content_generation, units, &hierarchy)?;
+        self.persist_hierarchy_session_tails(project, units)?;
         Ok(hierarchy)
+    }
+
+    fn persist_hierarchy_session_tails(
+        &self,
+        project: Option<&str>,
+        units: &[TraceUnit],
+    ) -> Result<(), String> {
+        let key = project.unwrap_or("__all__");
+        let mut tails = HashMap::<String, &TraceUnit>::new();
+        for unit in units {
+            tails
+                .entry(unit.session_id.clone())
+                .and_modify(|tail| {
+                    if (unit.seq, &unit.timestamp, &unit.id) > (tail.seq, &tail.timestamp, &tail.id)
+                    {
+                        *tail = unit;
+                    }
+                })
+                .or_insert(unit);
+        }
+        let mut conn = self.connection()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| format!("begin hierarchy tail state: {err}"))?;
+        for (session_id, tail) in tails {
+            tx.execute(
+                "INSERT INTO hierarchy_session_tail
+                 (project, session_id, last_observation_id, last_seq, last_timestamp)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(project, session_id) DO UPDATE SET
+                   last_observation_id = excluded.last_observation_id,
+                   last_seq = excluded.last_seq,
+                   last_timestamp = excluded.last_timestamp",
+                params![
+                    key,
+                    session_id,
+                    tail.id,
+                    tail.seq.unwrap_or(0),
+                    tail.timestamp
+                ],
+            )
+            .map_err(|err| format!("write hierarchy tail state: {err}"))?;
+        }
+        tx.commit()
+            .map_err(|err| format!("commit hierarchy tail state: {err}"))?;
+        Ok(())
     }
 
     fn write_hierarchy_artifact(
@@ -2369,8 +2629,8 @@ impl NativeStore {
         }
         let key = project.unwrap_or("__all__");
         let path = project
-            .map(|project| self.project_dir(project).join("rust_hierarchy_index"))
-            .unwrap_or_else(|| self.root.join("indexes").join("rust_hierarchy_index"));
+            .map(|project| self.project_dir(project).join("rust_hierarchy_index-v2"))
+            .unwrap_or_else(|| self.root.join("indexes").join("rust_hierarchy_index-v2"));
         let index = TantivyHierarchyIndex::open(&path)?;
         let generation = generation_number(content_generation);
         let conn = self.connection()?;
@@ -3181,6 +3441,107 @@ fn sha256_bytes(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+fn exact_dense_candidate_scores(
+    project_dir: &Path,
+    model_identity: &str,
+    dimension: usize,
+    query: &[f32],
+    candidates: &[(String, f32)],
+) -> Result<HashMap<String, f32>, String> {
+    if candidates.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut manifests: Vec<PathBuf> = fs::read_dir(project_dir)
+        .map_err(|err| format!("read dense candidates: {err}"))?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| is_dense_manifest(path))
+        .collect();
+    manifests.sort_by(|left, right| {
+        dense_file_generation(right)
+            .cmp(&dense_file_generation(left))
+            .then_with(|| right.cmp(left))
+    });
+    for manifest_path in manifests {
+        let bytes = match fs::read(&manifest_path) {
+            Ok(bytes) => bytes,
+            Err(_) => continue,
+        };
+        let manifest: DenseManifest = match serde_json::from_slice(&bytes) {
+            Ok(manifest) => manifest,
+            Err(_) => continue,
+        };
+        if manifest.model_identity != model_identity
+            || manifest.dimension != dimension
+            || manifest.normalization != DENSE_NORMALIZATION
+        {
+            continue;
+        }
+        let vectors_path = safe_existing_artifact_path(project_dir, &manifest.vectors_file);
+        let ids_path = safe_existing_artifact_path(project_dir, &manifest.ids_file);
+        let (Some(vectors_path), Some(ids_path)) = (vectors_path, ids_path) else {
+            continue;
+        };
+        let ids = decode_dense_ids(
+            &fs::read(&ids_path).map_err(|err| format!("read dense candidate ids: {err}"))?,
+            manifest.vector_count,
+        )?;
+        let file = File::open(&vectors_path)
+            .map_err(|err| format!("open dense candidate vectors: {err}"))?;
+        let mmap = unsafe { Mmap::map(&file) }
+            .map_err(|err| format!("map dense candidate vectors: {err}"))?;
+        let expected_bytes = DENSE_VECTOR_HEADER_LEN
+            .checked_add(
+                manifest
+                    .vector_count
+                    .checked_mul(manifest.dimension)
+                    .and_then(|value| value.checked_mul(std::mem::size_of::<f32>()))
+                    .ok_or_else(|| "dense candidate vector size overflow".to_owned())?,
+            )
+            .ok_or_else(|| "dense candidate vector header overflow".to_owned())?;
+        if mmap.len() != expected_bytes
+            || decode_dense_vector_header(&mmap, manifest.dimension, manifest.vector_count).is_err()
+        {
+            continue;
+        }
+        let id_to_row = ids
+            .iter()
+            .enumerate()
+            .map(|(row, id)| (id.clone(), row))
+            .collect::<HashMap<_, _>>();
+        let selected_ids = candidates
+            .iter()
+            .filter_map(|(id, _)| id_to_row.get(id).map(|row| (id.clone(), *row)))
+            .collect::<Vec<_>>();
+        let rows = selected_ids.iter().map(|(_, row)| *row).collect::<Vec<_>>();
+        let index = DenseIndex {
+            version: manifest.version,
+            model_identity: manifest.model_identity,
+            dimension: manifest.dimension,
+            normalization: manifest.normalization,
+            content_generation: manifest.content_generation,
+            vectors: HashMap::new(),
+            ids,
+            id_to_row,
+            mapped: Some(Arc::new(MappedDense {
+                mmap: Arc::new(mmap),
+                vector_offset: DENSE_VECTOR_HEADER_LEN,
+                vector_count: manifest.vector_count,
+                dimension: manifest.dimension,
+            })),
+            ann: None,
+        };
+        let scores = index.score_rows_f32(query, &rows, dense_kernel());
+        return Ok(selected_ids
+            .into_iter()
+            .zip(scores)
+            .map(|((id, _), score)| (id, score))
+            .collect());
+    }
+    Err(format!(
+        "no exact dense artifact for model {model_identity} dimension {dimension}"
+    ))
+}
+
 fn sha256_file(path: &Path) -> Result<String, String> {
     let mut file = File::open(path).map_err(|err| format!("open artifact for checksum: {err}"))?;
     let mut digest = Sha256::new();
@@ -3373,27 +3734,38 @@ fn hierarchy_node_records(
         records.push(HierarchyNodeRecord {
             id: format!("turn:{}", turn.id),
             content: hierarchy_text(&turn.positions, units),
+            members: hierarchy_members(&turn.positions, units),
         });
     }
     for window in &hierarchy.windows {
         records.push(HierarchyNodeRecord {
             id: format!("window:{}", window.id),
             content: hierarchy_text(&window.positions, units),
+            members: hierarchy_members(&window.positions, units),
         });
     }
     for episode in &hierarchy.episodes {
         records.push(HierarchyNodeRecord {
             id: format!("episode:{}", episode.id),
             content: hierarchy_text(&episode.positions, units),
+            members: hierarchy_members(&episode.positions, units),
         });
     }
     for (turn_id, positions) in &hierarchy.local_spans {
         records.push(HierarchyNodeRecord {
             id: format!("span:{turn_id}"),
             content: hierarchy_text(positions, units),
+            members: hierarchy_members(positions, units),
         });
     }
     records
+}
+
+fn hierarchy_members(positions: &[usize], units: &[TraceUnit]) -> Vec<String> {
+    positions
+        .iter()
+        .filter_map(|position| units.get(*position).map(|unit| unit.id.clone()))
+        .collect()
 }
 
 fn incremental_hierarchy(
@@ -3584,11 +3956,26 @@ fn hierarchy_text(positions: &[usize], units: &[TraceUnit]) -> String {
 }
 
 fn hierarchy_candidate_positions(
-    hits: &[(String, f32)],
+    hits: &[HierarchyNodeHit],
     hierarchy: &retrieval::Hierarchy,
+    units: &[TraceUnit],
 ) -> HashSet<usize> {
     let mut positions = HashSet::new();
-    for (node_id, _) in hits {
+    let unit_positions = units
+        .iter()
+        .enumerate()
+        .map(|(position, unit)| (unit.id.as_str(), position))
+        .collect::<HashMap<_, _>>();
+    for hit in hits {
+        if !hit.members.is_empty() {
+            positions.extend(
+                hit.members
+                    .iter()
+                    .filter_map(|member| unit_positions.get(member.as_str()).copied()),
+            );
+            continue;
+        }
+        let node_id = &hit.id;
         if let Some(turn_id) = node_id.strip_prefix("turn:") {
             if let Some(turn) = hierarchy.turns.iter().find(|turn| turn.id == turn_id) {
                 positions.extend(turn.positions.iter().copied());
@@ -3747,6 +4134,32 @@ fn fuse_score_vectors(lexical: &[f32], dense: Option<&DenseScores>) -> Vec<f32> 
             lexical_weight * *lexical_score + dense_weight * dense_score
         })
         .collect()
+}
+
+fn normalize_sparse_scores(scores: &HashMap<String, f32>) -> HashMap<String, f32> {
+    let mut output = scores.clone();
+    let mut minimum = f32::INFINITY;
+    let mut maximum = f32::NEG_INFINITY;
+    for score in output.values().copied().filter(|score| *score > 0.0) {
+        minimum = minimum.min(score);
+        maximum = maximum.max(score);
+    }
+    if !minimum.is_finite() {
+        output.clear();
+    } else if maximum <= minimum {
+        for score in output.values_mut() {
+            *score = if *score > 0.0 { 1.0 } else { 0.0 };
+        }
+    } else {
+        for score in output.values_mut() {
+            *score = if *score > 0.0 {
+                (*score - minimum) / (maximum - minimum)
+            } else {
+                0.0
+            };
+        }
+    }
+    output
 }
 
 fn env_f32(name: &str, default: f32) -> f32 {
@@ -4094,9 +4507,11 @@ pub fn trim_token_budget(text: String, token_budget: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_values, lexical_scores_with_index, DenseIndex, DenseWriterGuard, GenerationSnapshot,
-        LexicalIndex, LoadedProject, NativeStore, StoreSignature, TraceUnit,
+        format_values, incremental_hierarchy, lexical_scores_with_index, DenseIndex,
+        DenseWriterGuard, GenerationSnapshot, HierarchyArtifact, LexicalIndex, LoadedProject,
+        NativeStore, StoreSignature, TraceUnit,
     };
+    use crate::retrieval;
     use fs4::fs_std::FileExt;
     use serde_json::{json, Value};
     use std::collections::HashMap;
@@ -4256,6 +4671,53 @@ mod tests {
             )
             .expect("recall Python tail");
         assert!(recalled.contains("python-tail-id"));
+    }
+
+    #[test]
+    fn incremental_hierarchy_matches_clean_rebuild_after_session_tail_append() {
+        let first = TraceUnit {
+            id: "turn-1".to_owned(),
+            session_id: "session-1".to_owned(),
+            project: "mmem".to_owned(),
+            timestamp: "2026-08-19T10:00:00Z".to_owned(),
+            content: "first turn".to_owned(),
+            hook_type: "user_prompt".to_owned(),
+            source_type: "observation".to_owned(),
+            metadata: json!({}),
+            seq: Some(0),
+            status: "active".to_owned(),
+            superseded_by: None,
+            invalidated_reason: None,
+        };
+        let second = TraceUnit {
+            id: "turn-2".to_owned(),
+            session_id: "session-1".to_owned(),
+            project: "mmem".to_owned(),
+            timestamp: "2026-08-19T10:01:00Z".to_owned(),
+            content: "assistant answer".to_owned(),
+            hook_type: "assistant_message".to_owned(),
+            source_type: "observation".to_owned(),
+            metadata: json!({}),
+            seq: Some(1),
+            status: "active".to_owned(),
+            superseded_by: None,
+            invalidated_reason: None,
+        };
+        let initial_units = vec![first.clone()];
+        let initial = retrieval::build_hierarchy(&initial_units);
+        let artifact = HierarchyArtifact {
+            content_generation: GenerationSnapshot(vec![("mmem".to_owned(), 1)]),
+            unit_ids: vec![first.id.clone()],
+            hierarchy: initial,
+        };
+        let appended_units = vec![first, second];
+        let incremental = incremental_hierarchy(&artifact, &appended_units);
+        let clean = retrieval::build_hierarchy(&appended_units);
+        assert_eq!(incremental.turns.len(), clean.turns.len());
+        assert_eq!(incremental.windows.len(), clean.windows.len());
+        assert_eq!(incremental.episodes.len(), clean.episodes.len());
+        assert_eq!(incremental.local_spans, clean.local_spans);
+        assert_eq!(incremental.turn_by_position, clean.turn_by_position);
     }
 
     #[test]

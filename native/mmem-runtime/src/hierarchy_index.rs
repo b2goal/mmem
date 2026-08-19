@@ -19,6 +19,14 @@ const WRITER_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) struct HierarchyNodeRecord {
     pub(crate) id: String,
     pub(crate) content: String,
+    pub(crate) members: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct HierarchyNodeHit {
+    pub(crate) id: String,
+    pub(crate) score: f32,
+    pub(crate) members: Vec<String>,
 }
 
 pub(crate) struct TantivyHierarchyIndex {
@@ -26,6 +34,7 @@ pub(crate) struct TantivyHierarchyIndex {
     reader: IndexReader,
     node_id: tantivy::schema::Field,
     content: tantivy::schema::Field,
+    members: tantivy::schema::Field,
 }
 
 impl fmt::Debug for TantivyHierarchyIndex {
@@ -52,6 +61,9 @@ impl TantivyHierarchyIndex {
         let content = schema
             .get_field("content")
             .map_err(|err| format!("read hierarchy content field: {err}"))?;
+        let members = schema
+            .get_field("members")
+            .map_err(|err| format!("read hierarchy members field: {err}"))?;
         let reader = index
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
@@ -62,6 +74,7 @@ impl TantivyHierarchyIndex {
             reader,
             node_id,
             content,
+            members,
         })
     }
 
@@ -86,6 +99,8 @@ impl TantivyHierarchyIndex {
                 .add_document(doc!(
                     self.node_id => row.id.clone(),
                     self.content => row.content.clone(),
+                    self.members => serde_json::to_string(&row.members)
+                        .map_err(|err| format!("encode hierarchy members: {err}"))?,
                 ))
                 .map_err(|err| format!("add hierarchy Tantivy node: {err}"))?;
         }
@@ -98,7 +113,11 @@ impl TantivyHierarchyIndex {
         Ok(())
     }
 
-    pub(crate) fn search(&self, query: &str, limit: usize) -> Result<Vec<(String, f32)>, String> {
+    pub(crate) fn search(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<HierarchyNodeHit>, String> {
         if query.trim().is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
@@ -120,7 +139,16 @@ impl TantivyHierarchyIndex {
                     .get_first(self.node_id)
                     .and_then(|value| value.as_str())
                     .ok_or_else(|| "hierarchy Tantivy node has no node_id".to_owned())?;
-                Ok((id.to_owned(), score))
+                let members = document
+                    .get_first(self.members)
+                    .and_then(|value| value.as_str())
+                    .map(|value| serde_json::from_str(value).unwrap_or_default())
+                    .unwrap_or_default();
+                Ok(HierarchyNodeHit {
+                    id: id.to_owned(),
+                    score,
+                    members,
+                })
             })
             .collect()
     }
@@ -130,6 +158,7 @@ fn hierarchy_schema() -> Schema {
     let mut builder = Schema::builder();
     builder.add_text_field("content", TEXT);
     builder.add_text_field("node_id", STRING | STORED);
+    builder.add_text_field("members", STRING | STORED);
     builder.build()
 }
 
@@ -148,10 +177,12 @@ mod tests {
                     HierarchyNodeRecord {
                         id: "turn:alpha".to_owned(),
                         content: "rust indexing architecture".to_owned(),
+                        members: vec!["doc-a".to_owned()],
                     },
                     HierarchyNodeRecord {
                         id: "turn:beta".to_owned(),
                         content: "unrelated note".to_owned(),
+                        members: vec!["doc-b".to_owned()],
                     },
                 ],
                 &[],
@@ -162,7 +193,7 @@ mod tests {
                 .search("indexing", 4)
                 .expect("search hierarchy nodes")
                 .first()
-                .map(|hit| hit.0.as_str()),
+                .map(|hit| hit.id.as_str()),
             Some("turn:alpha")
         );
         drop(index);

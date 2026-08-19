@@ -33,6 +33,18 @@ impl fmt::Debug for QdrantDenseIndex {
 }
 
 impl QdrantDenseIndex {
+    pub(crate) fn open_existing(path: &Path) -> Result<Self, String> {
+        let shard = EdgeShard::load(path, None)
+            .map_err(|err| format!("load existing Qdrant shard: {err}"))?;
+        let dimension = shard
+            .config()
+            .vectors
+            .get(VECTOR_NAME)
+            .map(|params| params.size)
+            .ok_or_else(|| "existing Qdrant shard has no default vector".to_owned())?;
+        Ok(Self { shard, dimension })
+    }
+
     pub(crate) fn open(path: &Path, dimension: usize) -> Result<Self, String> {
         if dimension == 0 {
             return Err("Qdrant dense dimension must be non-zero".to_owned());
