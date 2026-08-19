@@ -115,6 +115,20 @@ struct MappedDense {
 }
 
 impl DenseIndex {
+    fn rebuild_row_index(&mut self) {
+        if self.mapped.is_some() {
+            return;
+        }
+        self.ids = self.vectors.keys().cloned().collect();
+        self.ids.sort_unstable();
+        self.id_to_row = self
+            .ids
+            .iter()
+            .enumerate()
+            .map(|(row, id)| (id.clone(), row))
+            .collect();
+    }
+
     fn vector_count(&self) -> usize {
         self.mapped
             .as_ref()
@@ -931,6 +945,7 @@ impl NativeStore {
                     scores
                         .get(position)
                         .copied()
+                        .filter(|score| *score > 0.0)
                         .map(|score| (position, unit, score))
                 })
                 .max_by(|left, right| left.2.total_cmp(&right.2));
@@ -1444,6 +1459,7 @@ impl NativeStore {
             }
             changed = true;
         }
+        index.rebuild_row_index();
         self.ensure_snapshot_current(project, loaded)?;
         let index = if changed {
             let manifest_path = self.write_dense_index(project, &index)?;
@@ -2921,6 +2937,78 @@ mod tests {
             .recall("beta", "mmem", 10, "full", false, false, None)
             .expect("status-refreshed recall");
         assert!(!hidden.contains(&second));
+    }
+
+    #[test]
+    fn no_match_does_not_resolve_a_zero_score_superseded_chain() {
+        let root = tempdir().expect("temp store");
+        let store = NativeStore::new(root.path().to_path_buf()).expect("store init");
+        let old = store
+            .observe(
+                "old superseded fact".to_owned(),
+                "session-1".to_owned(),
+                "mmem".to_owned(),
+                "observation".to_owned(),
+                "observation".to_owned(),
+                serde_json::json!({}),
+            )
+            .expect("old fact");
+        store
+            .save(
+                "replacement fact".to_owned(),
+                "session-1".to_owned(),
+                "mmem".to_owned(),
+                "decision".to_owned(),
+                String::new(),
+                String::new(),
+                old,
+                "newer fact".to_owned(),
+            )
+            .expect("replacement fact");
+        assert_eq!(
+            store
+                .recall(
+                    "query with no matching terms",
+                    "mmem",
+                    10,
+                    "full",
+                    false,
+                    false,
+                    None
+                )
+                .expect("no-match recall"),
+            "No matching observations found."
+        );
+    }
+
+    #[test]
+    fn fresh_heap_dense_index_rebuilds_rows_before_scoring() {
+        let mut vectors = HashMap::new();
+        vectors.insert("doc-b".to_owned(), vec![0.0, 1.0]);
+        vectors.insert("doc-a".to_owned(), vec![1.0, 0.0]);
+        let mut index = DenseIndex {
+            version: super::DENSE_INDEX_VERSION,
+            model_identity: "test-model".to_owned(),
+            dimension: 2,
+            normalization: super::DENSE_NORMALIZATION.to_owned(),
+            content_generation: GenerationSnapshot::default(),
+            vectors,
+            ids: Vec::new(),
+            id_to_row: HashMap::new(),
+            mapped: None,
+        };
+        index.rebuild_row_index();
+        assert_eq!(index.ids, vec!["doc-a", "doc-b"]);
+        assert_eq!(index.id_to_row["doc-a"], 0);
+        assert_eq!(index.id_to_row["doc-b"], 1);
+        assert_eq!(
+            index.score_all_f32(&[1.0, 0.0], super::DenseKernel::ScalarF32),
+            vec![1.0, 0.0]
+        );
+        assert_eq!(
+            index.score_rows_f32(&[0.0, 1.0], &[1, 0], super::DenseKernel::ScalarF32),
+            vec![1.0, 0.0]
+        );
     }
 
     #[test]
