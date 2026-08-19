@@ -2630,6 +2630,8 @@ fn fuse_score_vectors(lexical: &[f32], dense: Option<&DenseScores>) -> Vec<f32> 
     normalize_positive_in_place(&mut lexical_norm);
     let mut dense_norm = dense.values.clone();
     normalize_present_in_place(&mut dense_norm, &dense.present);
+    let lexical_weight = env_f32("MMEM_COMBINED_LEXICAL_WEIGHT", 0.55);
+    let dense_weight = env_f32("MMEM_COMBINED_DENSE_WEIGHT", 0.45);
     lexical_norm
         .iter()
         .enumerate()
@@ -2639,9 +2641,17 @@ fn fuse_score_vectors(lexical: &[f32], dense: Option<&DenseScores>) -> Vec<f32> 
             } else {
                 0.0
             };
-            0.55 * *lexical_score + 0.45 * dense_score
+            lexical_weight * *lexical_score + dense_weight * dense_score
         })
         .collect()
+}
+
+fn env_f32(name: &str, default: f32) -> f32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<f32>().ok())
+        .filter(|value| value.is_finite())
+        .unwrap_or(default)
 }
 
 fn normalize_positive_in_place(scores: &mut [f32]) {

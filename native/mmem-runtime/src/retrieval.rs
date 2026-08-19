@@ -35,6 +35,7 @@ pub struct QueryProfile {
     pub identifiers: Vec<String>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct TurnNode {
     pub id: String,
@@ -43,6 +44,7 @@ pub struct TurnNode {
     pub timestamp: String,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct WindowNode {
     pub id: String,
@@ -51,6 +53,7 @@ pub struct WindowNode {
     pub positions: Vec<usize>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct EpisodeNode {
     pub id: String,
@@ -152,8 +155,17 @@ pub fn build_query_profile(query: &str) -> QueryProfile {
 }
 
 pub fn route_query(profile: &QueryProfile) -> &'static str {
-    const RELATIONAL: [&str; 8] = [
-        "graph", "entity", "relation", "across", "connect", "between", "multi", "hop",
+    const RELATIONAL: [&str; 10] = [
+        "graph",
+        "entity",
+        "relation",
+        "across",
+        "connect",
+        "between",
+        "multi",
+        "hop",
+        "pagerank",
+        "distributed",
     ];
     const LOCAL: [&str; 10] = [
         "recent",
@@ -225,9 +237,9 @@ pub fn build_hierarchy(units: &[TraceUnit]) -> Hierarchy {
 
     let mut hierarchy = Hierarchy::default();
     for (session_id, turns) in by_session {
-        for chunk in turns.chunks(WINDOW_TURNS) {
+        for (chunk_index, chunk) in turns.chunks(WINDOW_TURNS).enumerate() {
             hierarchy.windows.push(WindowNode {
-                id: format!("window:{session_id}:{}", hierarchy.windows.len()),
+                id: format!("window:{session_id}:{chunk_index}"),
                 session_id: session_id.clone(),
                 turn_ids: chunk.iter().map(|turn| turn.id.clone()).collect(),
                 positions: chunk
@@ -238,6 +250,7 @@ pub fn build_hierarchy(units: &[TraceUnit]) -> Hierarchy {
         }
 
         let mut current: Option<EpisodeNode> = None;
+        let mut episode_index = 0;
         for turn in &turns {
             let split = current.as_ref().is_some_and(|episode| {
                 timestamp_gap_minutes(&episode.ended_at, &turn.timestamp)
@@ -247,6 +260,7 @@ pub fn build_hierarchy(units: &[TraceUnit]) -> Hierarchy {
                 if let Some(episode) = current.take() {
                     hierarchy.episodes.push(episode);
                 }
+                episode_index += 1;
             }
             if let Some(episode) = current.as_mut() {
                 episode.turn_ids.push(turn.id.clone());
@@ -254,7 +268,7 @@ pub fn build_hierarchy(units: &[TraceUnit]) -> Hierarchy {
                 episode.ended_at = turn.timestamp.clone();
             } else {
                 current = Some(EpisodeNode {
-                    id: format!("episode:{session_id}:{}", hierarchy.episodes.len()),
+                    id: format!("episode:{session_id}:{episode_index}"),
                     session_id: session_id.clone(),
                     turn_ids: vec![turn.id.clone()],
                     positions: turn.positions.clone(),
@@ -316,12 +330,17 @@ pub fn scoped_retrieval(
     let hierarchy_scores = score_hierarchy(&profile, hierarchy, units, lexical_seed, &eligible);
     let combined_norm = normalize_scores(combined_seed, &eligible);
     let hierarchy_norm = normalize_scores(&hierarchy_scores, &eligible);
+    let primary_rho = env_f32("MMEM_RHO", 0.3);
     let view_fused = if route == "local" {
-        fuse_scores(&hierarchy_norm, &combined_norm, 0.3)
+        fuse_scores(&hierarchy_norm, &combined_norm, primary_rho)
     } else {
-        fuse_scores(&combined_norm, &hierarchy_norm, 0.3)
+        fuse_scores(&combined_norm, &hierarchy_norm, primary_rho)
     };
-    let lexical_rho = if route == "local" { 0.72 } else { 0.55 };
+    let lexical_rho = if route == "local" {
+        env_f32("MMEM_LEXICAL_RHO_LOCAL", 0.72)
+    } else {
+        env_f32("MMEM_LEXICAL_RHO_RELATIONAL", 0.55)
+    };
     let mut scores = fuse_scores(&combined_norm, &view_fused, lexical_rho);
 
     let strong_floor = !profile.identifiers.is_empty();
@@ -686,6 +705,9 @@ fn extract_temporal_cues(query: &str) -> Vec<String> {
     let bytes = query.as_bytes();
     let mut cues = Vec::new();
     for start in 0..bytes.len() {
+        if start > 0 && bytes[start - 1].is_ascii_digit() {
+            continue;
+        }
         let iso = start + 10 <= bytes.len()
             && bytes[start..start + 10]
                 .iter()
@@ -697,21 +719,33 @@ fn extract_temporal_cues(query: &str) -> Vec<String> {
                         byte.is_ascii_digit()
                     }
                 });
-        let slash = start + 8 <= bytes.len()
-            && bytes[start..start + 8]
-                .iter()
-                .enumerate()
-                .all(|(offset, byte)| {
-                    if offset == 1 || offset == 3 {
-                        *byte == b'/'
-                    } else {
-                        byte.is_ascii_digit()
-                    }
-                });
-        if !iso && !slash {
+        let slash = (1..=2).find_map(|day_len| {
+            (1..=2).find_map(|month_len| {
+                let end = start + day_len + 1 + month_len + 1 + 4;
+                if end > bytes.len()
+                    || bytes[start + day_len] != b'/'
+                    || bytes[start + day_len + 1 + month_len] != b'/'
+                    || !bytes[start..start + day_len].iter().all(u8::is_ascii_digit)
+                    || !bytes[start + day_len + 1..start + day_len + 1 + month_len]
+                        .iter()
+                        .all(u8::is_ascii_digit)
+                    || !bytes[start + day_len + 2 + month_len..end]
+                        .iter()
+                        .all(u8::is_ascii_digit)
+                {
+                    return None;
+                }
+                Some(end)
+            })
+        });
+        if !iso && slash.is_none() {
             continue;
         }
-        let mut end = if iso { start + 10 } else { start + 8 };
+        let mut end = if iso {
+            start + 10
+        } else {
+            slash.expect("validated slash date")
+        };
         if iso && end < bytes.len() && (bytes[end] == b'T' || bytes[end] == b' ') {
             end += 1;
             while end < bytes.len()
@@ -874,6 +908,9 @@ mod tests {
         assert_eq!(profile.temporal_cues, Vec::<String>::new());
         assert!(profile.identifiers.contains(&"src/main.py".to_owned()));
         assert_eq!(route_query(&profile), "local");
+
+        let slash_date = build_query_profile("what changed on 8/19/2026?");
+        assert_eq!(slash_date.temporal_cues, vec!["8/19/2026"]);
     }
 
     #[test]
@@ -896,6 +933,22 @@ mod tests {
         assert_eq!(hierarchy.windows.len(), 1);
         assert_eq!(hierarchy.episodes.len(), 2);
         assert_eq!(hierarchy.local_spans.len(), 3);
+
+        let mut two_sessions = units.clone();
+        two_sessions.push(unit(
+            "u5",
+            "t",
+            0,
+            "2026-01-01T00:00:00Z",
+            "user_prompt",
+            "epsilon",
+        ));
+        let two = build_hierarchy(&two_sessions);
+        assert!(two.windows.iter().any(|window| window.id == "window:t:0"));
+        assert!(two
+            .episodes
+            .iter()
+            .any(|episode| episode.id == "episode:t:0"));
     }
 
     #[test]
