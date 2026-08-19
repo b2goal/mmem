@@ -978,6 +978,9 @@ impl NativeStore {
                 if active.is_none_or(|score| old_score > score) {
                     let replacement_position =
                         resolve_superseded_position(&old.id, units, &loaded.unit_positions)?;
+                    if !include_meta && is_meta_observation(&units[replacement_position].content) {
+                        return None;
+                    }
                     Some(ScoredUnit {
                         unit: units[replacement_position].clone(),
                         score: f64::from(old_score),
@@ -3281,6 +3284,42 @@ mod tests {
             .expect("recall");
         assert_eq!(recalled, "No matching observations found.");
         assert!(!recalled.contains(&replacement));
+    }
+
+    #[test]
+    fn hidden_tool_replacements_cannot_leak_through_superseded_recall() {
+        let root = tempdir().expect("temp store");
+        let store = NativeStore::new(root.path().to_path_buf()).expect("store init");
+        let old = store
+            .observe(
+                "alpha source fact".to_owned(),
+                "session-1".to_owned(),
+                "mmem".to_owned(),
+                "observation".to_owned(),
+                "observation".to_owned(),
+                serde_json::json!({}),
+            )
+            .expect("source fact");
+        let replacement = store
+            .save(
+                "[apply_patch] args={\"query\":\"alpha\"}".to_owned(),
+                "session-1".to_owned(),
+                "mmem".to_owned(),
+                "post_tool_use".to_owned(),
+                String::new(),
+                String::new(),
+                old,
+                "tool output is not a curated fact".to_owned(),
+            )
+            .expect("tool replacement");
+        let hidden = store
+            .recall("alpha", "mmem", 10, "full", false, false, None)
+            .expect("hidden replacement recall");
+        assert_eq!(hidden, "No matching observations found.");
+        let visible = store
+            .recall("alpha", "mmem", 10, "full", false, true, None)
+            .expect("visible replacement recall");
+        assert!(visible.contains(&replacement));
     }
 
     #[test]
