@@ -1087,15 +1087,16 @@ impl NativeStore {
         }
         let mut units = self.load_candidate_units(project, &candidate_ids)?;
         if !include_invalid {
-            let mut replacement_ids = HashSet::new();
-            for unit in &units {
-                if unit.status == "superseded" {
-                    if let Some(replacement) = unit.superseded_by.as_ref() {
-                        replacement_ids.insert(replacement.clone());
-                    }
+            for _ in 0..8 {
+                let replacement_ids = units
+                    .iter()
+                    .filter(|unit| unit.status == "superseded")
+                    .filter_map(|unit| unit.superseded_by.clone())
+                    .filter(|replacement| !candidate_ids.contains(replacement))
+                    .collect::<HashSet<_>>();
+                if replacement_ids.is_empty() {
+                    break;
                 }
-            }
-            if !replacement_ids.is_empty() {
                 candidate_ids.extend(replacement_ids);
                 units = self.load_candidate_units(project, &candidate_ids)?;
             }
@@ -1114,13 +1115,43 @@ impl NativeStore {
         let dense_scores = normalize_sparse_scores(&dense_scores);
         let hierarchy_scores = normalize_sparse_scores(&hierarchy_scores);
         let profile = retrieval::build_query_profile(query);
-        let (lexical_weight, dense_weight, hierarchy_weight) =
-            if retrieval::route_query(&profile) == "local" {
-                (0.55_f32, 0.25_f32, 0.20_f32)
-            } else {
-                (0.50_f32, 0.35_f32, 0.15_f32)
-            };
         let mut replacement_scores = HashMap::<String, (f32, String, Option<String>)>::new();
+        let unit_links = units
+            .iter()
+            .map(|unit| {
+                (
+                    unit.id.clone(),
+                    (unit.status.clone(), unit.superseded_by.clone()),
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        let mut final_replacements = HashMap::new();
+        for unit in &units {
+            if unit.status != "superseded" {
+                continue;
+            }
+            let mut current = unit.id.clone();
+            for _ in 0..8 {
+                let Some((status, Some(next))) = unit_links.get(&current) else {
+                    break;
+                };
+                current = next.clone();
+                if status != "superseded" {
+                    break;
+                }
+            }
+            if unit_links
+                .get(&current)
+                .is_some_and(|(status, _)| status == "active")
+            {
+                final_replacements.insert(unit.id.clone(), current);
+            }
+        }
+        let best_active_lexical = units
+            .iter()
+            .filter(|unit| unit.status == "active")
+            .filter_map(|unit| lexical_scores.get(&unit.id).copied())
+            .fold(0.0, f32::max);
         let date_cues = profile
             .temporal_cues
             .iter()
@@ -1139,17 +1170,26 @@ impl NativeStore {
                 date_cues.is_empty()
                     || date_cues
                         .iter()
-                        .any(|cue| unit.timestamp.starts_with(cue.as_str()))
+                        .any(|cue| timestamp_matches_date(&unit.timestamp, cue))
             })
             .filter_map(|unit| {
                 let lexical = lexical_scores.get(&unit.id).copied().unwrap_or(0.0);
                 let dense = dense_scores.get(&unit.id).copied().unwrap_or(0.0);
                 let hierarchy = hierarchy_scores.get(&unit.id).copied().unwrap_or(0.0);
-                if !profile.identifiers.is_empty() && lexical <= 0.0 {
-                    return None;
-                }
-                let mut score =
-                    lexical_weight * lexical + dense_weight * dense + hierarchy_weight * hierarchy;
+                let combined = env_f32("MMEM_COMBINED_LEXICAL_WEIGHT", 0.55) * lexical
+                    + env_f32("MMEM_COMBINED_DENSE_WEIGHT", 0.45) * dense;
+                let primary_rho = env_f32("MMEM_RHO", 0.3);
+                let view = if retrieval::route_query(&profile) == "local" {
+                    primary_rho * hierarchy + (1.0 - primary_rho) * combined
+                } else {
+                    primary_rho * combined + (1.0 - primary_rho) * hierarchy
+                };
+                let lexical_rho = if retrieval::route_query(&profile) == "local" {
+                    env_f32("MMEM_LEXICAL_RHO_LOCAL", 0.72)
+                } else {
+                    env_f32("MMEM_LEXICAL_RHO_RELATIONAL", 0.55)
+                };
+                let mut score = lexical_rho * combined + (1.0 - lexical_rho) * view;
                 let lowered = unit.content.to_lowercase();
                 if !profile.subject.is_empty() && lowered.contains(&profile.subject) {
                     score += 0.05;
@@ -1159,17 +1199,32 @@ impl NativeStore {
                 {
                     score += 0.03;
                 }
+                if profile.answer_type == "path"
+                    && (unit.content.contains('/') || unit.content.contains('\\'))
+                {
+                    score += 0.03;
+                }
+                if profile.answer_type == "temporal"
+                    && profile
+                        .temporal_cues
+                        .iter()
+                        .any(|cue| unit.timestamp.to_lowercase().contains(cue))
+                {
+                    score += 0.05;
+                }
                 if unit.status == "superseded" && !include_invalid {
-                    if let Some(replacement) = unit.superseded_by.as_ref() {
-                        let marker = (score, unit.id.clone(), unit.invalidated_reason.clone());
-                        replacement_scores
-                            .entry(replacement.clone())
-                            .and_modify(|existing| {
-                                if marker.0 > existing.0 {
-                                    *existing = marker.clone();
-                                }
-                            })
-                            .or_insert(marker);
+                    if lexical > best_active_lexical {
+                        if let Some(replacement) = final_replacements.get(&unit.id) {
+                            let marker = (score, unit.id.clone(), unit.invalidated_reason.clone());
+                            replacement_scores
+                                .entry(replacement.clone())
+                                .and_modify(|existing| {
+                                    if marker.0 > existing.0 {
+                                        *existing = marker.clone();
+                                    }
+                                })
+                                .or_insert(marker);
+                        }
                     }
                     return None;
                 }
@@ -1201,6 +1256,13 @@ impl NativeStore {
             right
                 .score
                 .total_cmp(&left.score)
+                .then_with(|| {
+                    lexical_scores
+                        .get(&right.unit.id)
+                        .copied()
+                        .unwrap_or(0.0)
+                        .total_cmp(&lexical_scores.get(&left.unit.id).copied().unwrap_or(0.0))
+                })
                 .then_with(|| left.unit.id.cmp(&right.unit.id))
         });
         hits.truncate(limit.max(1));
@@ -1234,7 +1296,9 @@ impl NativeStore {
         let content_generation = self.project_content_generation(Some(project))?;
         let generation = generation_number(&content_generation);
         let key = project;
-        let hierarchy_ready = self.with_connection(|conn| {
+        let hierarchy_path = self.project_dir(project).join("rust_hierarchy_index-v2");
+        let hierarchy_ready = hierarchy_path.join("meta.json").exists()
+            && self.with_connection(|conn| {
             let state: Option<i64> = conn
                 .query_row(
                     "SELECT last_content_generation FROM hierarchy_index_state WHERE project = ?1",
@@ -1282,6 +1346,26 @@ impl NativeStore {
         worker: &mut WorkerClient,
     ) -> Result<(), String> {
         let model_identity = worker.model_identity().to_owned();
+        let probe = worker.embed(vec!["__mmem_dense_dimension_probe__".to_owned()])?;
+        if !probe.ok {
+            return Err(probe
+                .error
+                .unwrap_or_else(|| "dense dimension probe failed".to_owned()));
+        }
+        let current_dimension = probe
+            .dimension
+            .or_else(|| {
+                probe
+                    .payload
+                    .get("vectors")
+                    .and_then(|vectors| vectors.get(0))
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+            })
+            .unwrap_or(0);
+        if current_dimension == 0 {
+            return Err("dense dimension probe returned zero dimension".to_owned());
+        }
         let state = self.with_connection(|conn| {
             conn.query_row(
                 "SELECT model_identity, dimension, normalization
@@ -1298,9 +1382,13 @@ impl NativeStore {
             .optional()
             .map_err(|err| format!("read candidate Qdrant state: {err}"))
         })?;
-        let contract_matches = state.as_ref().is_some_and(|(model, _, normalization)| {
-            model == &model_identity && normalization == DENSE_NORMALIZATION
-        });
+        let contract_matches = state
+            .as_ref()
+            .is_some_and(|(model, dimension, normalization)| {
+                model == &model_identity
+                    && *dimension == current_dimension
+                    && normalization == DENSE_NORMALIZATION
+            });
         let qdrant_path = self.project_dir(project).join("rust_qdrant_dense");
         if !contract_matches {
             if qdrant_path.exists() {
@@ -1315,6 +1403,13 @@ impl NativeStore {
                 .map_err(|err| format!("reset candidate Qdrant membership: {err}"))?;
                 Ok(())
             })?;
+            let incremental_path = self
+                .project_dir(project)
+                .join("rust_dense_incremental.jsonl");
+            if incremental_path.exists() {
+                fs::remove_file(&incremental_path)
+                    .map_err(|err| format!("reset incremental dense vectors: {err}"))?;
+            }
         }
         let pending = self.with_connection(|conn| {
             let mut stmt = conn
@@ -1339,10 +1434,7 @@ impl NativeStore {
             return Ok(());
         }
         let mut ann = None;
-        let mut dimension = state
-            .as_ref()
-            .map(|(_, dimension, _)| *dimension)
-            .unwrap_or(0);
+        let mut dimension = current_dimension;
         let mut inserted = Vec::new();
         for chunk in pending.chunks(32) {
             let response =
@@ -1376,6 +1468,17 @@ impl NativeStore {
             if ann.is_none() {
                 ann = Some(QdrantDenseIndex::open(&qdrant_path, dimension)?);
             }
+            append_incremental_dense_rows(
+                &self
+                    .project_dir(project)
+                    .join("rust_dense_incremental.jsonl"),
+                &model_identity,
+                dimension,
+                chunk
+                    .iter()
+                    .zip(vectors.iter())
+                    .map(|((id, _), vector)| (id.clone(), vector.clone())),
+            )?;
             ann.as_ref()
                 .expect("candidate Qdrant index initialized")
                 .upsert(chunk.iter().zip(vectors).map(|((id, _), vector)| {
@@ -2981,7 +3084,7 @@ impl NativeStore {
             .filter(|node_id| !current.contains_key(*node_id))
             .cloned()
             .collect::<Vec<_>>();
-        let rebuild = last_generation != generation || !path.join("meta.json").exists();
+        let rebuild = !path.join("meta.json").exists();
         let changed_records = records
             .iter()
             .filter(|record| {
@@ -3739,6 +3842,41 @@ fn sha256_bytes(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+fn append_incremental_dense_rows<I>(
+    path: &Path,
+    model_identity: &str,
+    dimension: usize,
+    rows: I,
+) -> Result<(), String>
+where
+    I: IntoIterator<Item = (String, Vec<f32>)>,
+{
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("create incremental dense directory: {err}"))?;
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|err| format!("open incremental dense vectors: {err}"))?;
+    for (observation_id, vector) in rows {
+        serde_json::to_writer(
+            &mut file,
+            &json!({
+                "observation_id": observation_id,
+                "model_identity": model_identity,
+                "dimension": dimension,
+                "vector": vector,
+            }),
+        )
+        .map_err(|err| format!("encode incremental dense vector: {err}"))?;
+        file.write_all(b"\n")
+            .map_err(|err| format!("append incremental dense vector: {err}"))?;
+    }
+    Ok(())
+}
+
 fn exact_dense_candidate_scores(
     project_dir: &Path,
     model_identity: &str,
@@ -3748,6 +3886,47 @@ fn exact_dense_candidate_scores(
 ) -> Result<HashMap<String, f32>, String> {
     if candidates.is_empty() {
         return Ok(HashMap::new());
+    }
+    let mut output = HashMap::new();
+    let incremental_path = project_dir.join("rust_dense_incremental.jsonl");
+    if incremental_path.exists() {
+        let candidate_ids = candidates
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<HashSet<_>>();
+        let reader = BufReader::new(
+            File::open(&incremental_path)
+                .map_err(|err| format!("open incremental dense vectors: {err}"))?,
+        );
+        for line in reader.lines() {
+            let line = line.map_err(|err| format!("read incremental dense vector: {err}"))?;
+            let value: Value = serde_json::from_str(&line)
+                .map_err(|err| format!("decode incremental dense vector: {err}"))?;
+            let id = value
+                .get("observation_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "incremental dense vector has no observation_id".to_owned())?;
+            if !candidate_ids.contains(id)
+                || value.get("model_identity").and_then(Value::as_str) != Some(model_identity)
+                || value.get("dimension").and_then(Value::as_u64) != Some(dimension as u64)
+            {
+                continue;
+            }
+            let vector: Vec<f32> = serde_json::from_value(
+                value
+                    .get("vector")
+                    .cloned()
+                    .ok_or_else(|| "incremental dense vector has no values".to_owned())?,
+            )
+            .map_err(|err| format!("decode incremental dense values: {err}"))?;
+            output.insert(
+                id.to_owned(),
+                cosine_f32(query, &vector, DenseKernel::ScalarF32),
+            );
+        }
+        if output.len() == candidate_ids.len() {
+            return Ok(output);
+        }
     }
     let mut manifests: Vec<PathBuf> = fs::read_dir(project_dir)
         .map_err(|err| format!("read dense candidates: {err}"))?
@@ -3829,11 +4008,13 @@ fn exact_dense_candidate_scores(
             ann: None,
         };
         let scores = index.score_rows_f32(query, &rows, dense_kernel());
-        return Ok(selected_ids
-            .into_iter()
-            .zip(scores)
-            .map(|((id, _), score)| (id, score))
-            .collect());
+        output.extend(
+            selected_ids
+                .into_iter()
+                .zip(scores)
+                .map(|((id, _), score)| (id, score)),
+        );
+        return Ok(output);
     }
     Err(format!(
         "no exact dense artifact for model {model_identity} dimension {dimension}"
@@ -4460,6 +4641,12 @@ fn normalize_sparse_scores(scores: &HashMap<String, f32>) -> HashMap<String, f32
     output
 }
 
+fn timestamp_matches_date(timestamp: &str, cue: &str) -> bool {
+    chrono::DateTime::parse_from_rfc3339(timestamp)
+        .map(|value| value.date_naive().to_string() == cue)
+        .unwrap_or(true)
+}
+
 fn env_f32(name: &str, default: f32) -> f32 {
     std::env::var(name)
         .ok()
@@ -4969,6 +5156,40 @@ mod tests {
             )
             .expect("recall Python tail");
         assert!(recalled.contains("python-tail-id"));
+    }
+
+    #[test]
+    fn candidate_path_initializes_and_refreshes_lexical_and_hierarchy_indexes() {
+        let root = tempdir().expect("temp store");
+        let store = NativeStore::new(root.path().to_path_buf()).expect("store init");
+        store
+            .observe(
+                "candidate initial fact".to_owned(),
+                "session-1".to_owned(),
+                "mmem".to_owned(),
+                "user_prompt".to_owned(),
+                "observation".to_owned(),
+                json!({}),
+            )
+            .expect("initial candidate fact");
+        let initial = store
+            .recall_candidate("initial fact", "mmem", 10, "full", false, false, None)
+            .expect("initial candidate recall");
+        assert!(initial.contains("candidate initial fact"));
+        let appended = store
+            .observe(
+                "candidate appended fact".to_owned(),
+                "session-1".to_owned(),
+                "mmem".to_owned(),
+                "assistant_message".to_owned(),
+                "observation".to_owned(),
+                json!({}),
+            )
+            .expect("appended candidate fact");
+        let refreshed = store
+            .recall_candidate("appended fact", "mmem", 10, "full", false, false, None)
+            .expect("refreshed candidate recall");
+        assert!(refreshed.contains(&appended));
     }
 
     #[test]
