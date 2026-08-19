@@ -1104,12 +1104,37 @@ impl NativeStore {
             candidate_ids.extend(members.iter().cloned());
         }
 
+        let profile = retrieval::build_query_profile(query);
+        let date_cues = profile
+            .temporal_cues
+            .iter()
+            .filter(|cue| is_iso_date_only_cue(cue))
+            .collect::<Vec<_>>();
         let mut units = self.load_candidate_units(project, &candidate_ids)?;
+        if !include_invalid {
+            for _ in 0..8 {
+                let replacement_ids = units
+                    .iter()
+                    .filter(|unit| unit.status == "superseded")
+                    .filter_map(|unit| unit.superseded_by.clone())
+                    .filter(|replacement| !candidate_ids.contains(replacement))
+                    .collect::<HashSet<_>>();
+                if replacement_ids.is_empty() {
+                    break;
+                }
+                candidate_ids.extend(replacement_ids);
+                units = self.load_candidate_units(project, &candidate_ids)?;
+            }
+        }
         let eligible_count = units
             .iter()
             .filter(|unit| {
-                (include_invalid || unit.status == "active" || unit.status == "superseded")
+                (include_invalid || unit.status == "active")
                     && (include_meta || !is_meta_observation(&unit.content))
+                    && (date_cues.is_empty()
+                        || date_cues
+                            .iter()
+                            .any(|cue| timestamp_matches_date(&unit.timestamp, cue)))
             })
             .count();
         if eligible_count < limit {
@@ -1175,24 +1200,24 @@ impl NativeStore {
                 }
             }
             units = self.load_candidate_units(project, &candidate_ids)?;
+            if !include_invalid {
+                for _ in 0..8 {
+                    let replacement_ids = units
+                        .iter()
+                        .filter(|unit| unit.status == "superseded")
+                        .filter_map(|unit| unit.superseded_by.clone())
+                        .filter(|replacement| !candidate_ids.contains(replacement))
+                        .collect::<HashSet<_>>();
+                    if replacement_ids.is_empty() {
+                        break;
+                    }
+                    candidate_ids.extend(replacement_ids);
+                    units = self.load_candidate_units(project, &candidate_ids)?;
+                }
+            }
         }
         if candidate_ids.is_empty() {
             return Ok("No matching observations found.".to_owned());
-        }
-        if !include_invalid {
-            for _ in 0..8 {
-                let replacement_ids = units
-                    .iter()
-                    .filter(|unit| unit.status == "superseded")
-                    .filter_map(|unit| unit.superseded_by.clone())
-                    .filter(|replacement| !candidate_ids.contains(replacement))
-                    .collect::<HashSet<_>>();
-                if replacement_ids.is_empty() {
-                    break;
-                }
-                candidate_ids.extend(replacement_ids);
-                units = self.load_candidate_units(project, &candidate_ids)?;
-            }
         }
         let lexical_scores = lexical_hits.into_iter().collect::<HashMap<_, _>>();
         let mut hierarchy_scores = HashMap::new();
@@ -1207,7 +1232,6 @@ impl NativeStore {
         let lexical_scores = normalize_sparse_scores(&lexical_scores);
         let dense_scores = normalize_sparse_scores(&dense_scores);
         let hierarchy_scores = normalize_sparse_scores(&hierarchy_scores);
-        let profile = retrieval::build_query_profile(query);
         let mut replacement_scores = HashMap::<String, (f32, String, Option<String>)>::new();
         let unit_links = units
             .iter()
@@ -1247,12 +1271,8 @@ impl NativeStore {
             })
             .filter_map(|unit| lexical_scores.get(&unit.id).copied())
             .fold(0.0, f32::max);
-        let date_cues = profile
-            .temporal_cues
-            .iter()
-            .filter(|cue| is_iso_date_only_cue(cue))
-            .collect::<Vec<_>>();
         let subject = profile.subject.to_lowercase();
+        let candidate_units = units.clone();
         units.sort_by_key(|unit| if unit.status == "superseded" { 0 } else { 1 });
         let mut hits = units
             .into_iter()
@@ -1395,6 +1415,34 @@ impl NativeStore {
             if let Some(bonus) = closure_bonus.get(&hit.unit.id) {
                 hit.score = hit.score.max(*bonus);
             }
+        }
+        let hit_ids = hits
+            .iter()
+            .map(|hit| hit.unit.id.clone())
+            .collect::<HashSet<_>>();
+        for unit in candidate_units {
+            if hit_ids.contains(&unit.id) {
+                continue;
+            }
+            let Some(bonus) = closure_bonus.get(&unit.id).copied() else {
+                continue;
+            };
+            if bonus <= 0.0
+                || (!include_invalid && unit.status != "active")
+                || (!include_meta && is_meta_observation(&unit.content))
+                || (!date_cues.is_empty()
+                    && !date_cues
+                        .iter()
+                        .any(|cue| timestamp_matches_date(&unit.timestamp, cue)))
+            {
+                continue;
+            }
+            hits.push(ScoredUnit {
+                unit,
+                score: bonus,
+                supersedes: None,
+                supersedes_reason: None,
+            });
         }
         if !profile.identifiers.is_empty() {
             let max_score = hits.iter().map(|hit| hit.score as f32).fold(1.0, f32::max);
