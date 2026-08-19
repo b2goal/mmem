@@ -643,6 +643,12 @@ impl NativeStore {
                     last_timestamp TEXT NOT NULL,
                     PRIMARY KEY (project, session_id)
                 );
+                CREATE TABLE IF NOT EXISTS hierarchy_span_member (
+                    project TEXT NOT NULL,
+                    span_id TEXT NOT NULL,
+                    member_id TEXT NOT NULL,
+                    PRIMARY KEY (project, span_id, member_id)
+                );
                 CREATE TABLE IF NOT EXISTS project_generation (
                     project TEXT PRIMARY KEY,
                     generation INTEGER NOT NULL DEFAULT 0
@@ -1036,7 +1042,8 @@ impl NativeStore {
         })?;
         let lexical_hits = persistent.search_scores(
             query,
-            env_usize("MMEM_NATIVE_LEXICAL_CANDIDATES", 256),
+            env_usize("MMEM_NATIVE_LEXICAL_CANDIDATES", 256)
+                .max(env_usize("MMEM_NATIVE_LEXICAL_MAX", 2048)),
             Some(project),
         )?;
         let mut candidate_ids = lexical_hits
@@ -1046,8 +1053,11 @@ impl NativeStore {
         let hierarchy_index = TantivyHierarchyIndex::open(
             &self.project_dir(project).join("rust_hierarchy_index-v2"),
         )?;
-        let hierarchy_hits =
-            hierarchy_index.search(query, env_usize("MMEM_NATIVE_HIERARCHY_CANDIDATES", 64))?;
+        let hierarchy_hits = hierarchy_index.search(
+            query,
+            env_usize("MMEM_NATIVE_HIERARCHY_CANDIDATES", 64)
+                .max(env_usize("MMEM_NATIVE_HIERARCHY_MAX", 512)),
+        )?;
         let hierarchy_member_cap = env_usize("MMEM_NATIVE_HIERARCHY_MEMBER_CAP", 32);
         let hierarchy_total_cap = env_usize("MMEM_NATIVE_HIERARCHY_TOTAL_CAP", 512);
         let mut hierarchy_members = 0;
@@ -1074,8 +1084,11 @@ impl NativeStore {
                 let qdrant_path = self.project_dir(project).join("rust_qdrant_dense");
                 if qdrant_path.join("edge_config.json").exists() {
                     let ann = QdrantDenseIndex::open_existing(&qdrant_path)?;
-                    let dense_hits =
-                        ann.search(query_vector, env_usize("MMEM_DENSE_QDRANT_LIMIT", 512))?;
+                    let dense_hits = ann.search(
+                        query_vector,
+                        env_usize("MMEM_DENSE_QDRANT_LIMIT", 512)
+                            .max(env_usize("MMEM_DENSE_QDRANT_MAX", 4096)),
+                    )?;
                     candidate_ids.extend(dense_hits.iter().map(|(id, _)| id.clone()));
                     dense_scores = exact_dense_candidate_scores(
                         &self.project_dir(project),
@@ -1086,6 +1099,15 @@ impl NativeStore {
                     )?;
                 }
             }
+        }
+        let span_members = self.load_candidate_span_members(
+            project,
+            &candidate_ids,
+            env_usize("MMEM_NATIVE_SPAN_MEMBER_CAP", 32),
+            env_usize("MMEM_NATIVE_SPAN_TOTAL_CAP", 512),
+        )?;
+        for members in span_members.values() {
+            candidate_ids.extend(members.iter().cloned());
         }
 
         if candidate_ids.is_empty() {
@@ -1109,7 +1131,6 @@ impl NativeStore {
         }
         let lexical_scores = lexical_hits.into_iter().collect::<HashMap<_, _>>();
         let mut hierarchy_scores = HashMap::new();
-        let hierarchy_hits_for_closure = hierarchy_hits.clone();
         for hit in hierarchy_hits {
             for member in hit.members {
                 hierarchy_scores
@@ -1156,7 +1177,9 @@ impl NativeStore {
         }
         let best_active_lexical = units
             .iter()
-            .filter(|unit| unit.status == "active")
+            .filter(|unit| {
+                unit.status == "active" && (include_meta || !is_meta_observation(&unit.content))
+            })
             .filter_map(|unit| lexical_scores.get(&unit.id).copied())
             .fold(0.0, f32::max);
         let date_cues = profile
@@ -1292,26 +1315,31 @@ impl NativeStore {
         let mut closure_bonus = HashMap::<String, f64>::new();
         for index in top_indices {
             let seed_id = &hits[index].unit.id;
-            for hierarchy_hit in &hierarchy_hits_for_closure {
-                if hierarchy_hit.members.iter().any(|member| member == seed_id) {
-                    for member in hierarchy_hit
-                        .members
-                        .iter()
-                        .take(env_usize("MMEM_NATIVE_HIERARCHY_MEMBER_CAP", 32))
-                    {
-                        closure_bonus
-                            .entry(member.clone())
-                            .and_modify(|bonus| {
-                                *bonus = bonus.max(hits[index].score * f64::from(span_factor))
-                            })
-                            .or_insert(hits[index].score * f64::from(span_factor));
-                    }
+            if let Some(members) = span_members.get(seed_id) {
+                for member in members {
+                    closure_bonus
+                        .entry(member.clone())
+                        .and_modify(|bonus| {
+                            *bonus = bonus.max(hits[index].score * f64::from(span_factor))
+                        })
+                        .or_insert(hits[index].score * f64::from(span_factor));
                 }
             }
         }
         for hit in &mut hits {
             if let Some(bonus) = closure_bonus.get(&hit.unit.id) {
-                hit.score += bonus;
+                hit.score = hit.score.max(*bonus);
+            }
+        }
+        if !profile.identifiers.is_empty() {
+            let max_score = hits.iter().map(|hit| hit.score as f32).fold(1.0, f32::max);
+            let max_lexical = lexical_scores.values().copied().fold(1.0, f32::max);
+            for hit in &mut hits {
+                if let Some(lexical) = lexical_scores.get(&hit.unit.id) {
+                    hit.score = hit
+                        .score
+                        .max(f64::from(max_score * (*lexical / max_lexical) * 0.97));
+                }
             }
         }
         hits.sort_by(|left, right| {
@@ -2986,6 +3014,49 @@ impl NativeStore {
         Ok(output)
     }
 
+    fn load_candidate_span_members(
+        &self,
+        project: &str,
+        seeds: &HashSet<String>,
+        per_seed_limit: usize,
+        total_limit: usize,
+    ) -> Result<HashMap<String, Vec<String>>, String> {
+        let conn = self.connection()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT span_id, member_id FROM hierarchy_span_member
+                 WHERE project = ?1 AND member_id = ?2
+                 ORDER BY span_id, member_id LIMIT ?3",
+            )
+            .map_err(|err| format!("prepare candidate span members: {err}"))?;
+        let mut output = HashMap::new();
+        let mut total = 0;
+        for seed in seeds {
+            if total >= total_limit {
+                break;
+            }
+            let rows = stmt
+                .query_map(params![project, seed, per_seed_limit as i64], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|err| format!("read candidate span members: {err}"))?;
+            for row in rows {
+                let (span_id, member_id) =
+                    row.map_err(|err| format!("decode candidate span member: {err}"))?;
+                output
+                    .entry(seed.clone())
+                    .or_insert_with(Vec::new)
+                    .push(member_id);
+                let _ = span_id;
+                total += 1;
+                if total >= total_limit {
+                    break;
+                }
+            }
+        }
+        Ok(output)
+    }
+
     fn load_or_build_hierarchy(
         &self,
         project: Option<&str>,
@@ -3213,6 +3284,11 @@ impl NativeStore {
                     params![key, node_id],
                 )
                 .map_err(|err| format!("delete hierarchy projection: {err}"))?;
+                tx.execute(
+                    "DELETE FROM hierarchy_span_member WHERE project = ?1 AND span_id = ?2",
+                    params![key, node_id],
+                )
+                .map_err(|err| format!("delete hierarchy span members: {err}"))?;
             }
             for (node_id, content_hash) in &current {
                 tx.execute(
@@ -3229,6 +3305,24 @@ impl NativeStore {
                     params![key, node_id, content_hash],
                 )
                 .map_err(|err| format!("write hierarchy projection: {err}"))?;
+            }
+            for record in records
+                .iter()
+                .filter(|record| record.id.starts_with("span:"))
+            {
+                tx.execute(
+                    "DELETE FROM hierarchy_span_member WHERE project = ?1 AND span_id = ?2",
+                    params![key, record.id],
+                )
+                .map_err(|err| format!("refresh hierarchy span members: {err}"))?;
+                for member_id in &record.members {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO hierarchy_span_member
+                         (project, span_id, member_id) VALUES (?1, ?2, ?3)",
+                        params![key, record.id, member_id],
+                    )
+                    .map_err(|err| format!("write hierarchy span member: {err}"))?;
+                }
             }
             tx.execute(
                 "INSERT INTO hierarchy_index_state (project, last_content_generation)
@@ -4169,10 +4263,20 @@ fn exact_dense_candidate_scores(
                 .zip(scores)
                 .map(|((id, _), score)| (id, score)),
         );
-        return Ok(output);
+        if output.len() == candidates.len() {
+            return Ok(output);
+        }
     }
+    let unresolved = candidates
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .filter(|id| !output.contains_key(*id))
+        .take(8)
+        .collect::<Vec<_>>();
     Err(format!(
-        "no exact dense artifact for model {model_identity} dimension {dimension}"
+        "exact dense rerank missing {} candidate vectors for model {model_identity} dimension {dimension}: {}",
+        unresolved.len(),
+        unresolved.join(", ")
     ))
 }
 
